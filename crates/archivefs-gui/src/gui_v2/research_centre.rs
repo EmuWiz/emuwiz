@@ -1067,12 +1067,12 @@ fn standing_words(standing: Standing) -> (&'static str, Chip) {
     }
 }
 
-/// Whether this page can start the investigation again. A memory search needs its script, which the page does not have:
-/// started from here it would end at once without doing anything.
+/// Whether this page can start the investigation again: only the modes it offers itself. The jobs without a model need
+/// more than the page has (a script, a catalogue entry), so started from here they would end without doing anything.
 fn startable_here(rec: &archivefs_core::research_job::JobRecord) -> bool {
     rec.request
         .as_ref()
-        .is_some_and(|q| q.mode != "value_search")
+        .is_some_and(|q| MODES.iter().any(|m| m.0 == q.mode))
 }
 
 /// What a verified finding needs, each met or missing, with what was done and seen.
@@ -1383,7 +1383,7 @@ impl App {
                             _ if !startable_here(rec) => {
                                 wrapped(
                                     ui,
-                                    "This was a search through the game's memory, without an AI model. It cannot be started from this page; what it found is kept.",
+                                    "This kind of check cannot be started from this page; what it found is kept.",
                                     kit::SMALL,
                                 );
                                 return;
@@ -1720,19 +1720,23 @@ mod bridge_text_tests {
     }
 
     #[test]
-    fn what_to_look_for_a_memory_search_is_not_offered_a_start_that_does_nothing() {
+    fn what_to_look_for_a_check_without_a_model_is_not_offered_a_start_that_does_nothing() {
         let rec = |request: &str| {
             serde_json::from_str::<archivefs_core::research_job::JobRecord>(&format!(
                 r#"{{"job_key":"k","state":"stopped"{request}}}"#
             ))
             .unwrap()
         };
-        let search = rec(r#","request":{"system":"megadrive","mode":"value_search"}"#);
-        assert!(search.retry_offered(), "the record alone would offer it");
-        assert!(!super::startable_here(&search));
+        for mode in ["value_search", "switch_check"] {
+            let check = rec(&format!(
+                r#","request":{{"system":"megadrive","mode":"{mode}"}}"#
+            ));
+            assert!(check.retry_offered(), "the record alone would offer it");
+            assert!(!super::startable_here(&check), "{mode}");
+        }
         // Without a recorded request there is nothing to start either.
         assert!(!super::startable_here(&rec("")));
-        for mode in ["independent", "a mode added later"] {
+        for (mode, ..) in super::MODES {
             let model = rec(&format!(
                 r#","request":{{"system":"megadrive","mode":"{mode}"}}"#
             ));
