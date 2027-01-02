@@ -141,6 +141,8 @@ struct MemberMeta {
     is_nested: bool,
     /// A symbolic link or reparse point (never staged as a regular file).
     is_link: bool,
+    /// The CRC-32 the archive's header states for the contents.
+    stored_crc32: Option<u32>,
 }
 
 /// A bounded, read-only `.7z` archive source.
@@ -170,6 +172,15 @@ impl SevenZArchiveSource {
     /// symbolic link.
     pub fn member_is_link(&self, index: usize) -> bool {
         self.members.get(index).is_some_and(|member| member.is_link)
+    }
+
+    /// The CRC-32 the archive's header states for member `index` (as listed
+    /// by [`Self::member_metadata`]). The archive's own claim: nothing was
+    /// read to check it.
+    pub fn member_stored_crc32(&self, index: usize) -> Option<u32> {
+        self.members
+            .get(index)
+            .and_then(|member| member.stored_crc32)
     }
 
     pub fn member_metadata(&self) -> impl Iterator<Item = (&str, u64)> {
@@ -1251,6 +1262,7 @@ fn collect_members(archive: &Archive) -> Vec<MemberMeta> {
             logical_size: file.size,
             is_nested: is_nested_name(&file.name),
             is_link: is_link_attributes(file.has_windows_attributes, file.windows_attributes),
+            stored_crc32: file.has_crc.then(|| u32::try_from(file.crc).ok()).flatten(),
         })
         .collect()
 }
