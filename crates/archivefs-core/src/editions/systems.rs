@@ -577,45 +577,98 @@ fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberR
     }
 }
 
-/// The entry a saved member names now: its One per Game game, else a file
-/// with its checked content, else the one entry on its system with its IGDB
-/// id.
-fn resolve(saved: &MemberRef, all: &BTreeMap<Entry, Facts>) -> Option<Entry> {
-    if let Some(work) = &saved.work
-        && let Some((entry, _)) = all
-            .iter()
-            .find(|(_, f)| f.work.as_ref().is_some_and(|w| w.same_work(work)))
-    {
-        return Some(*entry);
-    }
-    if let Some(first) = saved.content.first()
-        && let Some((entry, _)) = all
-            .iter()
-            .find(|(_, f)| f.platform == saved.platform && f.content.contains(first))
-    {
-        return Some(*entry);
-    }
-    let igdb = saved.igdb.as_ref()?;
-    let mut found = all
-        .iter()
-        .filter(|(_, f)| f.platform == saved.platform && f.igdbs.contains(igdb));
-    let (entry, _) = found.next()?;
-    found.next().is_none().then_some(*entry)
+/// Finds saved members among the library's entries. Made once: a large library
+/// has well over 100,000 entries and thousands of members to look for, far too
+/// many to go through the entries again for each.
+struct Finder<'a> {
+    /// By system, kind, catalogue and the catalogue's id for the game.
+    work_ids: HashMap<[&'a str; 4], Entry>,
+    /// The same, by its name there: compared where either has no id.
+    work_roots: HashMap<[&'a str; 4], Vec<(Entry, &'a WorkRef)>>,
+    /// By system and checked content.
+    content: HashMap<[&'a str; 2], Entry>,
+    /// By system and IGDB id; `None` when several entries share it.
+    igdb: HashMap<[&'a str; 2], Option<Entry>>,
 }
 
-fn rejected(
-    rejections: &[Rejection],
-    igdb: &str,
-    entry: Entry,
-    all: &BTreeMap<Entry, Facts>,
-) -> bool {
+impl<'a> Finder<'a> {
+    fn new(all: &'a BTreeMap<Entry, Facts>) -> Self {
+        let mut found = Self {
+            work_ids: HashMap::new(),
+            work_roots: HashMap::new(),
+            content: HashMap::new(),
+            igdb: HashMap::new(),
+        };
+        // In the entries' order, so the first one wins everywhere.
+        for (entry, facts) in all {
+            let platform = facts.platform.as_str();
+            if let Some(work) = &facts.work {
+                if let Some(id) = &work.root_id {
+                    found.work_ids.entry(work_key(work, id)).or_insert(*entry);
+                }
+                found
+                    .work_roots
+                    .entry(work_key(work, &work.root))
+                    .or_default()
+                    .push((*entry, work));
+            }
+            for content in &facts.content {
+                found.content.entry([platform, content]).or_insert(*entry);
+            }
+            for igdb in &facts.igdbs {
+                found
+                    .igdb
+                    .entry([platform, igdb])
+                    .and_modify(|only| *only = None)
+                    .or_insert(Some(*entry));
+            }
+        }
+        found
+    }
+
+    /// The entry a saved member names now: its One per Game game, else a file
+    /// with its checked content, else the one entry on its system with its
+    /// IGDB id.
+    fn resolve(&self, saved: &MemberRef) -> Option<Entry> {
+        if let Some(work) = &saved.work {
+            let by_id = work
+                .root_id
+                .as_ref()
+                .and_then(|id| self.work_ids.get(&work_key(work, id)).copied());
+            let by_root = self
+                .work_roots
+                .get(&work_key(work, &work.root))
+                .into_iter()
+                .flatten()
+                .find(|(_, other)| other.same_work(work))
+                .map(|(entry, _)| *entry);
+            if let Some(entry) = by_id.into_iter().chain(by_root).min() {
+                return Some(entry);
+            }
+        }
+        let platform = saved.platform.as_str();
+        if let Some(first) = saved.content.first()
+            && let Some(entry) = self.content.get(&[platform, first.as_str()])
+        {
+            return Some(*entry);
+        }
+        let igdb = saved.igdb.as_ref()?;
+        *self.igdb.get(&[platform, igdb.as_str()])?
+    }
+}
+
+fn work_key<'a>(work: &'a WorkRef, root: &'a str) -> [&'a str; 4] {
+    [&work.platform, &work.kind, &work.catalogue, root]
+}
+
+fn rejected(rejections: &[Rejection], igdb: &str, entry: Entry, finder: &Finder) -> bool {
     rejections.iter().any(|rejection| {
         rejection.names(igdb)
             && (rejection.members.is_empty()
                 || rejection
                     .members
                     .iter()
-                    .any(|saved| resolve(saved, all) == Some(entry)))
+                    .any(|saved| finder.resolve(saved) == Some(entry)))
     })
 }
 
@@ -683,6 +736,7 @@ pub fn build(
 ) -> SystemsView {
     let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
     let all = facts(index, &by_id, romm);
+    let finder = Finder::new(&all);
     let mut view = SystemsView::default();
 
     // Confirmed groups first: a member stays in the first group naming it.
@@ -691,7 +745,7 @@ pub fn build(
         let mut members = Vec::new();
         let mut absent = 0;
         for reference in &saved.members {
-            match resolve(reference, &all) {
+            match finder.resolve(reference) {
                 Some(entry) if !taken.contains_key(&entry) => {
                     members.push(member(entry, &all[&entry]))
                 }
@@ -763,10 +817,10 @@ pub fn build(
             .iter()
             .copied()
             .filter(|e| !taken.contains_key(e))
-            .filter(|e| !rejected(&decisions.rejections, igdb, *e, &all))
+            .filter(|e| !rejected(&decisions.rejections, igdb, *e, &finder))
             // Only what a saved group can find again: a member known only by
             // its IGDB id must be the one entry on its system with that id.
-            .partition(|e| resolve(&member_ref(&all[e], Some(igdb), None), &all) == Some(*e));
+            .partition(|e| finder.resolve(&member_ref(&all[e], Some(igdb), None)) == Some(*e));
         if !ambiguous.is_empty() {
             let mut platforms: Vec<String> =
                 ambiguous.iter().map(|e| all[e].platform.clone()).collect();
@@ -882,7 +936,7 @@ pub fn build(
                 .map(|(entry, _)| *entry)
                 .collect()
         } else {
-            members.iter().filter_map(|m| resolve(m, &all)).collect()
+            members.iter().filter_map(|m| finder.resolve(m)).collect()
         };
         let title = rejection
             .group
