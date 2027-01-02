@@ -664,6 +664,98 @@ fn a_list_taken_back_leaves_no_game_verified_by_what_it_was_meanwhile() {
     assert_eq!(f.statuses()[&3], Status::CatalogueChanged);
 }
 
+/// A pack numbers its lists anew: the list of these games comes under an id
+/// where none was in use, with one entry changed. What that id had before ends;
+/// the game of the changed entry, and its second copy, stand by the older
+/// revision, also when the step is done again after an interruption.
+#[test]
+fn a_list_that_comes_back_under_a_new_id_takes_no_verification_away() {
+    use crate::dat::reaudit::carry_over_then_mark;
+    let f = Fixture::legacy_library(3);
+    f.add(4, "copy.tap", Some(&body(2)), Some("ZX Spectrum"));
+    f.run();
+    f.reaudit(10);
+    assert_eq!(verified_now(&f), 4);
+    // The third game has other contents in the new revision.
+    f.write_games_dat(2, "v2");
+    let mut list = f.configured().remove("synthetic").unwrap();
+    list.source_id = "new-id".into();
+    list.display_name = "TOSEC: Sinclair ZX Spectrum - Games - [TAP]".into();
+    let lists = std::collections::HashMap::from([("new-id".to_string(), list)]);
+    let verified = || {
+        Database::open_read_only(&f.db)
+            .unwrap()
+            .current_library_dat_evidence(&lists)
+            .unwrap()
+            .exact
+            .len()
+    };
+    let sql = |sql: &str| {
+        let connection = rusqlite::Connection::open(&f.db).unwrap();
+        connection.execute_batch(sql).unwrap();
+    };
+    // Left from a list that was switched off under the same id: this one ends.
+    f.add(5, "left.tap", Some(&body(9)), Some("ZX Spectrum"));
+    sql(
+        "INSERT INTO library_dat_identities (archive_id, dat_source_id, dat_ecosystem, \
+           source_revision, verification_state, completeness, audited_at, \
+           revision_marked_stale, facts_json, created_at, updated_at) \
+         SELECT 5, 'new-id', dat_ecosystem, 'v0', verification_state, completeness, \
+           audited_at, 0, CAST(json_set(CAST(facts_json AS TEXT), \
+             '$.source.catalogue_sha256', 'other') AS BLOB), created_at, updated_at \
+         FROM library_dat_identities WHERE archive_id = 3;",
+    );
+    let (none, changed, gone) = (
+        std::collections::HashMap::new(),
+        ["new-id".to_string()],
+        ["synthetic".to_string()],
+    );
+    let back = std::collections::BTreeSet::from(changed.clone());
+    // Cut off at each of its steps in turn: no result is ever missing.
+    let standing = || -> i64 {
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM library_dat_identities WHERE archive_id < 5 \
+                 AND verification_state = 'verified_single_match' \
+                 AND revision_marked_stale = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for step in [
+        "dat_source_id ON library_dat_identities WHEN NEW.dat_source_id = 'new-id'",
+        "dat_source_id ON library_dat_identities WHEN NEW.dat_source_id LIKE 'kept-list:%'",
+        "revision_marked_stale ON library_dat_identities WHEN NEW.revision_marked_stale",
+    ] {
+        sql(&format!(
+            "CREATE TRIGGER stop BEFORE UPDATE OF {step} \
+             BEGIN SELECT RAISE(ABORT, 'cut off'); END;"
+        ));
+        let cut = carry_over_then_mark(&f.db, &lists, &none, &changed, &gone, &back);
+        assert!(cut.is_err(), "{step}");
+        assert_eq!(standing(), 4, "{step}");
+        sql("DROP TRIGGER stop;");
+    }
+    for _ in 0..2 {
+        carry_over_then_mark(&f.db, &lists, &none, &changed, &gone, &back).unwrap();
+        assert_eq!(verified(), 4);
+        let marked: i64 = rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .query_row(
+                "SELECT SUM(revision_marked_stale * archive_id) FROM library_dat_identities",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 5, "only what the id had before is marked");
+    }
+    sql("INSERT INTO dat_catalogue_set_no_matches \
+         VALUES (3, X'00', 'ZX Spectrum', 's', 1, '9999-01-01T00:00:00Z', X'7B7D');");
+    assert_eq!(verified(), 3, "the third game has its new answer");
+}
+
 #[test]
 fn a_second_run_on_the_same_library_is_refused_while_one_is_running() {
     let f = Fixture::legacy_library(2);

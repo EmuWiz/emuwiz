@@ -1922,7 +1922,11 @@ pub fn carry_over_then_mark(
                 .lists_replaced(&ids, &content)?
                 .into_iter()
                 .filter_map(|list| {
-                    let now = list_now(&list, configured).map(str::to_string);
+                    // Of a list new under its id nothing found before stands:
+                    // what comes from another id must not be taken for that.
+                    let now = list_now(&list, configured)
+                        .filter(|id| !taken_back.contains(*id))
+                        .map(str::to_string);
                     (now.as_ref() != Some(&list.source_id)).then_some((list, now))
                 })
                 .collect();
