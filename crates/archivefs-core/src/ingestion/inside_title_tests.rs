@@ -80,9 +80,9 @@ fn letters_outside_ascii_are_read_as_the_amiga_writes_them() {
         "Version 1.0#Done by Nobody",
     ));
     let mut with = [0xe9_u8, 0xa9, 0xff].into_iter();
-    for at in SLAVE..SLAVE_BLOCK + 512 {
-        if bytes[at] == b'#' {
-            bytes[at] = with.next().unwrap();
+    for byte in &mut bytes[SLAVE..SLAVE_BLOCK + 512] {
+        if *byte == b'#' {
+            *byte = with.next().unwrap();
         }
     }
     assert_eq!(with.next(), None);
