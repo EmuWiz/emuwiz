@@ -3343,6 +3343,8 @@ pub struct RunCounts {
     pub in_flight: usize,
     /// Games not renamed and not being renamed: never negative.
     pub not_started: usize,
+    /// Those of them that were renamed and put back since.
+    pub put_back: usize,
     /// Parts of the run that finished, and parts in all.
     pub parts_done: usize,
     pub parts_total: usize,
@@ -3383,6 +3385,21 @@ pub fn run_counts(
     };
     let renamed = of_state(crate::dat::rename_apply::model::EntryState::Applied);
     let in_flight = of_state(crate::dat::rename_apply::model::EntryState::Applying);
+    // A game that was put back and then renamed in a later part is renamed.
+    let named_in = |state: crate::dat::rename_apply::model::EntryState| {
+        parts
+            .iter()
+            .flat_map(|(journal, _)| journal.entries.iter())
+            .filter(counted)
+            .filter(move |entry| entry.state == state)
+            .map(|entry| entry.source_path.as_path())
+            .collect::<std::collections::BTreeSet<&Path>>()
+    };
+    let put_back = named_in(crate::dat::rename_apply::model::EntryState::RolledBack)
+        .difference(&named_in(
+            crate::dat::rename_apply::model::EntryState::Applied,
+        ))
+        .count();
     // Each group says its own number of games and parts: those that trade
     // names are a group beside the ordinary renames of the same Apply.
     let mut groups: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
@@ -3414,6 +3431,7 @@ pub fn run_counts(
         renamed,
         in_flight,
         not_started: total.saturating_sub(renamed + in_flight),
+        put_back: put_back.min(total.saturating_sub(renamed + in_flight)),
         parts_done,
         parts_total,
     }

@@ -1428,7 +1428,7 @@ impl<'a> BulkRenames<'a> {
             // The run's own totals: the same numbers as the recovery card.
             let counts =
                 archivefs_core::dat::rom_organisation::game_rename::run_counts(all, id, None);
-            if counts.parts_done < counts.parts_total || counts.not_started > 0 {
+            if counts.parts_done < counts.parts_total || counts.not_started > counts.put_back {
                 entry
                     .summary
                     .push_str(&format!("; {}", super::organise::run_words(&counts)));

@@ -1274,8 +1274,12 @@ pub(crate) fn run_words(
     if counts.in_flight > 0 {
         text.push_str(&format!("; {} being renamed", counts.in_flight));
     }
-    if counts.not_started > 0 {
-        text.push_str(&format!("; {} not started", counts.not_started));
+    if counts.put_back > 0 {
+        text.push_str(&format!("; {} put back", counts.put_back));
+    }
+    let never = counts.not_started.saturating_sub(counts.put_back);
+    if never > 0 {
+        text.push_str(&format!("; {never} not started"));
     }
     if counts.parts_total > 1 && counts.parts_done < counts.parts_total {
         text.push_str(&format!(
@@ -2300,6 +2304,7 @@ mod tests {
             renamed: 704,
             in_flight: 0,
             not_started: 36,
+            put_back: 0,
             parts_done: 4,
             parts_total: 36,
         });
@@ -2313,6 +2318,17 @@ mod tests {
             ..RunCounts::default()
         });
         assert_eq!(done, "1 of 1 game renamed.");
+        let partly_undone = run_words(&RunCounts {
+            total: 5,
+            renamed: 2,
+            not_started: 3,
+            put_back: 2,
+            ..RunCounts::default()
+        });
+        assert_eq!(
+            partly_undone,
+            "2 of 5 games renamed; 2 put back; 1 not started."
+        );
     }
 
     #[test]

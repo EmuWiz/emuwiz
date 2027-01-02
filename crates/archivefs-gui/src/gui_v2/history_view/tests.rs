@@ -1529,6 +1529,21 @@ fn a_partly_undone_or_stopped_bulk_rename_says_what_is_back() {
     );
 }
 
+/// Games that were put back were renamed once: an undone rename is not said to
+/// have "not started".
+#[test]
+fn an_undone_bulk_rename_is_not_called_not_started() {
+    let steps = ["a", "b", "c", "d"].map(|id| bulk_step("bulk-1", id, 1, EntryState::RolledBack));
+    let rows = build_entries(&sources(&steps, &[]), None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, Outcome::Undone);
+    assert!(
+        rows[0].summary.ends_with("in one bulk rename"),
+        "{}",
+        rows[0].summary
+    );
+}
+
 /// Resume renames in a later part what the stopped part never reached or had
 /// to put back first: each game counts once, renamed and undone.
 #[test]
