@@ -5122,7 +5122,7 @@ impl App {
             if candidate.cached {
                 ui.label("Artwork is read from this local file. Display thumbnails use a separate cache.");
             }
-        } else if let Some(source) = index.and_then(|index| index.covers.get(&game)) {
+        } else if let Some(source) = index.and_then(|index| index.source(game, Kind::Cover)) {
             ui.label(match source {
                 Source::Local(_) => "Using local artwork".to_string(),
                 Source::Remote { .. } => "Using RomM artwork".to_string(),
@@ -5132,7 +5132,7 @@ impl App {
             ui.label("ScreenScraper metadata is saved for this game.");
         }
         if index.is_some_and(|index| {
-            !index.covers.contains_key(&game) && !index.descriptions.contains_key(&game)
+            index.source(game, Kind::Cover).is_none() && !index.descriptions.contains_key(&game)
         }) && screenscraper.is_none()
         {
             ui.label("No artwork source matched this game.");

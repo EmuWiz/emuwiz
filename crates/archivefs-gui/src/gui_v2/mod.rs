@@ -545,6 +545,15 @@ pub fn run() -> eframe::Result<()> {
             Ok(library) => {
                 let index = media_sources::MediaIndex::discover_with_stats(&library);
                 println!("{}", index.diagnostic_report(&library));
+                // The step the window does next, for games still without one.
+                let start = std::time::Instant::now();
+                let late = media_sources::late_beside_games(
+                    &index,
+                    &library,
+                    &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                let took = start.elapsed().as_millis();
+                println!("{}", late.diagnostic_report(&index, &library, took));
             }
             Err(error) => eprintln!("Artwork diagnosis failed: {error}"),
         }

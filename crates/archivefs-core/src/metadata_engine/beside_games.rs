@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// to it, and says so.
 const MAX_NAMES: usize = 400_000;
 
+/// In the detail of every picture found here.
+pub const BY_NAME: &str = "matched by the file name";
+
 /// One picture found beside a game.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BesidePicture {
@@ -701,7 +704,7 @@ impl BesideGames {
                 kind: listing.kind,
                 path,
                 detail: format!(
-                    "Picture in the \"{}\" folder beside the game, matched by the file name (likely, not verified)",
+                    "Picture in the \"{}\" folder beside the game, {BY_NAME} (likely, not verified)",
                     listing.label
                 ),
             });

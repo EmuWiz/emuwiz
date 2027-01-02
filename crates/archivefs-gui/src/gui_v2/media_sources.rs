@@ -212,6 +212,8 @@ pub(super) struct MediaIndex {
     /// drive): what is missing may be in it.
     pub(super) folder_away: bool,
     pub(super) romm_list: RommList,
+    /// Games whose cover was matched by a file name or a title alone.
+    by_name: HashSet<i64>,
     /// Covers found since, a link for each batch.
     pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
 }
@@ -280,6 +282,57 @@ impl Late {
     pub fn is_empty(&self) -> bool {
         self.covers.is_empty() && self.screenshots.is_empty() && self.not_looked.is_empty()
     }
+
+    /// Developer report: what the folders beside the games added to `index`.
+    pub(super) fn diagnostic_report(
+        &self,
+        index: &MediaIndex,
+        library: &Library,
+        took_ms: u128,
+    ) -> String {
+        use std::collections::BTreeMap;
+        let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::load();
+        // Per platform: games, covers in the index, covers added here, and of
+        // those in a mounted archive and of verified games.
+        let mut rows: BTreeMap<&str, [usize; 5]> = BTreeMap::new();
+        let mut examples = String::new();
+        for game in &library.games {
+            let id = game.archive.id;
+            let row = rows.entry(game.platform.as_str()).or_default();
+            row[0] += 1;
+            row[1] += usize::from(index.covers.contains_key(&id));
+            let Some(cover) = self.covers.get(&id) else {
+                continue;
+            };
+            row[2] += 1;
+            let path = &game.archive.absolute_path;
+            row[3] += usize::from(matches!(
+                mounts.kind(path),
+                archivefs_core::dat::archive_mounts::StorageKind::ArchiveCollection { .. }
+            ));
+            row[4] += usize::from(game.dat_exact.is_some());
+            if row[2] <= 3
+                && let Source::Local(picture) = cover
+            {
+                examples.push_str(&format!("{}\n  {}\n", path.display(), picture.display()));
+            }
+        }
+        let mut out = format!(
+            "folders beside the games: {} covers, {} screenshots added, {} games not looked at now, {took_ms} ms\n\
+             platform | games | covers before | covers added | in a mounted archive | of verified games\n",
+            self.covers.len(),
+            self.screenshots.len(),
+            self.not_looked.len(),
+        );
+        for (platform, [games, before, added, mounted, verified]) in &rows {
+            out.push_str(&format!(
+                "{platform} | {games} | {before} | {added} | {mounted} | {verified}\n"
+            ));
+        }
+        out.push_str("examples (game, then its picture):\n");
+        out.push_str(&examples);
+        out
+    }
 }
 
 /// The second pass: folders beside the games are listed (or their kept
@@ -333,6 +386,9 @@ pub(super) fn late_beside_games(
     beside.remember_folders();
     late
 }
+
+/// Ends the detail of a picture that only the title speaks for.
+const BY_TITLE: &str = "; matched by title";
 
 /// Games between two looks at whether a person is waiting on the window.
 const PACE_EVERY: usize = 256;
@@ -629,6 +685,17 @@ impl MediaIndex {
             },
         }
     }
+    /// The game's cover was matched by a file name or a title alone: likely,
+    /// but nothing about the game itself was checked.
+    pub(super) fn cover_by_name(&self, game: i64) -> bool {
+        self.by_name.contains(&game)
+            || (!self.covers.contains_key(&game)
+                && self
+                    .late
+                    .get()
+                    .is_some_and(|late| late.covers.contains_key(&game)))
+    }
+
     /// Adds covers to an index in use, without making it again.
     pub(super) fn add_found_covers(&self, covers: HashMap<i64, PathBuf>) {
         let mut end = &self.found;
@@ -1128,7 +1195,7 @@ impl MediaIndex {
                             .esde_title_notes
                             .insert(id, "ES-DE: artwork matched by title on the same system");
                         for (mut candidate, source) in esde_artwork_candidates(&entry) {
-                            candidate.provenance.detail.push_str("; matched by title");
+                            candidate.provenance.detail.push_str(BY_TITLE);
                             artwork_candidates.push((candidate, source));
                         }
                     }
@@ -1406,6 +1473,12 @@ impl MediaIndex {
             };
             let resolved = engine::resolve(input, engine_priority);
             if let Some(candidate) = resolved.artwork.get(&AssetKind::CoverFront) {
+                let detail = &candidate.provenance.detail;
+                if detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME)
+                    || detail.ends_with(BY_TITLE)
+                {
+                    index.by_name.insert(id);
+                }
                 if let Some((_, source)) = artwork_candidates
                     .iter()
                     .find(|(item, _)| item.kind == candidate.kind && item.path == candidate.path)
@@ -2727,5 +2800,28 @@ mod same_file_cover_tests {
         };
         assert_eq!(exact_file_key(Some(&short)), None);
         assert_eq!(exact_file_key(None), None);
+    }
+
+    #[test]
+    fn a_cover_matched_by_name_says_so_and_others_do_not() {
+        let mut index = MediaIndex::default();
+        index
+            .covers
+            .insert(1, Source::Local("/media/one.png".into()));
+        index
+            .covers
+            .insert(2, Source::Local("/media/two.png".into()));
+        index.by_name.insert(2);
+        let mut late = Late::default();
+        for game in [1, 3] {
+            late.covers
+                .insert(game, Source::Local("/beside/picture.png".into()));
+        }
+        assert!(index.late.set(late).is_ok());
+        // 1 has its own cover, so the later one is not the one shown.
+        assert_eq!(
+            [1, 2, 3, 4].map(|game| index.cover_by_name(game)),
+            [false, true, true, false]
+        );
     }
 }

@@ -652,6 +652,9 @@ impl State {
         {
             ui.add(egui::Label::new(note).wrap());
         }
+        if index.is_some_and(|index| index.cover_by_name(id)) {
+            ui.weak("This cover was matched by name only. It is likely right, but not verified.");
+        }
         super::artwork_fill::show_added(ui, game);
         changed
     }
