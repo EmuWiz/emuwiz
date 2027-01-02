@@ -440,24 +440,6 @@ impl GameRecord {
         })
     }
 
-    /// Every answer here came from a search for pictures alone, so a run that
-    /// wants details too is not done with this game.
-    pub fn asked_for_pictures_only(&self) -> bool {
-        self.has_provider_answers()
-            && self
-                .providers
-                .keys()
-                .chain(self.not_found.keys())
-                .all(|provider| {
-                    self.asked_for.get(provider).is_some_and(|asked| {
-                        asked
-                            .fields
-                            .iter()
-                            .all(|field| *field == MetadataField::Title)
-                    })
-                })
-    }
-
     /// Records "not found", unless a used or reviewed record exists: a
     /// provider outage or a changed search must not erase what was accepted.
     pub fn mark_not_found(&mut self, provider: Provider, now_unix_seconds: u64) {

@@ -6,6 +6,7 @@ use super::super::evidence::VerifiedName;
 use super::super::http::UreqEngineTransport;
 use super::super::http::test_server::{Response, TestServer};
 use super::super::provider::{AssetReference, Capabilities};
+use super::super::provider_registry::details_not_asked;
 use super::super::store::{Suggestion, resolve_game, suggestions};
 use super::*;
 use crate::metadata_aggregation::AggregationInput;
@@ -850,7 +851,18 @@ fn a_search_for_a_cover_alone_leaves_nothing_out_of_a_later_full_one() {
         fixture.store.load(&evidence.key).unwrap()
     };
     let record = look(&cover);
-    assert!(record.asked_for_pictures_only());
+    // A later run for details is not done with it, also when Libretro, which
+    // has none, answered; without a provider of details it is.
+    let may_ask = [Provider::LibretroThumbnails, Provider::Igdb];
+    assert!(details_not_asked(&record, &may_ask));
+    let mut libretro = record.clone();
+    let held = libretro.providers.remove(&Provider::Igdb).unwrap();
+    libretro.asked_for.clear();
+    libretro
+        .providers
+        .insert(Provider::LibretroThumbnails, held);
+    assert!(details_not_asked(&libretro, &may_ask));
+    assert!(!details_not_asked(&libretro, &may_ask[..1]));
     look(&cover);
     assert_eq!(provider.calls(), 1, "the same question is not repeated");
     look(&fields_only(GENRE));
@@ -863,6 +875,7 @@ fn a_search_for_a_cover_alone_leaves_nothing_out_of_a_later_full_one() {
         assert!(held.assets.iter().any(|asset| asset.kind == *kind));
     }
     assert!(record.asked_for.is_empty(), "asked for all it offers");
+    assert!(!details_not_asked(&record, &may_ask));
     let calls = provider.calls();
     look(&ScrapeRequest::default());
     assert_eq!(provider.calls(), calls);

@@ -24,6 +24,7 @@ use super::policy::{ProviderPolicy, load_policy, save_policy};
 use super::provider::ScrapeOutcome;
 use super::provider_status::{ProviderStatus, key_is_set, provider_status};
 use super::providers::{igdb::Igdb, steamgriddb::SteamGridDb};
+use super::store::GameRecord;
 use crate::metadata_aggregation::{AssetKind, MetadataField, Provider};
 
 /// What the person types to connect a provider.
@@ -87,6 +88,44 @@ pub enum Cost {
 /// A provider that is not listed counts as one that may charge.
 pub fn is_free(provider: Provider) -> bool {
     descriptor(provider).is_some_and(|descriptor| descriptor.cost == Cost::Free)
+}
+
+/// Whether the provider can be asked as it is set up: it needs no key, or the
+/// key is there. Only the key's existence is looked at.
+pub fn has_needed_key(engine_root: &Path, provider: Provider) -> bool {
+    descriptor(provider).is_some_and(|descriptor| match descriptor.credential {
+        CredentialKind::None => true,
+        // Set up in another part of the app, which hands it over itself.
+        CredentialKind::ElsewhereInApp => false,
+        CredentialKind::ApiKey | CredentialKind::ClientIdAndSecret => {
+            descriptor.fields.iter().all(|field| field.optional)
+                || key_is_set(engine_root, provider)
+        }
+    })
+}
+
+fn describes_games(provider: Provider) -> bool {
+    descriptor(provider)
+        .is_some_and(|descriptor| descriptor.metadata.contains(&MetadataField::Description))
+}
+
+/// A search for pictures alone leaves a game without its description: a run
+/// that wants details is not done with it while one of `may_ask` could give
+/// them and nobody was asked.
+pub fn details_not_asked(record: &GameRecord, may_ask: &[Provider]) -> bool {
+    may_ask.iter().any(|provider| describes_games(*provider))
+        && !record
+            .providers
+            .keys()
+            .chain(record.not_found.keys())
+            .any(|provider| {
+                describes_games(*provider)
+                    && !record.was_not_asked(
+                        *provider,
+                        std::iter::once(MetadataField::Description),
+                        std::iter::empty(),
+                    )
+            })
 }
 
 /// A button's work: ask the provider something small with the saved key.

@@ -19,13 +19,13 @@ use archivefs_core::metadata_engine::{
     limiter::{Priority, RequestLimiter},
     now_unix,
     policy::{ProviderPolicy, load_policy},
-    provider_registry::is_free,
+    provider_registry::{has_needed_key, is_free},
     room_left,
     runner::{RunSettings, engine_root, with_engine},
     store::{MetadataStore, RecordState, add_candidates},
 };
 use eframe::egui;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -77,15 +77,14 @@ pub(super) fn line() -> String {
         .clone()
 }
 
-/// A game to ask about, by its content: a copy, a move or a new name does not
+/// A game to ask about, by its file's content: a copy, a move or a new name does not
 /// make it another game.
 struct Wanted {
     archive: PersistedArchive,
     key: String,
 }
 
-/// The engine's own key for a game: its content, or its place while that is
-/// not known.
+/// The key of a game's file, or of its place while its content is not known.
 fn key_of(game: &Game) -> String {
     game.dat_exact_hashes
         .as_ref()
@@ -351,6 +350,7 @@ fn wanted(
     romm: &Romm,
 ) -> Vec<Wanted> {
     let away = index.late.get().map(|late| &late.not_looked);
+    let removed = removed_keys(added);
     library
         .games
         .iter()
@@ -364,9 +364,7 @@ fn wanted(
             archive: game.archive.clone(),
             key: key_of(game),
         })
-        .filter(|game| {
-            !added.get(&game.key).is_some_and(|entry| entry.undone) && kept.is_due(game, now_unix())
-        })
+        .filter(|game| !removed.contains(&game.key) && kept.is_due(game, now_unix()))
         .collect()
 }
 
@@ -475,6 +473,10 @@ struct Entry {
     from: Option<Provider>,
     /// Providers whose answers were stored first by this search.
     answers: Vec<Provider>,
+    /// The window's own keys ([`key_of`]) of the games this is for. A game in
+    /// an archive is known there by the archive, and to the engine by itself.
+    #[serde(default)]
+    windows: BTreeSet<String>,
     at: u64,
     #[serde(default)]
     undone: bool,
@@ -499,12 +501,22 @@ fn read_added(root: &Path) -> Added {
                         entry.answers.push(*provider);
                     }
                 }
+                entry.windows.extend(first.windows.iter().cloned());
                 entry.cover = entry.cover.or_else(|| first.cover.clone());
                 entry.from = entry.from.or(first.from);
             }
             added.insert(entry.key.clone(), entry);
             added
         })
+}
+
+/// Every key of the games whose automatic cover the person removed.
+fn removed_keys(added: &Added) -> HashSet<String> {
+    added
+        .values()
+        .filter(|entry| entry.undone)
+        .flat_map(|entry| entry.windows.iter().chain([&entry.key]).cloned())
+        .collect()
 }
 
 fn write_added(root: &Path, entry: &Entry) -> Result<(), String> {
@@ -517,10 +529,6 @@ fn write_added(root: &Path, entry: &Entry) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// Takes away what the search added, for one game or for all: the cover's
-/// file in the picture store and the answers stored with it. What the person
-/// confirmed or chose since stays. These games are not looked up again.
-/// Returns the number of covers removed.
 /// What was stored for a game before the search came to it.
 #[derive(Debug, Default, PartialEq)]
 struct Before {
@@ -547,6 +555,10 @@ impl Before {
     }
 }
 
+/// Takes away what the search added, for one game or for all: the cover's
+/// file in the picture store and the answers stored with it. What the person
+/// confirmed or chose since stays. These games are not looked up again.
+/// Returns the number of covers removed.
 fn undo(root: &Path, only: Option<&str>) -> Result<usize, String> {
     let _wanted = EngineLock::wait_for_job(root, Duration::from_secs(60));
     let _job = EngineLock::try_job(root)?;
@@ -616,23 +628,63 @@ fn undo(root: &Path, only: Option<&str>) -> Result<usize, String> {
 }
 
 /// The covers added and not removed, by game file, for the pages.
-static SHOWN: Mutex<BTreeMap<String, Provider>> = Mutex::new(BTreeMap::new());
+static SHOWN: Mutex<Shown> = Mutex::new(Shown {
+    covers: BTreeMap::new(),
+    windows: BTreeMap::new(),
+});
 /// Covers were removed: the index in use still names them.
 static REMOVED: AtomicBool = AtomicBool::new(false);
 static REMOVING: AtomicBool = AtomicBool::new(false);
 
-fn shown() -> std::sync::MutexGuard<'static, BTreeMap<String, Provider>> {
+fn shown() -> std::sync::MutexGuard<'static, Shown> {
     SHOWN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn show_all(added: &Added) {
-    *shown() = added
-        .values()
-        .filter(|entry| !entry.undone && entry.cover.is_some())
-        .filter_map(|entry| Some((entry.key.clone(), entry.from?)))
-        .collect();
+    *shown() = Shown::from(added);
+}
+
+/// The covers added, by the engine's key, and which game of the window has
+/// which.
+struct Shown {
+    covers: BTreeMap<String, Provider>,
+    windows: BTreeMap<String, String>,
+}
+
+impl Shown {
+    fn from(added: &Added) -> Self {
+        let here = || {
+            added
+                .values()
+                .filter(|entry| !entry.undone && entry.cover.is_some())
+        };
+        Self {
+            covers: here()
+                .filter_map(|entry| Some((entry.key.clone(), entry.from?)))
+                .collect(),
+            windows: here()
+                .flat_map(|entry| {
+                    entry
+                        .windows
+                        .iter()
+                        .map(|window| (window.clone(), entry.key.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// The engine's key and the source of a game's added cover.
+    fn of(&self, window: &str) -> Option<(String, Provider)> {
+        let key = self.windows.get(window).map_or(window, String::as_str);
+        Some((key.to_string(), *self.covers.get(key)?))
+    }
+
+    /// An added cover is this game's too, and that is not noted yet.
+    fn shares(&self, key: &str, window: &str) -> bool {
+        self.covers.contains_key(key) && self.windows.get(window).is_none_or(|noted| noted != key)
+    }
 }
 
 fn remove_in_background(only: Option<String>, wake: egui::Context) {
@@ -657,8 +709,7 @@ fn remove_in_background(only: Option<String>, wake: egui::Context) {
 
 /// On a game's page: where its automatic cover came from, and its Undo.
 pub(super) fn show_added(ui: &mut egui::Ui, game: &Game) {
-    let key = key_of(game);
-    let Some(from) = shown().get(&key).copied() else {
+    let Some((key, from)) = shown().of(&key_of(game)) else {
         return;
     };
     ui.horizontal_wrapped(|ui| {
@@ -732,12 +783,7 @@ fn asked_words(may: &[Provider], were: &[Provider]) -> Option<String> {
     if !were.is_empty() {
         return Some(format!("Asking: {}.", names(were)));
     }
-    (!may.is_empty()).then(|| {
-        format!(
-            "May ask: {}. One that needs a key is asked only when you have saved it.",
-            names(may)
-        )
-    })
+    (!may.is_empty()).then(|| format!("May ask: {}.", names(may)))
 }
 
 static NUMBERS: Mutex<Option<Numbers>> = Mutex::new(None);
@@ -804,11 +850,17 @@ pub(super) struct State {
 }
 
 /// RomM answers from its copy on this computer, already in the index. One that
-/// may charge waits for the person's yes.
-fn askable(policy: &ProviderPolicy, settings: &CatchUpSettings) -> Vec<Provider> {
+/// may charge waits for the person's yes, and one without its key for that:
+/// it counts as another provider once it is there.
+fn askable(
+    policy: &ProviderPolicy,
+    settings: &CatchUpSettings,
+    has_key: &dyn Fn(Provider) -> bool,
+) -> Vec<Provider> {
     let mut providers = policy.askable_order();
     providers.retain(|provider| {
         *provider != Provider::Romm
+            && has_key(*provider)
             && (is_free(*provider) || settings.cost_agreed.contains(provider))
     });
     providers
@@ -853,7 +905,8 @@ fn run(
         return Err("one of your picture folders is not available".into());
     }
     let policy = load_policy(&root)?;
-    let asked_with = askable(&policy, &settings);
+    let has_key = |provider| has_needed_key(&root, provider);
+    let asked_with = askable(&policy, &settings, &has_key);
     if asked_with.is_empty() {
         say("No provider may be asked for missing covers.".into());
         return Ok(Ended::Done);
@@ -930,9 +983,16 @@ fn run(
             return Ok(Went::On(0));
         }
         // The person changed who may be asked: started again with those.
-        if askable(&load_policy(&root)?, &CatchUpSettings::load(&root)) != asked_with {
+        if askable(
+            &load_policy(&root)?,
+            &CatchUpSettings::load(&root),
+            &has_key,
+        ) != asked_with
+        {
             return Ok(Went::Stopped);
         }
+        // Read each time: one can be removed while this goes on.
+        let removed = removed_keys(&read_added(&root));
         let (mut went, mut stopped) = (0, false);
         let mut unrecorded = None;
         let ran = with_engine(
@@ -977,6 +1037,8 @@ fn run(
                     let answer = match evidence {
                         // Not known what is there already: left alone.
                         _ if before.is_err() => Answer::Partly,
+                        // The person removed this cover, perhaps from a copy.
+                        Ok(evidence) if removed.contains(evidence.key.as_str()) => Answer::Skipped,
                         // The person chose this cover.
                         Ok(_) if before.as_ref().is_ok_and(|before| before.chosen) => {
                             Answer::Skipped
@@ -1012,7 +1074,9 @@ fn run(
                                     .into_iter()
                                     .find(|picture| picture.kind == AssetKind::CoverFront);
                                 let fetched = cover.as_ref().filter(|_| report.downloaded > 0);
-                                if fetched.is_some() || !answers.is_empty() {
+                                // A copy in another archive shares the cover.
+                                let shares = shown().shares(report.key.as_str(), &wanted.key);
+                                if fetched.is_some() || !answers.is_empty() || shares {
                                     let noted = write_added(
                                         &root,
                                         &Entry {
@@ -1021,6 +1085,7 @@ fn run(
                                             cover: fetched.map(|cover| cover.path.clone()),
                                             from: fetched.map(|cover| cover.provenance.provider),
                                             answers,
+                                            windows: BTreeSet::from([wanted.key.clone()]),
                                             at: now_unix(),
                                             undone: false,
                                         },
@@ -1031,9 +1096,15 @@ fn run(
                                     }
                                 }
                                 if let Some(cover) = fetched {
-                                    shown().insert(
+                                    shown().covers.insert(
                                         report.key.as_str().to_string(),
                                         cover.provenance.provider,
+                                    );
+                                }
+                                if fetched.is_some() || shares {
+                                    shown().windows.insert(
+                                        wanted.key.clone(),
+                                        report.key.as_str().to_string(),
                                     );
                                 }
                                 if let Some(cover) = cover {
@@ -1182,7 +1253,7 @@ impl App {
         let Some(numbers) = *numbers() else {
             return;
         };
-        let added = shown().len();
+        let added = shown().covers.len();
         if numbers.without == 0 && added == 0 {
             return;
         }
@@ -1498,6 +1569,7 @@ mod tests {
             cover: Some(cover),
             from: Some(from),
             answers: vec![from],
+            windows: BTreeSet::from([format!("file of {name}")]),
             at: 1,
             undone: false,
         };
@@ -1591,6 +1663,7 @@ mod tests {
             cover: cover.map(PathBuf::from),
             from: cover.map(|_| Provider::Igdb),
             answers: answers.to_vec(),
+            windows: BTreeSet::new(),
             at: 1,
             undone: false,
         };
@@ -1668,12 +1741,18 @@ mod tests {
         let mut policy = ProviderPolicy::default();
         policy.set_consent(Provider::SteamGridDb, true);
         let mut settings = CatchUpSettings::default();
-        let asked = askable(&policy, &settings);
+        let asked = askable(&policy, &settings, &|_| true);
         assert!(asked.contains(&Provider::LibretroThumbnails));
         assert!(!asked.contains(&Provider::SteamGridDb));
         assert!(!asked.contains(&Provider::TheGamesDb));
         settings.cost_agreed.insert(Provider::SteamGridDb);
-        assert!(askable(&policy, &settings).contains(&Provider::SteamGridDb));
+        assert!(askable(&policy, &settings, &|_| true).contains(&Provider::SteamGridDb));
+        // Without its key it is not among those asked, so saving the key is a
+        // change and every game is asked about again.
+        let keyless = askable(&policy, &settings, &|provider| {
+            provider != Provider::SteamGridDb
+        });
+        assert!(!keyless.contains(&Provider::SteamGridDb));
     }
 
     #[test]
@@ -1692,5 +1771,37 @@ mod tests {
                 answers: vec![Provider::LibretroThumbnails],
             })
         );
+    }
+
+    #[test]
+    fn a_game_in_an_archive_has_its_undo_and_stays_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let entry = added(root, "one", RecordState::Accepted);
+        // The window knows the archive's checksum, the engine the game's.
+        let from = Provider::LibretroThumbnails;
+        let shown = Shown::from(&read_added(root));
+        assert_eq!(shown.of("file of one"), Some((entry.key.clone(), from)));
+        assert_eq!(shown.of("file of two"), None);
+        assert!(shown.shares(&entry.key, "file of two"));
+        assert!(!shown.shares(&entry.key, "file of one"));
+        // The same game in another archive.
+        let copy = Entry {
+            cover: None,
+            from: None,
+            answers: Vec::new(),
+            windows: BTreeSet::from(["file of two".to_string()]),
+            ..entry.clone()
+        };
+        write_added(root, &copy).unwrap();
+        let shown = Shown::from(&read_added(root));
+        for window in ["file of one", "file of two"] {
+            assert_eq!(shown.of(window), Some((entry.key.clone(), from)));
+        }
+        assert_eq!(undo(root, Some(&entry.key)), Ok(1));
+        let removed = removed_keys(&read_added(root));
+        for key in ["file of one", "file of two", &entry.key] {
+            assert!(removed.contains(key), "{key}");
+        }
     }
 }
