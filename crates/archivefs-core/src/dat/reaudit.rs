@@ -102,9 +102,11 @@ pub const MAX_CATALOGUES_PER_SYSTEM: usize = 512;
 /// served from memory after the first read.
 pub const MAX_BYTES_PER_POOL_SET: u64 = 512 * 1024 * 1024;
 
+const CATALOGUE_SET: &str = "catalogue-set:";
+
 /// The key re-check notes for a system's catalogue set are kept under.
 pub fn catalogue_set_key(platform: &str) -> String {
-    format!("catalogue-set:{platform}")
+    format!("{CATALOGUE_SET}{platform}")
 }
 
 /// Why a saved row cannot be checked again right now.
@@ -2505,14 +2507,31 @@ pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool
 /// matched exactly by two lists is named by the primary one.
 const DIM_IMAGES_COMPARED: &str = " (disk images compared)";
 
-/// An X68000 "catalogues disagree" note written before that rule (it lacks
-/// [`DIM_IMAGES_COMPARED`]): asked again, as a failure that can pass is
+/// The same for the systems whose files may carry a cartridge header, since a
+/// list that leaves it out and one that keeps it no longer disagree by that.
+const HEADERS_COMPARED: &str = " (with and without header compared)";
+
+/// What ends a "catalogues disagree" note of `platform` made by the rule that
+/// settles more of them than before; `None` where no such rule came later.
+fn compared_mark(platform: &str) -> Option<&'static str> {
+    if super::dim_contents::is_x68000(Some(platform)) {
+        Some(DIM_IMAGES_COMPARED)
+    } else {
+        super::header_match::header_kind_for_platform(platform).map(|_| HEADERS_COMPARED)
+    }
+}
+
+/// A "catalogues disagree" note written before its system's later rule (it
+/// lacks the [`compared_mark`]): asked again, as a failure that can pass is
 /// (after the usual wait), then settled by the marked note it leaves. Only
-/// those notes: no other X68000 answer and no other system is touched.
-fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
-    note.dat_source_id == catalogue_set_key(super::dim_contents::PLATFORM)
-        && note.reason.starts_with(CATALOGUES_DISAGREE)
-        && !note.reason.ends_with(DIM_IMAGES_COMPARED)
+/// those notes: no other answer and no other system is touched.
+fn disagreement_before_later_rule(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.reason.starts_with(CATALOGUES_DISAGREE)
+        && note
+            .dat_source_id
+            .strip_prefix(CATALOGUE_SET)
+            .and_then(compared_mark)
+            .is_some_and(|mark| !note.reason.ends_with(mark))
 }
 
 /// Disagreements saved in the wording used before exact hashes settled names
@@ -2539,7 +2558,7 @@ fn checked_before_other_catalogues(
     let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
         .iter()
         .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note);
+        || disagreement_before_later_rule(note);
     (outdated_answer || earlier_disagreement)
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
@@ -2564,7 +2583,7 @@ pub fn prior_attempt(
     }
     if catalogue_sha256 == Some(then)
         && reason_is_definitive(&note.reason)
-        && !disagreement_before_dim_naming(note)
+        && !disagreement_before_later_rule(note)
     {
         return Some(PriorAttempt::Settled);
     }
@@ -3600,13 +3619,12 @@ fn run_pool_set(
             }
             Settled::Ambiguous(mut why) => {
                 totals.ambiguous += 1;
-                // Marks an X68000 disagreement made by the rule that names a
-                // DIM image matched exactly by two lists: such a note stays
-                // settled; an unmarked older one is asked again.
-                if super::dim_contents::is_x68000(Some(&group.platform))
-                    && why.starts_with(CATALOGUES_DISAGREE)
+                // A disagreement made by the system's later rule is marked
+                // and stays settled; an unmarked older one is asked again.
+                if why.starts_with(CATALOGUES_DISAGREE)
+                    && let Some(mark) = compared_mark(&group.platform)
                 {
-                    why.push_str(DIM_IMAGES_COMPARED);
+                    why.push_str(mark);
                 }
                 outcome.settled_notes.push((*id, path, why));
             }
