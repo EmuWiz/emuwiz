@@ -730,6 +730,9 @@ pub(super) enum PreviewMsg {
     /// read lists every installed catalogue: 4.7 s on the drawing thread the
     /// first time after a start).
     Needs(catalogue_route::Needs),
+    /// The names saved for games their catalogues name differently, with
+    /// what the person decided, read on the worker in one query.
+    Names(name_choice::Saved),
     Done,
 }
 
@@ -810,6 +813,80 @@ pub(super) enum RowFilter {
     /// A second copy of a game: its catalogue name is already the name of
     /// another copy beside it on the page. Nothing is renamed or merged.
     SecondCopy,
+    /// No catalogue for its system is in use, so it cannot be checked.
+    NeedsCatalogue,
+    /// Its file changed since the check: it has to be verified again.
+    FileChanged,
+    /// Its storage cannot be reached now, by the collection's one count.
+    OutOfReach,
+    /// The storage is read-only here: the file cannot be renamed on disk.
+    ReadOnlyHere,
+    /// Not renamed for a reason of its own, said in its row.
+    Other,
+}
+
+impl RowFilter {
+    /// The pills that between them hold every game exactly once, in the
+    /// order they are shown: their counts always add up to All.
+    pub(super) const PARTS: [RowFilter; 14] = [
+        RowFilter::Ready,
+        RowFilter::Review,
+        RowFilter::LeftOut,
+        RowFilter::NotChecked,
+        RowFilter::NoMatch,
+        RowFilter::NeedsCatalogue,
+        RowFilter::FileChanged,
+        RowFilter::OutOfReach,
+        RowFilter::ReadOnlyHere,
+        RowFilter::KeepsName,
+        RowFilter::ArcadeSet,
+        RowFilter::SecondCopy,
+        RowFilter::Unchanged,
+        RowFilter::Other,
+    ];
+}
+
+/// The one pill a game is counted under (owner 2027-01-01: "Never count one
+/// game in multiple mutually exclusive identification categories", and a
+/// system's games must all be accounted for). Every game gets exactly one.
+pub(super) fn part_of(
+    state: &RuleState,
+    row: &RuleRow,
+    unchanged_rows: &std::collections::HashMap<&std::path::Path, &str>,
+) -> RowFilter {
+    if row.preview.is_ok() {
+        return if state.excluded.contains(&row.source) {
+            RowFilter::LeftOut
+        } else {
+            RowFilter::Ready
+        };
+    }
+    // Before the question for a decision: a second copy of a game leaves
+    // nothing to decide, though its rename is refused like a real conflict.
+    if is_extra_copy(row) || second_copy_in(unchanged_rows, row) {
+        return RowFilter::SecondCopy;
+    }
+    if needs_decision(state, row) {
+        return RowFilter::Review;
+    }
+    if arcade_set(row) {
+        return RowFilter::ArcadeSet;
+    }
+    if unchanged(row) {
+        return RowFilter::Unchanged;
+    }
+    match not_ready(state, row) {
+        Some(NotReady::AwaitingFirstCheck) => RowFilter::NotChecked,
+        Some(NotReady::CheckedNoMatch) => RowFilter::NoMatch,
+        Some(NotReady::NoSuitableCatalogue) => RowFilter::NeedsCatalogue,
+        Some(NotReady::VerificationRequired) => RowFilter::FileChanged,
+        Some(NotReady::OutOfReach) => RowFilter::OutOfReach,
+        Some(NotReady::CannotRenameHere) => RowFilter::ReadOnlyHere,
+        Some(NotReady::TitleOnly) => RowFilter::KeepsName,
+        Some(NotReady::NeedsDecision) => RowFilter::Review,
+        None if keeps_name(row) => RowFilter::KeepsName,
+        None => RowFilter::Other,
+    }
 }
 
 /// The catalogue name this row would take is already the file name of
@@ -985,13 +1062,18 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                 && !settled_against_current_lists(state, row)
                 // A game never checked is not checked "again": it is under
                 // "Awaiting first check" only, with its own Check button.
-                && not_ready(state, row) != Some(NotReady::AwaitingFirstCheck)
+                // One that cannot be reached cannot be read either.
+                && !matches!(
+                    not_ready(state, row),
+                    Some(NotReady::AwaitingFirstCheck | NotReady::OutOfReach)
+                )
         })
         .map(|row| row.source.clone())
         .collect()
 }
 
 /// Which of the two check pills a row belongs to.
+#[cfg(test)]
 pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) -> bool {
     if row.preview.is_ok() {
         return false;
@@ -1037,6 +1119,16 @@ pub(super) struct RuleState {
     /// Systems of these games with no catalogue installed, known before any
     /// check from what is installed (empty when that cannot be proven).
     no_catalogue_for: std::collections::BTreeSet<String>,
+    /// Games whose storage cannot be reached, as the collection's one count
+    /// placed them (the same answer Identify Games shows), and which count
+    /// and how many library games that was read from.
+    out_of_reach: std::collections::HashSet<std::path::PathBuf>,
+    out_of_reach_from: (u64, usize),
+    /// That count is being made again, or waits for its turn.
+    counting_again: bool,
+    /// The saved names and decisions for games their catalogues name
+    /// differently, by the game's path.
+    pub(super) saved_names: name_choice::Saved,
     /// The main list each system of these games still needs, read with
     /// `no_catalogue_for` (a disc system's Redump list for CHD images while
     /// only its TOSEC list is there, say).
@@ -1398,14 +1490,16 @@ impl RuleState {
             }
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
+                    let _ = sender.send(PreviewMsg::Names(name_choice::read(&db, &games)));
                     // Read from the person's settings, on the worker.
-                    let catalogues = if cfg!(test) {
-                        Default::default()
-                    } else {
-                        archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
-                            .map(|loaded| loaded.configured())
-                            .unwrap_or_default()
-                    };
+                    let lists = (!cfg!(test))
+                        .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
+                        .and_then(Result::ok);
+                    let catalogues = lists
+                        .as_ref()
+                        .map(|loaded| loaded.configured())
+                        .unwrap_or_default();
+                    let systems_of = arcade_systems_of(&games);
                     archivefs_core::dat::rom_organisation::name_sources::preview_by_rule_streaming(
                         &db,
                         &games,
@@ -1416,7 +1510,13 @@ impl RuleState {
                         &saves,
                         with_folder,
                         Some(&control),
-                        &mut |chunk| {
+                        &mut |mut chunk| {
+                            archivefs_core::dat::arcade_titles::name_rows(
+                                &mut chunk,
+                                |path| systems_of.get(path).map(String::as_str),
+                                lists.as_ref(),
+                                &catalogues,
+                            );
                             titles::read_package_kinds(&chunk);
                             titles::probe_read_only(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));
@@ -1549,6 +1649,7 @@ impl RuleState {
                         by_system::know_systems_of(&mut self.platforms, &self.last_games, &chunk);
                         self.rows.extend(chunk);
                     }
+                    Ok(PreviewMsg::Names(names)) => self.saved_names = names,
                     Ok(PreviewMsg::Needs(needs)) => {
                         self.no_catalogue_for = needs.none_for;
                         self.no_list_known = needs.unknown;
@@ -1606,7 +1707,10 @@ impl RuleState {
                         if lacking.is_empty() {
                             String::new()
                         } else {
-                            format!("; no answer for: {}", lacking.join(" | "))
+                            format!(
+                                "; not a row of their own (a disc of a set, or no answer): {}",
+                                lacking.join(" | ")
+                            )
                         }
                     );
                 }
@@ -1971,6 +2075,16 @@ impl RuleState {
         })
     }
 
+    /// While a preview has been on one game for two seconds or more: what to
+    /// say, so a count that stands still is never silent (owner 2027-01-01).
+    pub fn slow_game_words(&self) -> Option<String> {
+        let (path, waited) = self
+            .control
+            .as_ref()?
+            .long_in_hand(std::time::Duration::from_secs(2))?;
+        Some(slow_game_words(&path, waited))
+    }
+
     /// Reads the file of a catalogue name that needs a recheck again, on a
     /// worker; a match makes the name applicable and previews again.
     pub fn start_recheck(&mut self, path: std::path::PathBuf, candidate: CandidateName) {
@@ -2137,33 +2251,24 @@ impl RuleState {
     }
 
     fn listed_now(&self) -> Vec<usize> {
-        let unchanged_rows =
-            (self.filter == RowFilter::SecondCopy).then(|| unchanged_by_place(&self.rows));
+        let unchanged_rows = RowFilter::PARTS
+            .contains(&self.filter)
+            .then(|| unchanged_by_place(&self.rows));
         self.rows
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                let kept = !self.excluded.contains(&row.source);
                 (self.system.is_empty() || self.platform_of(&row.source) == self.system)
                     && match self.filter {
                         RowFilter::All => true,
-                        RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => needs_decision(self, row),
-                        RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Titles => self.title_ready(row),
-                        RowFilter::Unchanged => unchanged(row),
-                        RowFilter::KeepsName => keeps_name(row) && !arcade_set(row),
-                        RowFilter::ArcadeSet => arcade_set(row),
-                        RowFilter::NoMatch | RowFilter::NotChecked => {
-                            check_pill(self, row, self.filter)
-                        }
-                        RowFilter::SecondCopy => unchanged_rows
+                        part => unchanged_rows
                             .as_ref()
-                            .is_some_and(|index| second_copy_in(index, row)),
+                            .is_some_and(|index| part_of(self, row, index) == part),
                     }
             })
             .map(|(index, _)| index)
@@ -2329,6 +2434,7 @@ impl App {
     /// keeps Activity saying that an Apply is running.
     pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
         let finished = self.rename_rule.poll();
+        self.note_games_out_of_reach();
         self.settle_earlier_undo_attempts();
         if !self.rename_rule.last_transaction.is_empty() {
             let undone: std::collections::BTreeSet<&str> = self
@@ -2363,6 +2469,35 @@ impl App {
         if self.rename_rule.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Hands the page the games the collection's count found out of reach:
+    /// once per count or library read, and without looking at any drive.
+    fn note_games_out_of_reach(&mut self) {
+        use archivefs_core::dat::collection_counts::WaitingFor;
+        use archivefs_core::dat::game_check::CheckWhy;
+        self.rename_rule.counting_again = self.auto_identify.counting_again();
+        let Some(counts) = &self.auto_identify.counts else {
+            return;
+        };
+        let from = (self.auto_identify.counts_made, self.library.games.len());
+        if self.rename_rule.out_of_reach_from == from {
+            return;
+        }
+        self.rename_rule.out_of_reach_from = from;
+        let away = self
+            .library
+            .games
+            .iter()
+            .filter(|game| {
+                counts
+                    .by_game
+                    .get(&game.archive.id)
+                    .is_some_and(|check| check.why == CheckWhy::Waiting(WaitingFor::FileAccess))
+            })
+            .map(|game| game.archive.absolute_path.clone())
+            .collect();
+        self.rename_rule.set_out_of_reach(away);
     }
 
     /// An Undo that paused (library busy) and was finished from Rename Games
@@ -2842,6 +2977,8 @@ pub(super) enum NotReady {
     /// No installed list can check this game (none for its system, none
     /// chosen, or none that lists this kind of file).
     NoSuitableCatalogue,
+    /// Its storage cannot be reached: nothing can be read until it is back.
+    OutOfReach,
     CannotRenameHere,
     TitleOnly,
     /// Catalogues disagree, or the new name is taken.
@@ -2856,6 +2993,7 @@ impl NotReady {
             Self::VerificationRequired => "File changed",
             Self::CheckedNoMatch => "Checked: no match",
             Self::NoSuitableCatalogue => "Needs a catalogue",
+            Self::OutOfReach => "Cannot be reached",
             Self::CannotRenameHere => "Read-only here",
             Self::TitleOnly => "Keeps its name",
             Self::NeedsDecision => "Needs a decision",
@@ -2875,6 +3013,42 @@ pub(super) fn needs_no_catalogue_check(row: &RuleRow) -> bool {
         })
 }
 
+impl RuleState {
+    /// The games whose storage cannot be reached; the pills follow a change.
+    pub(super) fn set_out_of_reach(&mut self, away: std::collections::HashSet<std::path::PathBuf>) {
+        if self.out_of_reach != away {
+            self.out_of_reach = away;
+            self.rows_made_again();
+        }
+    }
+}
+
+fn slow_game_words(path: &std::path::Path, waited: std::time::Duration) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    format!(
+        "Still on \u{201c}{name}\u{201d} ({} s): reading the library and the drive. If another \
+         job is saving to the library, this waits for it to finish. Nothing is stuck and \
+         nothing is changed.",
+        waited.as_secs()
+    )
+}
+
+/// The arcade games of a list, each with its system.
+fn arcade_systems_of(
+    games: &[archivefs_core::dat::rom_organisation::name_sources::RuleGame],
+) -> std::collections::HashMap<std::path::PathBuf, String> {
+    games
+        .iter()
+        .filter(|game| {
+            archivefs_core::dat::rename_policy::system_keeps_file_names(Some(&game.platform))
+        })
+        .map(|game| (game.path.clone(), game.platform.clone()))
+        .collect()
+}
+
 /// An arcade set whose file name is fixed by the set (owner 2027-01-01: such
 /// games are accounted for under one name, never as unchecked or a fault).
 pub(super) fn arcade_set(row: &RuleRow) -> bool {
@@ -2884,6 +3058,36 @@ pub(super) fn arcade_set(row: &RuleRow) -> bool {
     row.preview.as_ref().err().is_some_and(|why| {
         why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
     })
+}
+
+/// A file that is several catalogue entries (an archive holding several
+/// versions of a game): its file name is kept, its title can change.
+pub(super) fn several_entries(row: &RuleRow) -> bool {
+    row.preview.as_ref().err().is_some_and(|why| {
+        archivefs_core::dat::rom_organisation::name_sources::is_checked_several_entries(why)
+    })
+}
+
+/// How far a preview is: how many games were chosen, how many are listed with
+/// their result, how many have one that is not listed yet (it comes with the
+/// next part, or at the end when two games trade names), and how many are
+/// still to come. The four always add up.
+pub(super) fn progress_words(done: usize, total: usize, listed: usize) -> String {
+    use super::browse_play::thousands;
+    let listed = listed.min(total);
+    let done = done.clamp(listed, total);
+    let waiting = done - listed;
+    let held = if waiting == 0 {
+        String::new()
+    } else {
+        format!("{} worked out and listed soon, ", thousands(waiting))
+    };
+    format!(
+        "{} games chosen: {} listed below, {held}{} still to come.",
+        thousands(total),
+        thousands(listed),
+        thousands(total - done)
+    )
 }
 
 /// What the page and Mr Wizzy say about arcade sets: how many keep their
@@ -2914,6 +3118,15 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
     // Counted on its own line, never as "not ready".
     if row.preview.is_err() && needs_no_catalogue_check(row) {
         return None;
+    }
+    // The person already answered for this unchanged game: it keeps its
+    // name and is not asked about again.
+    if row.preview.is_err()
+        && row.refusal.is_none()
+        && name_choice::standing(&state.saved_names, &row.source)
+            == Some(&archivefs_core::dat::name_preference::OwnerChoice::KeepCurrent)
+    {
+        return Some(NotReady::TitleOnly);
     }
     let group = row_group(row);
     // A row the rename itself refused (a real conflict) stays what the
@@ -2956,6 +3169,7 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
                 | CheckState::CatalogueInstalledButUnassigned
                 | CheckState::FormatNotSupported,
             ) => return Some(NotReady::NoSuitableCatalogue),
+            Some(CheckState::StorageUnavailable) => return Some(NotReady::OutOfReach),
             _ => {}
         }
     }
@@ -3067,6 +3281,7 @@ fn keeps_name(row: &RuleRow) -> bool {
     }
     row.preview.as_ref().err().is_some_and(|why| {
         archivefs_core::dat::rom_organisation::name_sources::keeps_its_file_name(why)
+            || archivefs_core::dat::rom_organisation::name_sources::is_checked_several_entries(why)
     })
 }
 
@@ -3249,6 +3464,31 @@ mod tests {
     /// "Use it and check these games" was the first thing to want the
     /// catalogue page in a new window: it found no workflows and said the
     /// list was "not available now".
+    /// The owner's own figures of 2 January 2027: every game is in one part.
+    #[test]
+    fn a_running_preview_says_chosen_listed_waiting_and_to_come() {
+        assert_eq!(
+            progress_words(35_427, 142_874, 35_400),
+            "142,874 games chosen: 35,400 listed below, 27 worked out and listed soon, 107,447 still to come."
+        );
+        assert_eq!(
+            progress_words(0, 9, 0),
+            "9 games chosen: 0 listed below, 9 still to come."
+        );
+        // The list can be read a moment after the counter: never a minus.
+        assert_eq!(
+            progress_words(100, 300, 200),
+            "300 games chosen: 200 listed below, 100 still to come."
+        );
+        let running = RuleState {
+            control: Some(Default::default()),
+            total: 300,
+            ..Default::default()
+        };
+        assert_eq!(running.counts_line(), Some(frame_memo::COUNTS_SO_FAR));
+        assert_eq!(RuleState::default().counts_line(), None);
+    }
+
     #[test]
     fn choosing_a_list_in_a_new_window_makes_the_catalogue_workflows() {
         let context = egui::Context::default();
@@ -4684,6 +4924,72 @@ mod tests {
         );
     }
 
+    /// The sentence above a list names its own reason: never "collection
+    /// archives and 7z files" for arcade sets or for a mixed list.
+    #[test]
+    fn the_line_for_a_list_that_keeps_its_names_gives_the_right_reason() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let kept = |file: &str, why: &str| {
+            let mut row = synthetic_row(1, Vec::new());
+            row.source = format!("/library/{file}").into();
+            row.preview = Err(why.into());
+            row
+        };
+        let arcade = kept("madeup.zip", names::ARCADE_SET_NAMED_ROW);
+        let inside = kept("ratarmount/a.nes", names::IN_COLLECTION_ARCHIVE);
+        let said = |rows: &[RuleRow]| titles::all_keep_their_names(rows);
+        assert_eq!(said(&[]), None);
+        assert_eq!(said(std::slice::from_ref(&arcade)), None);
+        assert!(
+            said(std::slice::from_ref(&inside)).is_some_and(|w| w.contains("collection archives"))
+        );
+        assert_eq!(said(&[inside, arcade]), None);
+    }
+
+    /// Many suggested titles and many accepted ones: both title buttons and
+    /// the Rename button are on the page, and none lies on another.
+    #[test]
+    fn the_title_buttons_never_run_under_the_rename_button() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let mut rows = Vec::new();
+        for n in 0..12 {
+            let mut row = synthetic_row(n, Vec::new());
+            row.source = format!("/library/arcade/set{n}.zip").into();
+            row.preview = Err(names::ARCADE_SET_NAMED_ROW.into());
+            row.agreed = Some(names::CandidateName {
+                stem: format!("Made Up Machine {n}"),
+                label: "catalogue Test".into(),
+                status: names::CandidateStatus::SuggestionOnly,
+                audited: None,
+                disc_tracks: Vec::new(),
+            });
+            rows.push(row);
+        }
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows,
+            ..Default::default()
+        };
+        for n in 0..5 {
+            let path = state.rows[n].source.clone();
+            state.titles.accepted.insert(path);
+        }
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        let at = |words: &str| text_rect(&output, words).unwrap_or_else(|| panic!("{words}"));
+        let buttons = [
+            at("Use 7 suggested titles"),
+            at("Change 5 library titles"),
+            at("Rename 0 games"),
+        ];
+        for (n, one) in buttons.iter().enumerate() {
+            for other in &buttons[n + 1..] {
+                assert!(!one.expand(6.0).intersects(*other), "{one:?} {other:?}");
+            }
+        }
+    }
+
     /// A 7z or RAR that may not be renamed is no fault of the file either.
     #[test]
     fn a_7z_or_rar_that_keeps_its_name_needs_no_review() {
@@ -4768,7 +5074,7 @@ mod tests {
             // (a verified read-only game is ready for a title change), and the
             // games with a title ready have a list of their own.
             assert_eq!(all_text_rects(&output, "Keeps its name").len(), 1);
-            assert!(shown("Title changes (1)"), "{chosen}");
+            assert!(shown("Also: title changes (1)"), "{chosen}");
             assert_eq!(all_text_rects(&output, "Title ready").len(), 1);
             // The filter and the suggestions beside the list, and no chip.
             assert_eq!(all_text_rects(&output, "Needs review").len(), 2);

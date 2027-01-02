@@ -610,7 +610,7 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("10 current games"), "{line}");
     assert!(line.contains("6 verified"), "{line}");
     assert!(line.contains("1 checked, no catalogue entry"), "{line}");
-    assert!(line.contains("3 not checked yet and ready"), "{line}");
+    assert!(line.contains("3 awaiting first check, ready"), "{line}");
     assert!(line.contains("2 old locations"), "{line}");
 }
 
@@ -693,13 +693,13 @@ fn games_that_could_not_be_read_have_a_line_of_their_own() {
     };
     let line = counts_text(&counts);
     assert!(
-        line.contains("1 not checked yet, tried again by itself"),
+        line.contains("1 awaiting first check, tried again by itself"),
         "{line}"
     );
     assert!(!line.contains("ready"), "{line}");
     let lines = system_lines(&counts);
     assert!(
-        lines[0].contains("1 not checked yet, tried again by itself"),
+        lines[0].contains("1 awaiting first check, tried again by itself"),
         "{lines:?}"
     );
 }
@@ -1561,6 +1561,44 @@ fn gaming_mode_holds_identification_like_a_game_until_it_is_switched_off() {
     assert!(state.tick(later, ready()), "carries on by itself");
 }
 
+/// The header offers gaming mode also while EmuWiz itself found a reason to
+/// wait, says that reason beside it, and uses no mark the font lacks.
+#[test]
+fn the_header_offers_gaming_mode_while_a_stream_or_a_game_pauses_the_work() {
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+    let drawn = |activity: Option<String>| {
+        let mut state = State::default();
+        state.note_gaming(activity);
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                state.gaming_mode_control(ui, Instant::now());
+            });
+        });
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        assert!(out.iter().all(|text| !text.contains('●')), "{out:?}");
+        out
+    };
+    use archivefs_core::dat::gaming_guard::{BUSY_STREAM, gaming_mode_words};
+    assert_eq!(drawn(None), [GAMING_MODE_ON]);
+    assert_eq!(
+        drawn(Some(BUSY_STREAM.into())),
+        [GAMING_MODE_ON, PAUSED_BUSY]
+    );
+    assert_eq!(drawn(Some("Sonic".into())), [GAMING_MODE_ON, PAUSED_GAME]);
+    let on = drawn(Some(gaming_mode_words(gaming_mode_choices()[0].1)));
+    assert_eq!(on, [GAMING_MODE_OFF, "Gaming mode on · 1 h left"]);
+}
+
 #[test]
 fn the_shared_status_says_why_identification_waits() {
     let now = Instant::now();
@@ -1686,6 +1724,21 @@ fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
     assert!(state.counts_stale, "counted again by itself");
 }
 
+/// A damaged file of name choices is not "the library cannot be read": the
+/// page says which file it is and what to do.
+#[test]
+fn a_damaged_file_of_name_choices_is_said_as_it_is() {
+    use archivefs_core::CHOICES_DAMAGED;
+    let mut state = State {
+        counts_error: Some(format!("database: {CHOICES_DAMAGED} Move it away.")),
+        ..State::default()
+    };
+    let said = state.counts_line().unwrap();
+    assert_eq!(said, format!("{CHOICES_DAMAGED} Move it away."));
+    state.counts_error = Some("the drive is away".into());
+    assert_eq!(state.counts_line().as_deref(), Some(LIBRARY_AWAY));
+}
+
 #[test]
 fn a_closed_gate_names_the_process_in_the_way_so_it_can_be_found_and_closed() {
     let hidden = "another copy of EmuWiz seems to be running (PID 4900061, \"emuwiz-gui\", command line unreadable) and EmuWiz cannot look inside it. Close that EmuWiz window or terminal copy, then try again. Organising, renaming and Undo are disabled until then. Nothing was changed";
@@ -1775,13 +1828,29 @@ fn a_reload_that_finds_what_the_last_count_read_does_not_count_again() {
         assert!(!state.counts_stale, "reload {step} found the same files");
         assert_eq!(state.library_loaded, loaded, "reload {step}");
     }
+    // Storage that was away answers again. Nothing was written, but its games
+    // were counted as out of reach: they are counted anew.
+    state.storage_came_back();
+    let t = t0 + FIRST_DELAY * 150;
+    state.tick(t, loading);
+    state.tick(t, ready());
+    assert!(state.counts_stale);
+    assert_eq!(state.library_loaded, loaded + 1);
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never ended");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.counts_stale, "counted once for it");
     // Something wrote to the library: now it is counted again.
     COUNTED_FILES.store(6, Ordering::SeqCst);
     let t = t0 + FIRST_DELAY * 200;
     state.tick(t, loading);
     state.tick(t, ready());
     assert!(state.counts_stale);
-    assert_eq!(state.library_loaded, loaded + 1);
+    assert_eq!(state.library_loaded, loaded + 2);
 }
 
 /// Pages that follow the count (Rename Games' unnamed rows) are told once per

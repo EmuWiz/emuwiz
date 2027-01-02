@@ -26,6 +26,10 @@ pub struct NameCandidate {
     pub sha1: Option<String>,
     pub md5: Option<String>,
     pub crc: Option<String>,
+    /// The file inside the archive that this catalogue matched; none for a
+    /// loose file, or for a result saved before this was recorded.
+    #[serde(default)]
+    pub member: Option<String>,
 }
 
 /// What a decision names: a catalogue and its entry.
@@ -46,10 +50,13 @@ impl NameCandidate {
     /// The region and revision the entry name states, in the words both pages
     /// print.
     pub fn region_and_revision(&self) -> (Option<String>, Option<String>) {
-        let (region, revision) = region_revision_from_name(&self.entry_name);
-        let region = region.or_else(|| tosec_region(&self.entry_name));
-        (region, revision)
+        region_and_revision_of(&self.entry_name)
     }
+}
+
+fn region_and_revision_of(name: &str) -> (Option<String>, Option<String>) {
+    let (region, revision) = region_revision_from_name(name);
+    (region.or_else(|| tosec_region(name)), revision)
 }
 
 /// TOSEC writes regions as country codes.
@@ -118,9 +125,16 @@ fn differs(left: &Option<String>, right: &Option<String>) -> bool {
     matches!((left, right), (Some(l), Some(r)) if !l.eq_ignore_ascii_case(r))
 }
 
-/// Whether the two stand on the same checksum evidence. The strongest hash
-/// both carry decides; with none in common nothing is shown.
+/// Whether the two stand on the same bytes. The same file inside the archive
+/// is the same bytes, even where one catalogue sums them without a header and
+/// another with it. Otherwise the strongest hash both carry decides; with none
+/// in common nothing is shown.
 fn same_evidence(a: &NameCandidate, b: &NameCandidate) -> bool {
+    match (&a.member, &b.member) {
+        (Some(left), Some(right)) if left != right => return false,
+        (Some(_), Some(_)) => return true,
+        _ => {}
+    }
     if differs_size(a, b) {
         return false;
     }
@@ -136,13 +150,14 @@ fn differs_size(a: &NameCandidate, b: &NameCandidate) -> bool {
     matches!((a.size, b.size), (Some(l), Some(r)) if l != r)
 }
 
-fn same_release(a: &NameCandidate, b: &NameCandidate) -> bool {
-    let (a_region, a_revision) = a.region_and_revision();
-    let (b_region, b_revision) = b.region_and_revision();
+/// Whether nothing the two names say makes them different releases.
+pub(super) fn same_release(a: &str, b: &str) -> bool {
+    let (a_region, a_revision) = region_and_revision_of(a);
+    let (b_region, b_revision) = region_and_revision_of(b);
     !differs(&a_region, &b_region)
         // A revision one name states and the other does not is another release.
         && a_revision == b_revision
-        && variant_tags(&a.entry_name) == variant_tags(&b.entry_name)
+        && variant_tags(a) == variant_tags(b)
 }
 
 /// What the owner said about one game.
@@ -249,7 +264,7 @@ pub fn choose(
     let comparable = candidates.iter().enumerate().all(|(i, a)| {
         candidates[i + 1..]
             .iter()
-            .all(|b| same_evidence(a, b) && same_release(a, b))
+            .all(|b| same_evidence(a, b) && same_release(&a.entry_name, &b.entry_name))
     });
     if !comparable {
         return needs_choice();
@@ -279,6 +294,7 @@ mod tests {
             sha1: Some("aa".into()),
             md5: None,
             crc: Some("01".into()),
+            member: None,
         }
     }
 
@@ -326,6 +342,30 @@ mod tests {
         other.crc = None;
         assert!(matches!(
             pick(&[named("a", "Game One (Europe)"), other]),
+            Preference::NeedsChoice { .. }
+        ));
+    }
+
+    #[test]
+    fn one_member_summed_with_and_without_its_header_is_one_dump() {
+        let mut headerless = named("a", "Rampage (USA)");
+        let mut headered = named("b", "Rampage (1989)(Activision)(NTSC)");
+        headered.size = Some(160);
+        headered.sha1 = Some("bb".into());
+        headered.crc = Some("02".into());
+        let two = [headered.clone(), headerless.clone()];
+        assert!(matches!(pick(&two), Preference::NeedsChoice { .. }));
+        headerless.member = Some("Rampage (USA).a78".into());
+        headered.member = Some("Rampage (USA).a78".into());
+        assert_eq!(
+            pick(&[headered.clone(), headerless.clone()]),
+            chosen("a", "Rampage (USA)", Why::Priority)
+        );
+        headered.member = Some("Rampage [b1].a78".into());
+        headered.sha1.clone_from(&headerless.sha1);
+        headered.size = headerless.size;
+        assert!(matches!(
+            pick(&[headered, headerless]),
             Preference::NeedsChoice { .. }
         ));
     }

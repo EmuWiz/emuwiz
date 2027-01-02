@@ -184,6 +184,14 @@ pub(super) fn system_label(id: &str) -> &'static str {
 }
 
 impl Rosetta {
+    /// The system that research would use for this game, as a plain file or inside a ZIP or 7z, and whether it can be offered.
+    /// Before the tools have been asked nothing is known about a system they may well take, so it is not called unsupported.
+    pub(super) fn takes(&self, game: &super::library::Game) -> (Option<&'static str>, bool) {
+        let system = research_system_of(game).or_else(|| archived_research_system_of(game));
+        let supported = system.is_some_and(|s| self.systems.is_empty() || self.system_ready(s));
+        (system, supported)
+    }
+
     /// Opens the Research Centre with this game already ticked (from Game Details), on that game's system.
     pub(super) fn preselect(&mut self, game: i64, system: Option<&str>) {
         self.research.chosen_games = BTreeSet::from([game]);
@@ -1067,6 +1075,14 @@ fn standing_words(standing: Standing) -> (&'static str, Chip) {
     }
 }
 
+/// Whether this page can start the investigation again: only the modes it offers itself. The jobs without a model need
+/// more than the page has (a script, a catalogue entry), so started from here they would end without doing anything.
+fn startable_here(rec: &archivefs_core::research_job::JobRecord) -> bool {
+    rec.request
+        .as_ref()
+        .is_some_and(|q| MODES.iter().any(|m| m.0 == q.mode))
+}
+
 /// What a verified finding needs, each met or missing, with what was done and seen.
 fn criteria_lines(
     rec: &archivefs_core::research_job::JobRecord,
@@ -1372,6 +1388,14 @@ impl App {
                             }
                             // It is waiting and carries on by itself.
                             Some(Outcome::PausedForGame) => return,
+                            _ if !startable_here(rec) => {
+                                wrapped(
+                                    ui,
+                                    "This kind of check cannot be started from this page; what it found is kept.",
+                                    kit::SMALL,
+                                );
+                                return;
+                            }
                             Some(_) => match retry_minutes(rec) {
                                 Some(m) => format!("Try again with {m} minutes"),
                                 None => "Try again".into(),
@@ -1623,11 +1647,7 @@ impl App {
         ui: &mut egui::Ui,
         game: &super::library::Game,
     ) {
-        let system = research_system_of(game);
-        // Before the tools have been asked nothing is known about a system they
-        // may well take, so it is not called unsupported.
-        let supported =
-            system.is_some_and(|s| self.rosetta.systems.is_empty() || self.rosetta.system_ready(s));
+        let (system, supported) = self.rosetta.takes(game);
         if kit::secondary_button(ui, "Investigate with ROSETTA").clicked() {
             self.rosetta.preselect(game.archive.id, system);
             self.go(super::routes::Route::Tool(
@@ -1637,7 +1657,7 @@ impl App {
         if !supported {
             wrapped(
                 ui,
-                "ROSETTA research supports plain Mega Drive and Super Nintendo game files for now; this game is not supported yet.",
+                "ROSETTA research supports Mega Drive and Super Nintendo games for now, as plain files or inside a ZIP or 7z; this game is not supported yet.",
                 kit::SMALL,
             );
         }
@@ -1705,6 +1725,31 @@ mod bridge_text_tests {
         )
         .unwrap();
         assert_eq!(super::end_words(&rec).0, "Found: proven in the emulator");
+    }
+
+    #[test]
+    fn what_to_look_for_a_check_without_a_model_is_not_offered_a_start_that_does_nothing() {
+        let rec = |request: &str| {
+            serde_json::from_str::<archivefs_core::research_job::JobRecord>(&format!(
+                r#"{{"job_key":"k","state":"stopped"{request}}}"#
+            ))
+            .unwrap()
+        };
+        for mode in ["value_search", "switch_check"] {
+            let check = rec(&format!(
+                r#","request":{{"system":"megadrive","mode":"{mode}"}}"#
+            ));
+            assert!(check.retry_offered(), "the record alone would offer it");
+            assert!(!super::startable_here(&check), "{mode}");
+        }
+        // Without a recorded request there is nothing to start either.
+        assert!(!super::startable_here(&rec("")));
+        for (mode, ..) in super::MODES {
+            let model = rec(&format!(
+                r#","request":{{"system":"megadrive","mode":"{mode}"}}"#
+            ));
+            assert!(super::startable_here(&model), "{mode}");
+        }
     }
 
     #[test]

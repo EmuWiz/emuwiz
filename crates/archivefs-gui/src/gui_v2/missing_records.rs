@@ -7,9 +7,14 @@ use std::collections::BTreeSet;
 
 use eframe::egui;
 
+use archivefs_core::catalogue_supersession::SupersessionEvidence;
+
 use super::library::Library;
 use crate::ui::page_kit;
 use crate::ui::theme::blue;
+
+const MOVED: &str = "Moved, as EmuWiz recorded";
+const PROBABLY_MOVED: &str = "Probably moved: contents not compared";
 
 /// Most lines drawn per section; the rest are counted.
 const MOST_LINES: usize = 200;
@@ -21,12 +26,41 @@ pub(super) struct MissingLine {
     pub why: &'static str,
 }
 
-/// An old record that was matched to a file at its new place.
+/// An old record that is linked to a file at another place.
 pub(super) struct MatchedLine {
     pub title: String,
     pub old_path: String,
     pub new_path: String,
     pub why: &'static str,
+    /// Recorded by EmuWiz itself. Otherwise only names, sizes or folders
+    /// agree, and nothing compared the contents.
+    pub proven: bool,
+}
+
+/// The same grading as `catalogue_supersession::successors`: everything but
+/// these is likely, never proven.
+fn proven(evidence: SupersessionEvidence) -> bool {
+    matches!(
+        evidence,
+        SupersessionEvidence::JournalRename
+            | SupersessionEvidence::ArcadeSetMember
+            | SupersessionEvidence::SameStoredChecksum
+    )
+}
+
+/// "5 old records: 2 moved, 3 probably moved".
+fn matched_words(matched: &[MatchedLine]) -> String {
+    let moved = matched.iter().filter(|line| line.proven).count();
+    let parts: Vec<String> = [(moved, "moved"), (matched.len() - moved, "probably moved")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, word)| format!("{count} {word}"))
+        .collect();
+    format!(
+        "{} ({})",
+        count_words(matched.len(), "old record", "old records"),
+        parts.join(", ")
+    )
 }
 
 /// The records of these systems that are known to be missing.
@@ -62,6 +96,7 @@ pub(super) fn matched_lines(library: &Library, systems: &BTreeSet<String>) -> Ve
                 old_path: old.archive.absolute_path.display().to_string(),
                 new_path: now.archive.absolute_path.display().to_string(),
                 why: link.evidence.describe(),
+                proven: proven(link.evidence),
             })
         })
         .collect();
@@ -82,18 +117,15 @@ pub(super) fn show(ui: &mut egui::Ui, library: &Library, systems: &BTreeSet<Stri
         return;
     }
     let title = match (missing.len(), matched.len()) {
-        (0, matched) => format!(
-            "{}: where they went",
-            count_words(matched, "old record", "old records")
-        ),
+        (0, _) => format!("{}: where they went", matched_words(&matched)),
         (missing, 0) => format!(
             "{}: what are they?",
             count_words(missing, "missing record", "missing records")
         ),
-        (missing, matched) => format!(
+        (missing, _) => format!(
             "{} and {}: what are they?",
             count_words(missing, "missing record", "missing records"),
-            count_words(matched, "matched old record", "matched old records")
+            matched_words(&matched)
         ),
     };
     egui::CollapsingHeader::new(egui::RichText::new(title).size(page_kit::BODY))
@@ -132,13 +164,21 @@ pub(super) fn show(ui: &mut egui::Ui, library: &Library, systems: &BTreeSet<Stri
                             .size(page_kit::SMALL),
                         );
                     }
-                    if !matched.is_empty() {
-                        section(ui, "Matched to their new place", &matched, |ui, line| {
+                    let (moved, likely): (Vec<_>, Vec<_>) =
+                        matched.iter().partition(|line| line.proven);
+                    for (heading, lines) in [(MOVED, moved), (PROBABLY_MOVED, likely)] {
+                        if lines.is_empty() {
+                            continue;
+                        }
+                        section(ui, heading, &lines, |ui, line| {
                             ui.label(egui::RichText::new(&line.title).strong());
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Was {}. Now {}. Because {}.",
-                                    line.old_path, line.new_path, line.why
+                                    "Was {}. {} {}. Because {}.",
+                                    line.old_path,
+                                    if line.proven { "Now" } else { "Probably now" },
+                                    line.new_path,
+                                    line.why
                                 ))
                                 .size(page_kit::SMALL)
                                 .color(blue::SECONDARY_TEXT),
@@ -211,5 +251,36 @@ mod tests {
         let other: BTreeSet<String> = ["Sega Saturn".to_owned()].into();
         assert!(missing_lines(&library, &other).is_empty());
         assert!(matched_lines(&library, &systems).is_empty());
+    }
+
+    /// A name and a size that agree are never shown as a proven move.
+    #[test]
+    fn only_what_emuwiz_recorded_is_called_moved() {
+        use SupersessionEvidence as E;
+        for likely in [
+            E::SameNameAndSize,
+            E::CaseOnlyDifference,
+            E::NormalisedNameAndSize,
+            E::FolderThenJournalRename,
+            E::NameOnly,
+            E::ChecksumsDiffer,
+        ] {
+            assert!(!proven(likely), "{likely:?}");
+        }
+        let line = |evidence| MatchedLine {
+            title: "Made Up Game".into(),
+            old_path: "/old/a.zip".into(),
+            new_path: "/new/a.zip".into(),
+            why: E::describe(evidence),
+            proven: proven(evidence),
+        };
+        let mut lines = vec![line(E::SameNameAndSize)];
+        assert_eq!(matched_words(&lines), "1 old record (1 probably moved)");
+        lines.push(line(E::JournalRename));
+        lines.push(line(E::ArcadeSetMember));
+        assert_eq!(
+            matched_words(&lines),
+            "3 old records (2 moved, 1 probably moved)"
+        );
     }
 }

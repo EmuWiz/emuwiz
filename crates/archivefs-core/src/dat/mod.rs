@@ -35,6 +35,7 @@
 pub mod acquisition;
 pub mod amiga_adf_identity;
 pub mod arcade_member_hashes;
+pub mod arcade_titles;
 pub mod archive;
 pub mod archive_mounts;
 pub mod audit;
@@ -86,6 +87,7 @@ pub mod mame_merged_reconstruction;
 pub mod mame_normalizer;
 pub mod managed_sources;
 pub mod model;
+pub mod name_candidates;
 pub mod name_preference;
 /// Neo Geo MVS/AES multi-ROM set coherence: a thin, read-only projection
 /// over the existing `set`/`dependency` engine plus MAME ROM-region role

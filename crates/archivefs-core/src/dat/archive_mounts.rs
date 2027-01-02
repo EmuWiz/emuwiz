@@ -602,6 +602,50 @@ impl ArchiveMounts {
         Some(())
     }
 
+    /// [`Self::kind`] of the storage `path` really leads to. Links are
+    /// followed one part at a time, and every part is judged by the mount
+    /// table before it is looked at: nothing on a network, behind FUSE or on
+    /// storage that cannot be told is ever asked, so nothing there can hold
+    /// this up or be mounted by it. The first such part is the answer.
+    pub fn kind_reached(&self, path: &Path) -> StorageKind {
+        let parts = |path: &Path| -> Vec<std::ffi::OsString> {
+            path.components()
+                .rev()
+                .map(|part| part.as_os_str().to_owned())
+                .collect()
+        };
+        if !path.is_absolute() {
+            return StorageKind::NotKnown;
+        }
+        let mut left = parts(path);
+        let mut real = PathBuf::from("/");
+        let mut links = 0;
+        while let Some(part) = left.pop() {
+            if part == "/" {
+                real = PathBuf::from("/");
+            } else if part == ".." {
+                real.pop();
+                continue;
+            } else {
+                real.push(&part);
+            }
+            let kind = self.kind(&real);
+            if kind != StorageKind::LocalDisk {
+                return kind;
+            }
+            if let Ok(to) = std::fs::read_link(&real) {
+                links += 1;
+                // A ring of links leads nowhere.
+                if links > 40 {
+                    return StorageKind::NotKnown;
+                }
+                real.pop();
+                left.extend(parts(&to));
+            }
+        }
+        StorageKind::LocalDisk
+    }
+
     /// Whether `path` is inside an archive mount.
     pub fn covers(&self, path: &Path) -> bool {
         self.mounts
@@ -1180,6 +1224,45 @@ mod tests {
             ArchiveMounts::parse("").kind(Path::new("/a")),
             StorageKind::NotKnown
         );
+    }
+
+    /// A folder that links to a share is the share, and what lies on one is
+    /// never looked at: the mount table alone answers for it.
+    #[test]
+    fn a_path_is_judged_by_where_its_links_lead_part_by_part() {
+        let dir = tempfile::tempdir().expect("folder");
+        let root = dir.path().canonicalize().expect("real folder");
+        let (share, later) = (root.join("share"), root.join("later"));
+        for folder in [&share, &later, &root.join("games")] {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        let link = |to: &Path, at: &str| {
+            std::os::unix::fs::symlink(to, root.join(at)).expect("link");
+        };
+        link(&share, "nes");
+        link(Path::new("../share/game.zip"), "games/one.zip");
+        link(Path::new("plain.zip"), "games/two.zip");
+        link(&later, "waiting");
+        link(&root.join("ring-b"), "ring-a");
+        link(&root.join("ring-a"), "ring-b");
+        // On the share itself a link leads back to the local disk: it is not
+        // followed, because reading it would already ask the share.
+        link(&root.join("games"), "share/back");
+        let mounts = ArchiveMounts::parse(&format!(
+            "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n\
+             44 36 0:63 / {} rw - nfs4 server:/games rw\n\
+             45 36 0:64 / {} rw - autofs systemd-1 rw\n",
+            share.display(),
+            later.display()
+        ));
+        let at = |path: &str| mounts.kind_reached(&root.join(path));
+        assert_eq!(at("games/two.zip"), StorageKind::LocalDisk);
+        assert_eq!(at("games/missing.zip"), StorageKind::LocalDisk);
+        assert_eq!(at("nes/game.zip"), StorageKind::Network);
+        assert_eq!(at("games/one.zip"), StorageKind::Network);
+        assert_eq!(at("share/back/two.zip"), StorageKind::Network);
+        assert_eq!(at("waiting/game.zip"), StorageKind::NotKnown);
+        assert_eq!(at("ring-a/game.zip"), StorageKind::NotKnown);
     }
 
     #[test]

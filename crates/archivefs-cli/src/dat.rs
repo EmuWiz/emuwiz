@@ -15,6 +15,7 @@ use archivefs_core::dat::parsers::parse_dat_file;
 use serde::Serialize;
 
 mod duel;
+mod names;
 mod recheck;
 
 #[derive(Debug, Serialize)]
@@ -218,7 +219,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         return Err(
             "dat requires a sub-command: inspect <path> | validate <path> | audit <path> [--json] \
              [--file <path> ...] | duel <DAT-A> <DAT-B> [--json] | recheck [--unchecked [--platform <system>]] \
-             [--confirm] [--limit <n>] [--database <path>] [--json]\n\
+             [--confirm] [--limit <n>] [--database <path>] [--json] | names [list | use <game> <n> | keep <game> | later <game> | ask-again <game>]\n\
              \x20 --file compares the given name against the DAT. It does not open,\n\
              \x20 read or hash the file."
                 .into(),
@@ -231,9 +232,10 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         "validate" => run_validate(rest),
         "audit" => run_audit(rest),
         "duel" => duel::run(rest),
+        "names" => names::run(rest),
         "recheck" => recheck::run(rest),
         _ => Err(format!(
-            "unknown dat sub-command '{command}' (expected inspect, validate, audit, duel, or recheck)"
+            "unknown dat sub-command '{command}' (expected inspect, validate, audit, duel, names, or recheck)"
         )
         .into()),
     }
