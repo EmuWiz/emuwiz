@@ -87,7 +87,7 @@ fn kind_of(folder: &Path) -> Option<AssetKind> {
 }
 
 /// The folders `kind_of` knows, in the order they are asked for.
-const PICTURE_FOLDERS: [&str; 14] = [
+const PICTURE_FOLDERS: [&str; 15] = [
     "covers",
     "boxart",
     "boxfront",
@@ -101,6 +101,7 @@ const PICTURE_FOLDERS: [&str; 14] = [
     "titlescreens",
     "marquees",
     "wheel",
+    "wheels",
     "fanart",
 ];
 
@@ -807,5 +808,13 @@ mod tests {
         let mut quick = BesideGames::with_store(Some(store)).kept_only();
         assert_eq!(quick.for_game(&deep).len(), 1);
         assert_eq!(quick.listed, 0);
+    }
+
+    #[test]
+    fn every_folder_looked_for_has_a_kind() {
+        for name in PICTURE_FOLDERS {
+            assert!(kind_of(Path::new(name)).is_some(), "{name}");
+        }
+        assert!(PICTURE_FOLDERS.contains(&"wheels"));
     }
 }
