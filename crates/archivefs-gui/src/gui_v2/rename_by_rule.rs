@@ -3587,12 +3587,12 @@ mod tests {
     /// "Use it and check these games" was the first thing to want the
     /// catalogue page in a new window: it found no workflows and said the
     /// list was "not available now".
-    /// The owner's own figures of 2 January 2027: every game is in one part.
+    /// Made-up figures: every game is in one part.
     #[test]
     fn a_running_preview_says_chosen_listed_waiting_and_to_come() {
         assert_eq!(
-            progress_words(35_427, 142_874, 35_400),
-            "142,874 games chosen: 35,400 listed below, 27 worked out and listed soon, 107,447 still to come."
+            progress_words(30_020, 100_000, 30_000),
+            "100,000 games chosen: 30,000 listed below, 20 worked out and listed soon, 69,980 still to come."
         );
         assert_eq!(
             progress_words(0, 9, 0),
