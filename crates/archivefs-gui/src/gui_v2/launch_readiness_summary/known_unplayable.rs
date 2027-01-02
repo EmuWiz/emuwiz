@@ -34,9 +34,12 @@ pub(crate) enum KnownUnplayable {
     /// A ZIP holding a disc as a CUE sheet and its tracks. Only a PlayStation
     /// game is played from it (the game must be filed as PlayStation).
     DiscSetInZip,
-    /// A ZIP holding one disc image (.iso). Only a PlayStation 2 or PSP game is
-    /// played from it (the game must be filed as one of those).
+    /// A ZIP holding one disc image (.iso). Only a PlayStation 2, PSP, GameCube
+    /// or Wii game is played from it (the game must be filed as one of those).
     IsoInZip,
+    /// A ZIP holding one disc image in another form Dolphin is started with
+    /// (the game must be filed as GameCube or Wii).
+    DolphinDiscInZip,
     /// A 7z or RAR holding one disc image, for a system whose emulator cannot
     /// open an archive. EmuWiz unpacks the one image to a temporary copy.
     DiscInArchive,
@@ -110,6 +113,16 @@ pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
             {
                 Some(KnownUnplayable::DiscSetInZip)
             }
+            [] => {
+                let forms = archivefs_core::disc_zip_stage::disc_forms("GameCube");
+                let mut discs = members.iter().filter(|(name, _)| {
+                    forms
+                        .iter()
+                        .any(|form| has_extension(Path::new(name), form))
+                });
+                let one = discs.next().is_some() && discs.next().is_none();
+                one.then_some(KnownUnplayable::DolphinDiscInZip)
+            }
             _ => None,
         }
     } else if has_extension(path, "7z") || has_extension(path, "rar") {
@@ -155,7 +168,7 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             "Play this disc from its ZIP",
             "DuckStation cannot open a ZIP, so EmuWiz unpacks the disc (its .cue sheet and track files) to a temporary copy, plays it, and removes the copy when you close DuckStation. Your file is fine and nothing was changed.",
         ),
-        KnownUnplayable::IsoInZip => (
+        KnownUnplayable::IsoInZip | KnownUnplayable::DolphinDiscInZip => (
             Cause::FormatUnsupported,
             "Play this disc from its ZIP",
             "The emulator cannot open a ZIP, so EmuWiz unpacks the disc image to a temporary copy (several GB; the space needed and free is checked first), plays it, and removes the copy when you close the emulator. Your file is fine and nothing was changed.",
@@ -229,6 +242,7 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
         | KnownUnplayable::Xbox360DiscInZipFiled
         | KnownUnplayable::DiscSetInZip
         | KnownUnplayable::IsoInZip
+        | KnownUnplayable::DolphinDiscInZip
         | KnownUnplayable::DiscInArchive => Some(super::ReadinessAction::PlayFromZip),
         _ => None,
     };
@@ -298,16 +312,30 @@ pub(crate) fn note_known_unplayable(
     });
     let filed_vita =
         filed_system.is_some_and(|system| system.eq_ignore_ascii_case("PlayStation Vita"));
+    let filed_nintendo = filed_system.is_some_and(|system| {
+        ["GameCube", "Wii"]
+            .iter()
+            .any(|known| system.eq_ignore_ascii_case(known))
+    });
     let answer = match media_checks::unplayable(path) {
-        // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
-        Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
-        // A single .iso is played from its ZIP for PlayStation 2 and PSP only.
-        Checked::Known(Some(KnownUnplayable::IsoInZip)) if !filed_ps2 && !filed_psp => {
+        // The size of an Xbox disc says nothing about a game filed as Wii.
+        Checked::Known(Some(
+            KnownUnplayable::XboxDiscInZip | KnownUnplayable::Xbox360DiscInZip,
+        )) if filed_nintendo => Checked::Known(Some(KnownUnplayable::IsoInZip)),
+        Checked::Known(Some(KnownUnplayable::DolphinDiscInZip)) if !filed_nintendo => {
             Checked::Known(None)
         }
-        // A ZIP that was not looked at is only a reason for a PlayStation or PSP game.
+        // A CUE-and-tracks ZIP is a PlayStation game only when it is filed as one.
+        Checked::Known(Some(KnownUnplayable::DiscSetInZip)) if !filed_ps1 => Checked::Known(None),
+        // A single .iso is played from its ZIP for these systems only.
+        Checked::Known(Some(KnownUnplayable::IsoInZip))
+            if !filed_ps2 && !filed_psp && !filed_nintendo =>
+        {
+            Checked::Known(None)
+        }
+        // A ZIP that was not looked at is only a reason for a game of these systems.
         Checked::Known(Some(KnownUnplayable::ZipNotLookedAt))
-            if !filed_ps1 && !filed_ps2 && !filed_psp =>
+            if !filed_ps1 && !filed_ps2 && !filed_psp && !filed_nintendo =>
         {
             Checked::Known(None)
         }
@@ -747,6 +775,47 @@ pub(crate) mod tests {
             psp.primary_action,
             Some(super::super::ReadinessAction::PlayFromZip)
         );
+    }
+
+    #[test]
+    fn a_gamecube_or_wii_disc_is_played_from_its_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zipped = |file: &str, names: &[&str]| {
+            let path = dir.path().join(file);
+            let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
+            for name in names {
+                writer
+                    .start_file(*name, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                writer.write_all(&[1_u8; 64]).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        let action = |path: &Path, system| {
+            let mut summary = super::super::not_started_summary();
+            let before = summary.clone();
+            note_known_unplayable(&mut summary, path, Some(system));
+            (summary != before).then_some(summary.primary_action)
+        };
+        let play = Some(Some(super::super::ReadinessAction::PlayFromZip));
+        let iso = zipped("iso.zip", &["Made Up.iso", "readme.txt"]);
+        let rvz = zipped("rvz.zip", &["Made Up.rvz"]);
+        // A two-layer Wii disc may be as large as an Xbox 360 one.
+        let large = dir.path().join("large.zip");
+        zip64_with_one_disc(&large, 8_738_846_720);
+        for system in ["GameCube", "Wii"] {
+            for path in [&iso, &rvz, &large] {
+                assert_eq!(action(path, system), play, "{system} {path:?}");
+            }
+            let two = zipped("two.zip", &["Disc 1.rvz", "Disc 2.rvz"]);
+            assert_eq!(action(&two, system), None, "never a guess between two");
+        }
+        // The other systems keep what they had.
+        assert_eq!(action(&rvz, "PS2"), None);
+        assert_eq!(action(&rvz, "Sega Saturn"), None);
+        assert_eq!(action(&iso, "Sega Saturn"), None);
+        assert_ne!(action(&large, "Xbox"), None);
     }
 
     #[test]

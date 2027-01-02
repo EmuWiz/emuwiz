@@ -108,7 +108,7 @@ impl DiscZipRoots {
 /// take yet: said, and nothing is started, rather than starting without them.
 const PS2_CHEATS_FROM_ZIP: &str = "This game has cheats turned on in Game Details, and they cannot be started from a ZIP yet. Turn them off, or unpack the game, then press Play again. Nothing was started.";
 
-/// A PlayStation 2 disc is refused before anything is unpacked when the copy
+/// A disc is refused before anything is unpacked when the copy
 /// would leave too little free; only a copy into the temporary folder counts.
 fn check_room_for_iso(
     zip: &std::path::Path,
@@ -319,6 +319,9 @@ impl DiscZipRequest {
             match &self.roots {
                 DiscZipRoots::Ps2(_) => check_room_for_iso(&self.zip, &folder, &settings, "PS2")?,
                 DiscZipRoots::Psp(_) => check_room_for_iso(&self.zip, &folder, &settings, "PSP")?,
+                DiscZipRoots::Dolphin(_) => {
+                    check_room_for_iso(&self.zip, &folder, &settings, platform)?;
+                }
                 _ => {}
             }
         } else if matches!(self.roots, DiscZipRoots::Ps2(_)) {

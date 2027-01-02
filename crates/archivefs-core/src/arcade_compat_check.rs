@@ -46,7 +46,6 @@ use crate::dat::model::{DatEcosystem, ParsedDat};
 use crate::dat::parsers::mame_listxml::MAME_LISTXML_PARSER_SCHEMA_VERSION;
 use crate::dat::parsers::parse_dat_file_bound;
 use crate::mame_collection_analyser::parse_version_evidence;
-use crate::safe_read::TrustedRoots;
 
 /// Logical bytes the whole check may decode across every archive it opens.
 pub const CHECK_RUN_BUDGET_BYTES: u64 = 1 << 30;
@@ -406,7 +405,8 @@ pub fn run_arcade_compat_check(
         } else {
             dir.join(format!("{name}.zip"))
         };
-        let is_regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        // A set that is a link is read through it, like every library game.
+        let is_regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
         if !is_regular {
             if *name == request.set_name {
                 return Err(ArcadeCheckError::Archive(
@@ -438,7 +438,7 @@ pub fn run_arcade_compat_check(
         let is_main = *name == request.set_name;
         let mut source = match ZipArchiveSource::open(
             &path,
-            &TrustedRoots::none(),
+            &crate::scan_links::library_link_roots(&path),
             ArchiveLimits::default(),
             cancel,
         ) {

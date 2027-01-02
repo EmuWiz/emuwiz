@@ -582,12 +582,29 @@ fn a_disc_zip_that_is_a_link_is_listed_and_mounted_like_the_file_it_leads_to() {
 #[test]
 fn a_link_into_a_hidden_home_folder_is_refused_at_play() {
     let dir = tempfile::tempdir().unwrap();
-    let hidden = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".made-up-discs");
-    fs::create_dir_all(&hidden).unwrap();
-    let (real, link) = (hidden.join("d.zip"), dir.path().join("d.zip"));
+    let hidden = tempfile::Builder::new()
+        .prefix(".made-up-discs-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let (real, link) = (hidden.path().join("d.zip"), dir.path().join("d.zip"));
     let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
     write_zip(&real, &[("d.cue", cue), ("d.bin", &[7_u8; 2352 * 4])]);
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(mounted_member(&real, "Saturn").is_ok());
     assert!(mounted_member(&link, "Saturn").is_err());
+}
+
+#[test]
+fn a_disc_zip_below_a_linked_system_folder_is_listed_for_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("library")).unwrap();
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("library/saturn")).unwrap();
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    write_zip(
+        &root.join("elsewhere/d.zip"),
+        &[("d.cue", cue), ("d.bin", &[7_u8; 2352 * 4])],
+    );
+    assert!(mounted_member(&root.join("library/saturn/d.zip"), "Saturn").is_ok());
 }

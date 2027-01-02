@@ -940,3 +940,35 @@ fn the_typed_cause_tells_not_checked_from_not_answering() {
         Some(BrokenLinkCause::StorageUnavailable { mount: Some(_) })
     ));
 }
+
+/// A system folder in the library is a link; the game below it is a plain file.
+#[test]
+fn a_game_below_a_linked_folder_is_opened_only_as_a_library_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let hidden = tempfile::Builder::new()
+        .prefix(".made-up-games-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    std::fs::create_dir(root.join("library")).unwrap();
+    std::fs::create_dir(root.join("elsewhere")).unwrap();
+    std::fs::write(root.join("elsewhere/g.zip"), b"game").unwrap();
+    std::fs::write(hidden.path().join("g.zip"), b"game").unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("library/one")).unwrap();
+    std::os::unix::fs::symlink(hidden.path(), root.join("library/two")).unwrap();
+
+    let game = root.join("library/one/g.zip");
+    let opened = open_bounded_read(&game, &crate::scan_links::library_link_roots(&game)).unwrap();
+    assert_eq!(opened.len(), 4);
+    assert!(opened.resolved_via_symlink());
+    // Any other read keeps refusing a linked folder on the way.
+    for roots in [
+        TrustedRoots::none(),
+        TrustedRoots::from_paths(game.parent()),
+        TrustedRoots::from_paths([root.join("library")]).with_library_links(),
+    ] {
+        assert!(open_bounded_read(&game, &roots).is_err());
+    }
+    let secret = root.join("library/two/g.zip");
+    assert!(open_bounded_read(&secret, &crate::scan_links::library_link_roots(&secret)).is_err());
+}

@@ -113,6 +113,34 @@ fn a_changed_archive_or_changed_evidence_discards_the_result() {
     finish(&mut state);
     state.next_freshness = None;
     write_zip(&dir.path().join("game.zip"), b"abcd-and-more");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(state.view(), View::Stale(_)) {
+        state.check_freshness(Some(&inputs));
+        assert!(Instant::now() < deadline, "the change was not seen");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A linked set on storage that stopped answering: the look never comes back.
+#[test]
+fn a_look_at_the_files_that_hangs_keeps_the_result_and_is_not_started_again() {
+    let (_dir, inputs) = fixture();
+    let mut state = State::default();
+    state.start(inputs.clone());
+    finish(&mut state);
+    let (never_answers, receiver) = mpsc::channel::<bool>();
+    let report = Arc::clone(&state.stored.as_ref().unwrap().report);
+    state.looking = Some((report, receiver));
+    for _ in 0..3 {
+        state.next_freshness = None;
+        state.check_freshness(Some(&inputs));
+        assert!(matches!(state.view(), View::Recommended { .. }));
+        // Still waiting for the same look: no second one took its place.
+        assert!(state.next_freshness.is_none());
+        assert!(state.looking.is_some());
+    }
+    // It answers after all: the files changed.
+    never_answers.send(false).unwrap();
     state.check_freshness(Some(&inputs));
     assert!(matches!(state.view(), View::Stale(_)));
 }

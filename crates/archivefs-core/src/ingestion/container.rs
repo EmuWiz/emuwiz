@@ -9,7 +9,6 @@ use super::content_registry::content_kind_for_extension;
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::rar::RarProvider;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
-use crate::safe_read::TrustedRoots;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -184,8 +183,7 @@ fn list_rar_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
 }
 
 fn list_sevenz_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
-    let parent = path.parent()?.canonicalize().ok()?;
-    let trusted = TrustedRoots::from_paths([parent]);
+    let trusted = crate::scan_links::library_link_roots(path);
     let cancel = AtomicBool::new(false);
     let source =
         SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), &cancel).ok()?;
@@ -195,8 +193,17 @@ fn list_sevenz_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
         .collect()
 }
 
+/// A link is followed by the rules of every other library read.
+fn open_to_list(path: &Path) -> Option<File> {
+    if crate::scan_links::runs_through_link(path) {
+        let opened = crate::scan_links::open_scanned_row(path).ok()?;
+        return Some(opened.into_file());
+    }
+    File::open(path).ok()
+}
+
 fn list_zip_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
-    let file = File::open(path).ok()?;
+    let file = open_to_list(path)?;
     let mut archive = crate::zip_open::open_zip(file).ok()?;
     let mut names = Vec::new();
     for index in 0..archive.len().min(MAX_LISTED_ENTRIES) {
@@ -209,7 +216,7 @@ fn list_zip_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
 }
 
 fn list_tar_entry_names(path: &Path) -> Option<Vec<ArchiveEntryName>> {
-    let file = File::open(path).ok()?;
+    let file = open_to_list(path)?;
     let mut archive = tar::Archive::new(file);
     let mut names = Vec::new();
     for entry in archive.entries().ok()?.take(MAX_LISTED_ENTRIES) {
