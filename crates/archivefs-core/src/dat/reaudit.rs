@@ -1403,6 +1403,33 @@ fn package_lists(
     Ok(lists)
 }
 
+/// What `for_platform` answers, and Arcade's lists for an arcade-machine
+/// system without one of its own. A MAME arcade list lists every arcade
+/// machine, so it is the catalogue of all of them (a laserdisc arcade game is
+/// a MAME machine listed under its own set name). It stays assigned to Arcade;
+/// it is used for the others through this rule, matched by member hashes like
+/// any list. With several lists for Arcade all are handed on: those that are
+/// not for `platform` are left out where each is looked at.
+fn with_the_arcade_lists(
+    platform: &str,
+    for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
+) -> Result<ResolvedCatalogue, CatalogueResolveError> {
+    let own = for_platform(platform);
+    if !super::library_verification::is_arcade_machine_system(platform)
+        || !matches!(
+            own,
+            Err(CatalogueResolveError::NoCatalogueForPlatform { .. })
+        )
+    {
+        return own;
+    }
+    match for_platform("Arcade") {
+        Ok(mame) if mame.ecosystem == super::model::DatEcosystem::MAMEArcade => Ok(mame),
+        several @ Err(CatalogueResolveError::MultipleCandidates { .. }) => several,
+        _ => own,
+    }
+}
+
 /// The catalogue first-time matching may use for `platform`, or every
 /// catalogue of the system when there are several, or why there is none.
 ///
@@ -1427,22 +1454,8 @@ fn catalogues_for(
             "the catalogue is not a single readable file with a content digest".into(),
         )
     };
-    // A MAME arcade list lists every arcade machine, so it is the catalogue of
-    // every arcade-machine system (a laserdisc arcade game is a MAME machine
-    // listed under its own set name). It stays assigned to Arcade; it is used
-    // for the others through this rule, matched by member hashes like any list.
     let arcade_machines = super::library_verification::is_arcade_machine_system(platform);
-    let mut first = for_platform(platform);
-    if arcade_machines
-        && matches!(
-            first,
-            Err(CatalogueResolveError::NoCatalogueForPlatform { .. })
-        )
-        && let Ok(mame) = for_platform("Arcade")
-        && mame.ecosystem == super::model::DatEcosystem::MAMEArcade
-    {
-        first = Ok(mame);
-    }
+    let first = with_the_arcade_lists(platform, for_platform);
     let candidates = match first {
         Ok(resolved) => {
             if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade && !arcade_machines {

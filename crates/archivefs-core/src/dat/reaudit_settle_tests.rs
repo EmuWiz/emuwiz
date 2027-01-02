@@ -447,3 +447,38 @@ fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
         );
     }
 }
+
+/// A laserdisc game is looked up in Arcade's lists, also when there are two
+/// of them (MAME's and FinalBurn Neo's): that used to be "no catalogue".
+#[test]
+fn laserdisc_games_use_the_arcade_lists_when_there_are_several() {
+    let none = |platform: &str| {
+        Err(CatalogueResolveError::NoCatalogueForPlatform {
+            platform: platform.into(),
+        })
+    };
+    let several = |platform: &str| match platform {
+        "Arcade" => Err(CatalogueResolveError::MultipleCandidates {
+            platform: platform.into(),
+            candidates: Vec::new(),
+        }),
+        _ => none(platform),
+    };
+    assert!(matches!(
+        with_the_arcade_lists("Daphne", &several),
+        Err(CatalogueResolveError::MultipleCandidates { .. })
+    ));
+    // Not for other systems, and nothing is made up without any list.
+    for (platform, lists) in [
+        ("SNES", &several as &dyn Fn(&str) -> _),
+        ("Daphne", &none as &dyn Fn(&str) -> _),
+    ] {
+        assert!(
+            matches!(
+                with_the_arcade_lists(platform, lists),
+                Err(CatalogueResolveError::NoCatalogueForPlatform { platform: of }) if of == platform
+            ),
+            "{platform}"
+        );
+    }
+}
