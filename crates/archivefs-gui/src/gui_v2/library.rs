@@ -2594,6 +2594,7 @@ mod tests {
             title: "Fighter, The (Europe)".into(),
             list: "Sony - PlayStation Portable (PSN) (Encrypted)".into(),
             made_for: Some("PSP"),
+            source: archivefs_core::dat::title_without_read::SAVED_CHECKSUM_UNDATED,
         };
         let mut package = game(1, "ok");
         package.archive.absolute_path = "/library/ps3/EP0000-NPEH00000.pkg".into();

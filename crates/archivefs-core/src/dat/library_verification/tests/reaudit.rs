@@ -2758,7 +2758,13 @@ mod first_matching {
                 Some("PS3"),
                 &[("Something Else (Europe)", "pkg", b"never here")],
             );
-            check(&f, &registry(&f, &[own]));
+            // Listed in none is saved as such when several lists were asked.
+            let second: List<'_> = (
+                PSP_LIST,
+                Some("PSP"),
+                &[("One More (Europe)", "pkg", b"nor here")],
+            );
+            check(&f, &registry(&f, &[own, second]));
             let conn = rusqlite::Connection::open(&f.db).unwrap();
             let undated = conn
                 .execute(

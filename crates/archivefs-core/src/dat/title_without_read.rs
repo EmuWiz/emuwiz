@@ -23,6 +23,10 @@ use super::saved_checksum::{ReadReason, reason_to_read};
 use crate::bounded_paths::PathGate;
 use crate::database::Database;
 
+/// What such a title rests on, wherever the source of a title is named: a
+/// saved checksum whose date is not known.
+pub const SAVED_CHECKSUM_UNDATED: &str = "saved-checksum-undated";
+
 /// A title known for a game that is not verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TitleWithoutRead {
@@ -32,6 +36,8 @@ pub struct TitleWithoutRead {
     /// The PlayStation the game was made for, where that is another than the
     /// one it is kept under.
     pub made_for: Option<&'static str>,
+    /// Always [`SAVED_CHECKSUM_UNDATED`]: never a source of a verified title.
+    pub source: &'static str,
 }
 
 impl TitleWithoutRead {
@@ -133,6 +139,7 @@ pub fn titles_without_read(
                     title: title.clone(),
                     list: list.clone(),
                     made_for: package_made_for(Some(&game.platform), [list.as_str()]),
+                    source: SAVED_CHECKSUM_UNDATED,
                 },
             ))
         })
