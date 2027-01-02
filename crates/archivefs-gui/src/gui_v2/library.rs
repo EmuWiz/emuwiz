@@ -595,6 +595,15 @@ impl Game {
             .then_some(known)
     }
 
+    /// A title better than the file's name, for finding pictures by: one
+    /// somebody chose or that is known reliably. None when there is none.
+    pub fn title_for_matching(&self) -> Option<&str> {
+        if !self.titled_by_its_file() {
+            return Some(&self.title);
+        }
+        self.counted_title().map(|known| known.title.as_str())
+    }
+
     /// The title the game's own file gives from inside, while it counts: saved
     /// earlier, so no file is read for it, and never of a verified game.
     pub fn title_from_inside(&self) -> Option<&str> {
