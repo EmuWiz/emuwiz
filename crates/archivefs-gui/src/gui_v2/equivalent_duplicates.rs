@@ -837,6 +837,7 @@ fn left_out(ui: &mut egui::Ui, title: &str, meaning: &str, files: &[(&Path, &str
             let row = line * 2.0 + ui.spacing().item_spacing.y;
             egui::ScrollArea::vertical()
                 .id_salt(("left-out-list", title))
+                .min_scrolled_height(120.0)
                 .max_height(320.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, row, files.len(), |ui, shown| {
