@@ -1729,8 +1729,10 @@ fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
 #[test]
 fn a_damaged_file_of_name_choices_is_said_as_it_is() {
     use archivefs_core::CHOICES_DAMAGED;
-    let mut state = State::default();
-    state.counts_error = Some(format!("database: {CHOICES_DAMAGED} Move it away."));
+    let mut state = State {
+        counts_error: Some(format!("database: {CHOICES_DAMAGED} Move it away.")),
+        ..State::default()
+    };
     let said = state.counts_line().unwrap();
     assert_eq!(said, format!("{CHOICES_DAMAGED} Move it away."));
     state.counts_error = Some("the drive is away".into());
