@@ -54,6 +54,7 @@ pub(super) fn region_and_revision(candidate: &CandidateName) -> (String, String)
         sha1: None,
         md5: None,
         crc: None,
+        member: None,
     };
     let (region, revision) = shared.region_and_revision();
     (

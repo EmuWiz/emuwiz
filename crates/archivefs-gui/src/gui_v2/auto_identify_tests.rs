@@ -1561,6 +1561,44 @@ fn gaming_mode_holds_identification_like_a_game_until_it_is_switched_off() {
     assert!(state.tick(later, ready()), "carries on by itself");
 }
 
+/// The header offers gaming mode also while EmuWiz itself found a reason to
+/// wait, says that reason beside it, and uses no mark the font lacks.
+#[test]
+fn the_header_offers_gaming_mode_while_a_stream_or_a_game_pauses_the_work() {
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+    let drawn = |activity: Option<String>| {
+        let mut state = State::default();
+        state.note_gaming(activity);
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                state.gaming_mode_control(ui, Instant::now());
+            });
+        });
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        assert!(out.iter().all(|text| !text.contains('●')), "{out:?}");
+        out
+    };
+    use archivefs_core::dat::gaming_guard::{BUSY_STREAM, gaming_mode_words};
+    assert_eq!(drawn(None), [GAMING_MODE_ON]);
+    assert_eq!(
+        drawn(Some(BUSY_STREAM.into())),
+        [GAMING_MODE_ON, PAUSED_BUSY]
+    );
+    assert_eq!(drawn(Some("Sonic".into())), [GAMING_MODE_ON, PAUSED_GAME]);
+    let on = drawn(Some(gaming_mode_words(gaming_mode_choices()[0].1)));
+    assert_eq!(on, [GAMING_MODE_OFF, "Gaming mode on · 1 h left"]);
+}
+
 #[test]
 fn the_shared_status_says_why_identification_waits() {
     let now = Instant::now();

@@ -126,7 +126,7 @@ fn game_in(arguments: &[String]) -> Option<String> {
 
 /// What is said while a stream is open, no game is known and the computer
 /// is busy ([`computer_is_busy`]).
-const BUSY_STREAM: &str = "this computer is busy while it streams to another device (Sunshine)";
+pub const BUSY_STREAM: &str = "this computer is busy while it streams to another device (Sunshine)";
 
 /// Whether these words of [`gaming_activity`] are a stream on a busy
 /// computer: no game was found.
@@ -379,15 +379,28 @@ pub fn paused_because(activity: &str) -> String {
 /// Whether a game or an emulator is running now, and which; or gaming mode,
 /// switched on by hand.
 pub fn gaming_activity() -> Option<String> {
-    let logs = std::env::var_os("HOME").map(|home| stream_logs(Path::new(&home)));
-    gaming_activity_with(
-        Path::new("/proc"),
-        logs.as_ref().map_or(&[][..], |logs| &logs[..]),
-    )
-    .or_else(|| {
-        let data = crate::app_dirs::data_dir().ok()?;
-        gaming_mode_left(&data, SystemTime::now()).map(gaming_mode_words)
+    let data = crate::app_dirs::data_dir().ok();
+    chosen_or_found(data.as_deref(), SystemTime::now(), || {
+        let logs = std::env::var_os("HOME").map(|home| stream_logs(Path::new(&home)));
+        gaming_activity_with(
+            Path::new("/proc"),
+            logs.as_ref().map_or(&[][..], |logs| &logs[..]),
+        )
     })
+}
+
+/// Gaming mode, which the person switched on, before anything EmuWiz found
+/// by itself: the time left stays in view, and "Identify now anyway" beside
+/// a found game never goes past it.
+fn chosen_or_found(
+    data_dir: Option<&Path>,
+    now: SystemTime,
+    found: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    data_dir
+        .and_then(|data| gaming_mode_left(data, now))
+        .map(gaming_mode_words)
+        .or_else(found)
 }
 
 #[cfg(test)]
@@ -408,6 +421,22 @@ mod tests {
         std::fs::create_dir(&own).unwrap();
         std::fs::write(own.join("comm"), "rpcs3\n").unwrap();
         dir
+    }
+
+    /// A stream on a busy computer, or a game, never hides the gaming mode
+    /// the person switched on.
+    #[test]
+    fn gaming_mode_comes_before_a_found_game_or_stream() {
+        let data = tempfile::tempdir().unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let busy = || Some(BUSY_STREAM.to_string());
+        let asked = || chosen_or_found(Some(data.path()), now, busy);
+        assert_eq!(asked().as_deref(), Some(BUSY_STREAM));
+        set_gaming_mode(data.path(), Some(GamingModeFor::UntilSwitchedOff), now).unwrap();
+        assert!(is_gaming_mode(&asked().unwrap()));
+        set_gaming_mode(data.path(), None, now).unwrap();
+        assert_eq!(asked().as_deref(), Some(BUSY_STREAM));
+        assert_eq!(chosen_or_found(None, now, || None), None);
     }
 
     /// r15 (owner: "Support a manual gaming mode where automatic detection
