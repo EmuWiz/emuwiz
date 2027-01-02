@@ -372,6 +372,9 @@ pub(super) fn show_lists(ui: &mut egui::Ui, system: &str, lists: &SystemLists) {
     egui::ScrollArea::vertical()
         .id_salt("your-systems-lists")
         .max_height(260.0)
+        // Below the window's edge nothing is left over: without this the page
+        // gives the lists the height of one line.
+        .min_scrolled_height(260.0)
         .show(ui, |ui| {
             let names = |ui: &mut egui::Ui, heading: String, names: Vec<String>| {
                 egui::CollapsingHeader::new(heading)
@@ -528,5 +531,38 @@ mod tests {
         assert!(!matches(&rows[0], "amiga", Filter::All));
         assert!(!matches(&rows[0], "", Filter::HasUnidentified));
         assert!(!matches(&rows[0], "", Filter::NeedsChoice));
+    }
+
+    #[test]
+    fn opened_lists_keep_their_height_at_the_bottom_of_the_window() {
+        use archivefs_core::dat::consulted_lists::AskedList;
+        let lists = SystemLists {
+            asked: (0..8)
+                .map(|number| AskedList {
+                    name: format!("List {number}"),
+                    extras: false,
+                })
+                .collect(),
+            left_out: Vec::new(),
+        };
+        let mut height = 0.0;
+        let context = egui::Context::default();
+        // The second frame has the sizes the first one measured.
+        for _ in 0..2 {
+            let _ = context.run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(40.0)
+                        .show(ui, |ui| {
+                            height = ui
+                                .scope(|ui| show_lists(ui, "NES", &lists))
+                                .response
+                                .rect
+                                .height();
+                        });
+                });
+            });
+        }
+        assert!(height > 120.0, "{height}");
     }
 }
