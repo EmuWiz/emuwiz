@@ -73,6 +73,8 @@ pub struct BesideGames {
     unlooked: BTreeSet<PathBuf>,
     /// What [`Self::looked_beside`] found, by folder.
     there: HashMap<PathBuf, bool>,
+    /// Folders that hold several different games, see [`Self::among`].
+    shelves: BTreeSet<PathBuf>,
     systems: HashMap<PathBuf, Vec<Listing>>,
     /// Media folders left unlisted because listing was not asked for.
     pub waiting: usize,
@@ -82,6 +84,24 @@ pub struct BesideGames {
     pub reused: usize,
     /// Whether a folder held more names than were read.
     pub truncated: bool,
+}
+
+fn stem_of(game: &Path) -> Option<&str> {
+    game.file_stem()?.to_str()
+}
+
+/// The words of a title, without what follows in brackets.
+fn title_words(name: &str) -> Vec<String> {
+    let title = name
+        .split(['(', '['])
+        .find(|part| !part.trim().is_empty())
+        .unwrap_or(name);
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// What kind of picture a media folder holds. Folders of other things
@@ -502,6 +522,7 @@ impl BesideGames {
             links: LinkResolver::live(None),
             unlooked: BTreeSet::new(),
             there: HashMap::new(),
+            shelves: BTreeSet::new(),
             store,
             local_only: false,
             list_now: true,
@@ -513,6 +534,43 @@ impl BesideGames {
             reused: 0,
             truncated: false,
         }
+    }
+
+    /// Tells which games there are, by their paths. A game is also looked for
+    /// under the name of its folder, which is right for a folder of its own
+    /// and wrong for a shelf such as `packages`: one picture of that name
+    /// would be shown for every game in it.
+    #[must_use]
+    pub fn among<'a>(mut self, games: impl Iterator<Item = &'a Path>) -> Self {
+        let mut first: HashMap<&Path, Vec<String>> = HashMap::new();
+        for game in games {
+            let (Some(folder), Some(stem)) = (game.parent(), stem_of(game)) else {
+                continue;
+            };
+            let title = title_words(stem);
+            match first.get(folder) {
+                None => {
+                    first.insert(folder, title);
+                }
+                Some(other) if *other != title => {
+                    self.shelves.insert(folder.to_path_buf());
+                }
+                Some(_) => {}
+            }
+        }
+        self
+    }
+
+    /// The name of the game's folder, when it can be taken for the game's.
+    fn folder_name<'a>(&self, folder: &'a Path, stem: &str) -> Option<&'a str> {
+        let name = folder.file_name()?.to_str()?;
+        let words = title_words(stem);
+        let telling = |word: &String| word.chars().count() > 2 && word != "the" && word != "and";
+        let shared = || {
+            let mut own = title_words(name).into_iter().filter(telling);
+            own.any(|word| words.contains(&word))
+        };
+        (!self.shelves.contains(folder) || shared()).then_some(name)
     }
 
     fn system(&mut self, folder: &Path) -> &[Listing] {
@@ -654,13 +712,10 @@ impl BesideGames {
     /// folders beside it, and for a game in a folder of its own also in the
     /// system folder above, under the game's or its folder's name.
     pub fn for_game(&mut self, game: &Path) -> Vec<BesidePicture> {
-        let (Some(parent), Some(stem)) = (
-            game.parent(),
-            game.file_stem().and_then(|stem| stem.to_str()),
-        ) else {
+        let (Some(parent), Some(stem)) = (game.parent(), stem_of(game)) else {
             return Vec::new();
         };
-        let own = parent.file_name().and_then(|name| name.to_str());
+        let own = self.folder_name(parent, stem);
         if let Some(mount) = parent
             .ancestors()
             .find(|folder| self.mounts.contains(*folder))
@@ -678,12 +733,10 @@ impl BesideGames {
         }
         let mut found = self.find_in(parent, &[stem]);
         if found.is_empty()
-            && let (Some(above), Some(own)) = (
-                parent.parent(),
-                parent.file_name().and_then(|name| name.to_str()),
-            )
+            && let Some(above) = parent.parent()
         {
-            found = self.find_in(above, &[stem, own]);
+            let stems: Vec<&str> = std::iter::once(stem).chain(own).collect();
+            found = self.find_in(above, &stems);
         }
         found
     }
@@ -757,6 +810,43 @@ mod tests {
         let found = beside.for_game(&system.join("Big Game/Big Game (Disc 1).cue"));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].path, system.join("covers/Big Game.png"));
+    }
+
+    #[test]
+    fn a_shelf_of_games_does_not_lend_them_its_name() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("ps3");
+        for cover in ["packages", "First Game", "Macro Wars", "Octo Story"] {
+            touch(&system.join(format!("covers/{cover}.png")));
+        }
+        let games = [
+            "packages/First Game.pkg",
+            "packages/Second Game.pkg",
+            "Macro Wars/Macro (1985)[a].7z",
+            "Macro Wars/Macro Wars (1986).7z",
+            "Octo Story/CUSA00001 (Disc 1).pkg",
+            "Octo Story/CUSA00001 (Disc 2).pkg",
+        ]
+        .map(|game| system.join(game));
+        let mut beside =
+            BesideGames::with_store(None).among(games.iter().map(|game| game.as_path()));
+        let found = games.each_ref().map(|game| {
+            let found = beside.for_game(game);
+            found
+                .first()
+                .map(|picture| stem_of(&picture.path).unwrap().to_owned())
+        });
+        assert_eq!(
+            found.each_ref().map(Option::as_deref),
+            [
+                Some("First Game"),
+                None,
+                Some("Macro Wars"),
+                Some("Macro Wars"),
+                Some("Octo Story"),
+                Some("Octo Story"),
+            ]
+        );
     }
 
     #[test]
