@@ -1050,14 +1050,18 @@ impl BesideGames {
 
     fn find_in(&mut self, system: &Path, stems: &[&str]) -> Vec<BesidePicture> {
         let mut found: Vec<BesidePicture> = Vec::new();
-        let mut set_aside = None;
+        let mut set_aside = self.set_aside.take();
         for listing in self.system(system) {
-            if set_aside.is_none() {
-                set_aside = (stems.iter())
-                    .find_map(|stem| listing.of_other_games.get(*stem))
-                    .map(|name| listing.folder.join(name));
-            }
             if found.iter().any(|picture| picture.kind == listing.kind) {
+                continue;
+            }
+            // The other picture folders were filled by the same guessing:
+            // what they have for this game is no better.
+            if listing.kind == AssetKind::CoverFront && set_aside.is_some() {
+                continue;
+            }
+            if let Some(name) = (stems.iter()).find_map(|stem| listing.of_other_games.get(*stem)) {
+                set_aside = Some(listing.folder.join(name));
                 continue;
             }
             let Some(name) = stems.iter().find_map(|stem| listing.files.get(*stem)) else {
@@ -1075,9 +1079,7 @@ impl BesideGames {
                 ),
             });
         }
-        if self.set_aside.is_none() {
-            self.set_aside = set_aside;
-        }
+        self.set_aside = set_aside;
         found
     }
 }
@@ -1163,7 +1165,8 @@ mod tests {
             touch(&covers.join(name));
             std::fs::write(covers.join(name), bytes).unwrap();
         };
-        // One picture for four games; one of them also has a real picture.
+        // One picture for four games; for one of them another folder has one
+        // too, which is as likely to be a guess.
         for name in ["Diveman (Asia).png", "Five Kids.png", "Gardman (China).png"] {
             save(name, b"same");
         }
@@ -1193,7 +1196,12 @@ mod tests {
                 let found = beside.for_game(&system.join(format!("{game}.nes")));
                 found.first().map(|picture| picture.path.clone())
             };
-            for game in ["Diveman (Asia)", "Five Kids", "Gardman (China)"] {
+            for game in [
+                "Diveman (Asia)",
+                "Five Kids",
+                "Gardman (China)",
+                "Wonder Rabbit",
+            ] {
                 assert_eq!(cover(game), None, "{game}");
             }
             let mut asked = BesideGames::with_store(Some(store.clone()));
@@ -1201,8 +1209,6 @@ mod tests {
             assert_eq!(asked.set_aside, Some(covers.join("Five Kids.png")));
             asked.for_game(&system.join("Monster Brother.nes"));
             assert_eq!(asked.set_aside, None);
-            let real = system.join("media/covers/Wonder Rabbit.png");
-            assert_eq!(cover("Wonder Rabbit"), Some(real));
             for game in [
                 "Monster Brother",
                 "Catrap (USA)",
