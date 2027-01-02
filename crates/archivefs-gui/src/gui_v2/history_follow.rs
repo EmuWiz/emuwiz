@@ -23,6 +23,7 @@ use super::history_view::{HistoryEntry, Source};
 pub(super) const READING: &str = "Reading what followed each rename (artwork, game lists, playlists and cheat files). Everything else is here already.";
 pub(super) const READING_FOR_UNDO: &str =
     "EmuWiz is still reading what followed this rename. Undo can be confirmed when it is done.";
+pub(super) const NOT_KNOWN_FOR_UNDO: &str = "What followed this rename (artwork, manuals, game lists, playlists and cheat files) could not be read, so it cannot be listed here. Undo still puts it back where it can, and says what it could not.";
 const NOT_READ: &str =
     "What followed each rename could not be read just now. Open History again to try once more.";
 
@@ -181,6 +182,12 @@ impl HistoryFollow {
         self.wanted.is_some() || self.job.is_some()
     }
 
+    /// Whether what followed `entry` could not be read.
+    pub(super) fn not_known(&self, entry: &HistoryEntry) -> bool {
+        matches!(entry.playlists.as_deref(), Some(Err(_)))
+            || (self.failed && !self.kept.contains_key(&entry.transaction_id))
+    }
+
     fn attach(&self, entries: &mut [HistoryEntry]) {
         for entry in entries
             .iter_mut()
@@ -245,6 +252,11 @@ impl HistoryFollow {
         let (answer, waiting) = channel();
         self.job = Some(waiting);
         Box::new(answer)
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_for_test(&mut self) {
+        self.kept = Arc::default();
     }
 
     /// Reads at once, for tests that look at the finished list.

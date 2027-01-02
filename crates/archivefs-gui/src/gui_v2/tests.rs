@@ -224,6 +224,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
         history_view: Default::default(),
+        history_follow: Default::default(),
         undo_checks: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),

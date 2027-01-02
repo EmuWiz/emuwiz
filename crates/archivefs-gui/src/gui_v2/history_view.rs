@@ -2815,13 +2815,14 @@ impl super::App {
                     } else {
                         confirm_button(outlook)
                     };
-                    if let Some(line) = undo_followers(
-                        view.entries
-                            .iter()
-                            .find(|entry| entry.transaction_id == id)
-                            .and_then(|entry| entry.playlists.as_deref()),
-                    ) {
+                    let entry = view.entries.iter().find(|entry| entry.transaction_id == id);
+                    if let Some(line) =
+                        undo_followers(entry.and_then(|entry| entry.playlists.as_deref()))
+                    {
                         ui.label(line);
+                    }
+                    if entry.is_some_and(|entry| self.history_follow.not_known(entry)) {
+                        ui.label(super::history_follow::NOT_KNOWN_FOR_UNDO);
                     }
                     for warning in view
                         .previews
