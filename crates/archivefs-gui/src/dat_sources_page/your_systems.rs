@@ -421,8 +421,10 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
     widgets::full_width_card(ui, |ui| {
         ui.label(egui::RichText::new("Your systems").size(18.0).strong());
         if view.coverage_unreadable {
+            ui.ctx()
+                .request_repaint_after(super::update_all::COVERAGE_RETRY);
             ui.label(if rows.is_empty() {
-                "Your library could not be read, so your systems are not listed. Nothing was changed. Close and reopen EmuWiz to try again."
+                "Your library could not be read, so your systems are not listed. Nothing was changed. EmuWiz tries again by itself."
             } else {
                 "Your library could not be read just now. These are the figures from before."
             });
