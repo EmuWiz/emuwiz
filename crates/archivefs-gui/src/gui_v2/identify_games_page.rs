@@ -226,10 +226,12 @@ impl Card {
     }
 }
 
-/// Whether pressing "Identify" can check a game of this system. Arcade sets
-/// are checked as whole sets, from their own page.
+/// Whether pressing "Identify" can check a game of this system: not when all
+/// that is open cannot be reached. Arcade sets are checked as whole sets, from
+/// their own page.
 fn can_be_checked(platform: &str, tally: &Tally) -> bool {
-    !platform.eq_ignore_ascii_case("Arcade") && (!tally.counted || tally.not_checked > 0)
+    !platform.eq_ignore_ascii_case("Arcade")
+        && (!tally.counted || tally.not_checked > tally.out_of_reach)
 }
 
 /// The plain-words result for one system, in a sentence a player can read
@@ -666,6 +668,20 @@ impl App {
         self.check_platform(platform);
     }
 
+    /// The games of one system that wait only because they are on network
+    /// storage.
+    fn on_network_storage(&self, platform: &str) -> usize {
+        let Some(counts) = &self.auto_identify.counts else {
+            return 0;
+        };
+        counts
+            .by_system
+            .iter()
+            .filter(|(system, _)| library_name(system) == platform)
+            .filter_map(|(_, part)| part.waiting.get(&WaitingFor::NetworkStorage))
+            .sum()
+    }
+
     /// The system's action on its own page: the check with its progress and
     /// result, or the way to set up what it needs first.
     pub(super) fn identify_action(&mut self, ui: &mut egui::Ui, platform: &str, tally: &Tally) {
@@ -692,6 +708,14 @@ impl App {
         };
         if !words.is_empty() {
             ui.label(words);
+        }
+        let on_network = self.on_network_storage(platform);
+        if on_network > 0 && !self.auto_identify.include_remote {
+            ui.weak(format!(
+                "{} on network storage: read only with \"{}\" switched on in Settings.",
+                lists::games(on_network),
+                super::auto_identify::REMOTE_TOGGLE
+            ));
         }
         if matches!(
             check,
