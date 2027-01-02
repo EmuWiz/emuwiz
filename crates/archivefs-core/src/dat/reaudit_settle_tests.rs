@@ -371,3 +371,52 @@ fn a_format_no_catalogue_of_the_system_names_is_said_to_be_that() {
     let named = settle_of(&[aside(), v(DatEcosystem::NoIntro, "Game (Europe)")]);
     assert!(matches!(named, Settled::Match(_)), "{}", describe(&named));
 }
+
+/// One file, matched by No-Intro without its header and by TOSEC with it.
+#[test]
+fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
+    let plain = with_algorithm(
+        v(DatEcosystem::NoIntro, "Rampage (USA)"),
+        "SHA-1 after header removal",
+    );
+    let seen = [
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(NTSC)"),
+        plain.clone(),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("expected a match, got {}", describe(&other)),
+    }
+    // Another title for the same bytes does not undo what the full hash of the
+    // game itself proves: the best ranked list names it.
+    let titled = [
+        v(DatEcosystem::Tosec, "Xenophobe (1989)(Activision)(NTSC)"),
+        plain.clone(),
+    ];
+    match settle_of(&titled) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("expected a match, got {}", describe(&other)),
+    }
+    // Two regions stay a question, also when the first name states none.
+    let three = [
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)"),
+        plain.clone(),
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(EU)"),
+    ];
+    assert!(matches!(settle_of(&three), Settled::Ambiguous(_)));
+    // A bad dump flag, another region, or a match by MD5 alone is not settled.
+    for (other, algorithm) in [
+        ("Rampage (1989)(Activision)(NTSC)[b]", "SHA-1"),
+        ("Rampage (1989)(Activision)(EU)", "SHA-1"),
+        ("Rampage (1989)(Activision)(NTSC)", "MD5"),
+    ] {
+        let seen = [
+            plain.clone(),
+            with_algorithm(v(DatEcosystem::Tosec, other), algorithm),
+        ];
+        assert!(
+            matches!(settle_of(&seen), Settled::Ambiguous(_)),
+            "{other} {algorithm}"
+        );
+    }
+}

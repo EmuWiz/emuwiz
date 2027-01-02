@@ -50,10 +50,13 @@ impl NameCandidate {
     /// The region and revision the entry name states, in the words both pages
     /// print.
     pub fn region_and_revision(&self) -> (Option<String>, Option<String>) {
-        let (region, revision) = region_revision_from_name(&self.entry_name);
-        let region = region.or_else(|| tosec_region(&self.entry_name));
-        (region, revision)
+        region_and_revision_of(&self.entry_name)
     }
+}
+
+fn region_and_revision_of(name: &str) -> (Option<String>, Option<String>) {
+    let (region, revision) = region_revision_from_name(name);
+    (region.or_else(|| tosec_region(name)), revision)
 }
 
 /// TOSEC writes regions as country codes.
@@ -147,13 +150,14 @@ fn differs_size(a: &NameCandidate, b: &NameCandidate) -> bool {
     matches!((a.size, b.size), (Some(l), Some(r)) if l != r)
 }
 
-fn same_release(a: &NameCandidate, b: &NameCandidate) -> bool {
-    let (a_region, a_revision) = a.region_and_revision();
-    let (b_region, b_revision) = b.region_and_revision();
+/// Whether nothing the two names say makes them different releases.
+pub(super) fn same_release(a: &str, b: &str) -> bool {
+    let (a_region, a_revision) = region_and_revision_of(a);
+    let (b_region, b_revision) = region_and_revision_of(b);
     !differs(&a_region, &b_region)
         // A revision one name states and the other does not is another release.
         && a_revision == b_revision
-        && variant_tags(&a.entry_name) == variant_tags(&b.entry_name)
+        && variant_tags(a) == variant_tags(b)
 }
 
 /// What the owner said about one game.
@@ -260,7 +264,7 @@ pub fn choose(
     let comparable = candidates.iter().enumerate().all(|(i, a)| {
         candidates[i + 1..]
             .iter()
-            .all(|b| same_evidence(a, b) && same_release(a, b))
+            .all(|b| same_evidence(a, b) && same_release(&a.entry_name, &b.entry_name))
     });
     if !comparable {
         return needs_choice();
