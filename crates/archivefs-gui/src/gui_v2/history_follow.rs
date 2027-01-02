@@ -241,14 +241,10 @@ impl HistoryFollow {
 
     /// A reader that answers only when the test lets it.
     #[cfg(test)]
-    pub(super) fn hold_for_test(&mut self) -> impl Drop + use<> {
-        struct Held(#[allow(dead_code)] std::sync::mpsc::Sender<Records>);
-        impl Drop for Held {
-            fn drop(&mut self) {}
-        }
+    pub(super) fn hold_for_test(&mut self) -> Box<dyn std::any::Any> {
         let (answer, waiting) = channel();
         self.job = Some(waiting);
-        Held(answer)
+        Box::new(answer)
     }
 
     /// Reads at once, for tests that look at the finished list.
