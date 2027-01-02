@@ -378,26 +378,32 @@ impl JobRecord {
         if !known || !seen || finding.check_version < TRUSTED_CHECK_VERSION {
             return Standing::Experimental;
         }
+        let all = self.criteria(finding).iter().all(|(met, _)| *met);
+        let by_method =
+            !finding.method.is_empty() && finding.check_version >= VERIFIED_CHECK_VERSION;
+        if finding.proof == "verified" && all && by_method {
+            Standing::Verified
+        } else {
+            Standing::ProvenInEmulator
+        }
+    }
+
+    /// The four requirements as [`Self::standing`] counts them, in the order game version, intended effect, repeatability,
+    /// negative controls: whether each is met, and what was done and seen. The game version is met only for this exact file.
+    pub fn criteria<'a>(&self, finding: &'a RecordFinding) -> [(bool, &'a str); 4] {
         let c = &finding.criteria;
         let same_file = match (&c.game_version.sha1, &self.game_sha1) {
             (Some(a), Some(b)) => !a.is_empty() && a.eq_ignore_ascii_case(b),
             _ => false,
         };
-        let all = [
-            &c.game_version,
-            &c.intended_effect,
-            &c.repeatability,
-            &c.negative_controls,
+        let of = |x: &'a Criterion| (x.holds(), x.text.trim());
+        let (version, text) = of(&c.game_version);
+        [
+            (version && same_file, text),
+            of(&c.intended_effect),
+            of(&c.repeatability),
+            of(&c.negative_controls),
         ]
-        .iter()
-        .all(|x| x.holds());
-        let by_method =
-            !finding.method.is_empty() && finding.check_version >= VERIFIED_CHECK_VERSION;
-        if finding.proof == "verified" && all && same_file && by_method {
-            Standing::Verified
-        } else {
-            Standing::ProvenInEmulator
-        }
     }
 
     fn best_standing(&self) -> Option<Standing> {

@@ -35,6 +35,8 @@ pub(super) enum Reply {
     Results(String, archivefs_core::research_results::ResultsScan),
     /// The job records of one system (resumable investigations).
     Jobs(String, archivefs_core::research_job::RecordsScan),
+    /// The person's own word on a finding: (job key, finding id, the date now on record or why it was not saved).
+    Confirmed(String, String, Result<Option<String>, String>),
     /// The research helper's version was checked; `Err` carries what to tell the person.
     HelperChecked(Result<(), String>),
     /// The shipped helper was written into the collection's tools folder (names written).
@@ -71,6 +73,8 @@ pub(super) struct Rosetta {
     pub jobs: Option<archivefs_core::research_job::RecordsScan>,
     pub jobs_for: String,
     pub jobs_loaded: bool,
+    /// What became of the last press of "I have seen this work": (job key, finding id, text), shown beside that finding.
+    pub confirm_answer: Option<(String, String, String)>,
     /// What this page last saw of the shared selected game.
     pub(super) seen_game: super::selected_game::Seen,
     status_in_flight: bool,
@@ -111,6 +115,7 @@ impl Default for Rosetta {
             jobs: None,
             jobs_for: String::new(),
             jobs_loaded: false,
+            confirm_answer: None,
             seen_game: Default::default(),
             status_in_flight: false,
             last_status: None,
@@ -245,6 +250,15 @@ impl Rosetta {
                 Ok(Reply::Systems(s)) => self.systems = s,
                 Ok(Reply::Saved) => self.profiles_loaded = false,
                 Ok(Reply::Done(what)) => self.note(what),
+                Ok(Reply::Confirmed(key, finding, answer)) => {
+                    let text = match answer {
+                        Ok(Some(_)) => "Saved as your own confirmation.".to_string(),
+                        Ok(None) => "Your confirmation was taken back.".to_string(),
+                        Err(why) => format!("Not saved: {why}"),
+                    };
+                    self.confirm_answer = Some((key, finding, text));
+                    self.jobs_loaded = false;
+                }
                 Ok(Reply::Compare(c)) => self.compare = c,
                 Ok(Reply::Jobs(system, scan)) => {
                     if system == self.research.system {
@@ -374,6 +388,14 @@ impl Rosetta {
         self.spawn(ctx, |b| {
             b.job_stop()
                 .map(|_| Reply::Done("Stopping after the current step"))
+        });
+    }
+    /// Records or takes back the person's own confirmation; the answer, also a refusal, comes back to that finding.
+    pub fn confirm_finding(&mut self, ctx: &egui::Context, key: String, id: String, yes: bool) {
+        self.confirm_answer = Some((key.clone(), id.clone(), "Saving…".into()));
+        self.spawn(ctx, move |b| {
+            let answer = b.finding_confirm(&key, &id, yes).map_err(|e| e.to_string());
+            Ok(Reply::Confirmed(key, id, answer))
         });
     }
     pub fn running(&self) -> bool {

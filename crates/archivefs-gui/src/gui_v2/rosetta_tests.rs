@@ -27,6 +27,7 @@ in=$(cat)
 case "$1" in
 providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080/v1","model":"m","minutes_per_game":12,"max_turns":50,"tools_ok":true,"vision":false,"has_key":true}}]}}';;
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":true,"reason":""}},"nes":{{"supported":false,"reason":"not yet"}}}}}}';;
+finding-confirm) echo "$in" > "{job}"; echo '{{"confirmed_by_owner":"2027-01-02"}}';;
 job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
 version) echo '{{"bridge_version":7}}';;
@@ -558,6 +559,34 @@ fn try_again_sends_the_library_file_the_goal_more_time_and_the_wish_to_repeat() 
             .iter()
             .any(|n| n.contains("Starting this investigation"))
     );
+}
+
+#[test]
+fn the_persons_own_confirmation_is_sent_for_that_finding_and_answered_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    app.rosetta
+        .confirm_finding(&context, "k1".into(), "run#2".into(), true);
+    assert_eq!(app.rosetta.confirm_answer.as_ref().unwrap().2, "Saving…");
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    let sent = std::fs::read_to_string(dir.path().join("job.json")).unwrap();
+    for want in [
+        "\"job_key\":\"k1\"",
+        "\"finding_id\":\"run#2\"",
+        "\"confirmed\":true",
+    ] {
+        assert!(sent.contains(want), "{want} missing in {sent}");
+    }
+    let (key, id, text) = app.rosetta.confirm_answer.clone().unwrap();
+    assert_eq!((key.as_str(), id.as_str()), ("k1", "run#2"));
+    assert_eq!(text, "Saved as your own confirmation.");
 }
 
 #[test]

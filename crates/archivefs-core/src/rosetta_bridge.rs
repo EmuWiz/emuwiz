@@ -629,6 +629,24 @@ impl RosettaBridge {
             .map_err(|e| BridgeError::Failed(format!("unexpected status: {e}")))
     }
 
+    /// Records (or takes back) the person's own word that a finding worked while they played. It never changes a proof.
+    /// Answers the date now on record.
+    pub fn finding_confirm(
+        &self,
+        job_key: &str,
+        finding_id: &str,
+        confirmed: bool,
+    ) -> Result<Option<String>, BridgeError> {
+        let v = self.call(
+            &["finding-confirm"],
+            Some(&serde_json::json!({
+                "job_key": job_key, "finding_id": finding_id, "confirmed": confirmed
+            })),
+            QUICK,
+        )?;
+        Self::field(&v, "confirmed_by_owner")
+    }
+
     pub fn job_pause(&self) -> Result<(), BridgeError> {
         self.call(&["job-pause"], None, QUICK).map(|_| ())
     }
