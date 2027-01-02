@@ -935,7 +935,7 @@ fn tosec_game_lists_split_by_region_are_ordinary_game_lists() {
 }
 
 /// TOSEC lists of a known system whose kind EmuWiz did not know (2027-01-02):
-/// 527 of them were in no system's set of lists, and nothing said so.
+/// they were in no system's set of lists, and nothing said so.
 #[test]
 fn tosec_cover_disks_collections_and_discs_are_a_part_of_their_system() {
     for (name, platform) in [
