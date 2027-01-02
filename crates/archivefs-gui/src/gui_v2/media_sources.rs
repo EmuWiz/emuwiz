@@ -421,11 +421,19 @@ fn arcade_versions_now(library: &Library) -> ArcadeVersions {
     let Ok(catalogues) = ReauditCatalogues::load_default() else {
         return kept;
     };
-    let by_system = systems.into_iter().map(|system| {
-        let list = arcade_titles::titles_for(system, &catalogues, &sources.catalogues);
-        (system.to_owned(), list.original_of().clone())
-    });
-    let made = ArcadeVersions::new(lists, by_system.collect());
+    let by_system: std::collections::BTreeMap<_, _> = (systems.into_iter())
+        .map(|system| {
+            let list = arcade_titles::titles_for(system, &catalogues, &sources.catalogues);
+            (system.to_owned(), list.original_of().clone())
+        })
+        .filter(|(_, sets)| !sets.is_empty())
+        .collect();
+    // The list may only be out of reach now: what was known stays, and it is
+    // asked again at the next start.
+    if by_system.is_empty() {
+        return kept;
+    }
+    let made = ArcadeVersions::new(lists, by_system);
     made.keep();
     made
 }
