@@ -675,6 +675,23 @@ fn special_and_managed_lists_are_told_apart_in_the_counts() {
     }
     let shared = state.status_part().by_system.unwrap();
     assert_eq!(shared.keys().collect::<Vec<_>>(), ["GameCube"]);
+    // DAT Catalogues shows every system, also those with a managed list (they
+    // stood there with 0 games), in the parts Identify Games uses.
+    let tallies = state.status_part().tallies.unwrap();
+    let of = |system: &str| {
+        let (_, tally) = tallies
+            .iter()
+            .find(|(one, _)| archivefs_core::dat::catalogue_recognition::same_platform(one, system))
+            .unwrap_or_else(|| panic!("{system}: {tallies:?}"));
+        (
+            tally.games,
+            tally.not_listed,
+            tally.not_confirmed,
+            tally.no_catalogue,
+        )
+    };
+    assert_eq!(of("Game Boy Advance"), (3, 1, 2, 0));
+    assert_eq!(of("GameCube"), (3, 0, 0, 3), "only special lists");
 }
 
 #[test]

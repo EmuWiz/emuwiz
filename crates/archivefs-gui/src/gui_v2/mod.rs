@@ -98,6 +98,8 @@ mod home_blue;
 mod homebrew_browser;
 mod host_diagnostics;
 mod identify_games_page;
+pub(crate) use identify_games_page::Tally;
+pub(crate) use library::UNKNOWN_PLATFORM;
 mod identity_review;
 mod identity_review_page;
 mod igdb_panel;

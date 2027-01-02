@@ -1,48 +1,18 @@
 //! "Your systems": one row per system at the top of the page, with the state of
 //! its catalogue and where its games stand.
 //!
-//! Nothing is counted here. The games come from the one shared count
-//! (`collection_counts`, the parts the identification line already holds) and
+//! Nothing is counted here. The games come from the one shared count, in the
+//! very parts Identify Games shows ([`Tally`]), so the pages cannot disagree;
 //! the catalogue state from the coverage the page already reads on a worker.
 use super::*;
+use crate::gui_v2::{Tally, UNKNOWN_PLATFORM};
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_support::{CatalogueSupport, arcade_machine};
-use archivefs_core::dat::collection_counts::{Buckets, REASON_FORMAT_NOT_COVERED, WaitingFor};
 use archivefs_core::dat::consulted_lists::{LeftOut, SystemLists};
 use std::collections::BTreeMap;
 
-const NO_SYSTEM: &str = "(no system)";
 const ADD_YOURSELF: &str = "Add this file yourself";
 const NOT_NEEDED: &str = "No catalogue needed";
-
-/// Where a system's games stand. The five add up to its games.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Standing {
-    pub(super) verified: usize,
-    pub(super) no_match: usize,
-    pub(super) never_checked: usize,
-    pub(super) needs_choice: usize,
-    /// Arcade sets, ScummVM games, and results that are not settled or current.
-    pub(super) other: usize,
-}
-
-impl Standing {
-    fn of(parts: &Buckets) -> Self {
-        let never_checked = parts.ready_to_check + parts.tried_again_later + parts.waiting_total();
-        let shown = parts.verified + parts.checked_no_match + never_checked + parts.needs_choice;
-        Self {
-            verified: parts.verified,
-            no_match: parts.checked_no_match,
-            never_checked,
-            needs_choice: parts.needs_choice,
-            other: parts.current_games.saturating_sub(shown),
-        }
-    }
-
-    pub(super) fn games(&self) -> usize {
-        self.verified + self.no_match + self.never_checked + self.needs_choice + self.other
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SystemRow {
@@ -52,12 +22,10 @@ pub(super) struct SystemRow {
     pub(super) explanation: String,
     pub(super) link: Option<&'static str>,
     /// `None`: the games are not counted yet.
-    pub(super) standing: Option<Standing>,
+    pub(super) tally: Option<Tally>,
     /// Why games were never checked, and what "Other" is made of.
     pub(super) detail: String,
     pub(super) lists: SystemLists,
-    /// Files of a kind none of its lists names (Amiga hard-disk images, say).
-    pub(super) kind_not_listed: usize,
 }
 
 fn state_words(state: CatalogueSupport) -> &'static str {
@@ -70,65 +38,48 @@ fn state_words(state: CatalogueSupport) -> &'static str {
     }
 }
 
-fn detail(parts: &Buckets) -> String {
-    let mut lines = Vec::new();
-    for (why, count) in &parts.waiting {
-        let words = match why {
-            WaitingFor::SystemKnown => "system not known yet",
-            WaitingFor::Catalogue => "no usable catalogue installed",
-            WaitingFor::FileAccess => "file not reachable now",
-            WaitingFor::NetworkStorage => "on storage read only when you ask",
-        };
-        lines.push(format!("Never checked, {words}: {count}"));
-    }
-    for (words, count) in [
-        ("ready to check", parts.ready_to_check),
-        ("will be tried again", parts.tried_again_later),
-    ] {
-        if count > 0 {
-            lines.push(format!("Never checked, {words}: {count}"));
-        }
-    }
-    for (words, count) in [
-        ("Arcade sets checked as sets", parts.arcade_sets_checked),
-        ("Recognised by ScummVM", parts.identified_by_scummvm),
-        ("Checked, not settled", parts.checked_unsettled),
-        ("To be checked again", parts.needs_checking_again),
-        ("No longer at its old place", parts.file_moved),
-    ] {
-        if count > 0 {
-            lines.push(format!("Other, {words}: {count}"));
-        }
-    }
-    lines.join("\n")
+/// What "Not checked" and "Other" are made of.
+fn detail(tally: &Tally) -> String {
+    [
+        ("Checked before, to be checked again", tally.check_again),
+        ("Of a kind none of its lists covers", tally.kind_not_listed),
+        ("Identified by ScummVM itself", tally.by_scummvm),
+        ("System not known yet", tally.no_system),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(words, count)| format!("{words}: {count}"))
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
-fn add(into: &mut Buckets, more: &Buckets) {
-    into.current_games += more.current_games;
-    into.verified += more.verified;
-    into.identified_by_scummvm += more.identified_by_scummvm;
-    into.arcade_sets_checked += more.arcade_sets_checked;
-    into.checked_no_match += more.checked_no_match;
-    into.checked_unsettled += more.checked_unsettled;
-    into.needs_choice += more.needs_choice;
-    into.file_moved += more.file_moved;
-    into.needs_checking_again += more.needs_checking_again;
-    into.ready_to_check += more.ready_to_check;
-    into.tried_again_later += more.tried_again_later;
-    for (why, count) in &more.waiting {
-        *into.waiting.entry(*why).or_default() += count;
-    }
-    for (why, count) in &more.unsettled_reasons {
-        *into.unsettled_reasons.entry(why.clone()).or_default() += count;
-    }
+fn add(into: &mut Tally, more: &Tally) {
+    into.games += more.games;
+    into.identified += more.identified;
+    into.by_scummvm += more.by_scummvm;
+    into.choose += more.choose;
+    into.not_confirmed += more.not_confirmed;
+    into.not_listed += more.not_listed;
+    into.not_checked += more.not_checked;
+    into.check_again += more.check_again;
+    into.no_catalogue += more.no_catalogue;
+    into.no_system += more.no_system;
+    into.kind_not_listed += more.kind_not_listed;
 }
 
-fn kind_not_listed(parts: &Buckets) -> usize {
-    parts
-        .unsettled_reasons
-        .get(REASON_FORMAT_NOT_COVERED)
-        .copied()
-        .unwrap_or_default()
+/// The figures of a row, in the order of its headings. All but the first add
+/// up to the first.
+fn figures(tally: &Tally) -> [usize; 8] {
+    [
+        tally.games,
+        tally.identified,
+        tally.choose,
+        tally.not_checked,
+        tally.not_listed,
+        tally.not_confirmed,
+        tally.no_catalogue,
+        tally.by_scummvm + tally.no_system,
+    ]
 }
 
 /// The next step for files no installed list can name.
@@ -147,19 +98,19 @@ fn kind_not_listed_sentence(system: &str, files: usize) -> String {
 /// One row for each system the library or the count knows, by name.
 pub(super) fn rows(
     coverage: &[update_all::CoverageRow],
-    by_system: Option<&BTreeMap<String, Buckets>>,
+    by_system: Option<&BTreeMap<String, Tally>>,
 ) -> Vec<SystemRow> {
-    let mut left: BTreeMap<&String, &Buckets> = by_system
+    let mut left: BTreeMap<&String, &Tally> = by_system
         .map(|all| all.iter().collect())
         .unwrap_or_default();
     let mut rows = Vec::new();
     for system in coverage {
         let name = &system.support.platform;
-        let mut parts = Buckets::default();
+        let mut tally = Tally::default();
         left.retain(|counted, its| {
             let this = same_platform(counted, name);
             if this {
-                add(&mut parts, its);
+                add(&mut tally, its);
             }
             !this
         });
@@ -201,16 +152,15 @@ pub(super) fn rows(
                 .needed
                 .as_ref()
                 .map_or(system.support.source_link, |needed| needed.source_link),
-            standing: by_system.map(|_| Standing::of(&parts)),
-            detail: detail(&parts),
+            tally: by_system.map(|_| tally),
+            detail: detail(&tally),
             lists: system.lists.clone(),
-            kind_not_listed: kind_not_listed(&parts),
         });
     }
     // Counted games the coverage has no system for are shown too, so the rows
     // add up to the whole collection.
-    for (system, parts) in left {
-        let name = if system == NO_SYSTEM {
+    for (system, tally) in left {
+        let name = if system == UNKNOWN_PLATFORM {
             "System not known yet".to_owned()
         } else {
             system.clone()
@@ -220,10 +170,9 @@ pub(super) fn rows(
             catalogue: "—".to_owned(),
             explanation: String::new(),
             link: None,
-            standing: Some(Standing::of(parts)),
-            detail: detail(parts),
+            tally: Some(*tally),
+            detail: detail(tally),
             lists: SystemLists::default(),
-            kind_not_listed: kind_not_listed(parts),
         });
     }
     rows.sort_by_key(|row| row.name.to_lowercase());
@@ -236,15 +185,15 @@ pub(super) fn matches(row: &SystemRow, search: &str, filter: Filter) -> bool {
             .name
             .to_lowercase()
             .contains(&search.trim().to_lowercase());
-    let standing = row.standing.unwrap_or_default();
+    let tally = row.tally.unwrap_or_default();
     found
         && match filter {
             Filter::All => true,
             Filter::NeedsCatalogue => row.catalogue != "Installed" && row.catalogue != NOT_NEEDED,
             Filter::HasUnidentified => {
-                standing.no_match + standing.never_checked + row.kind_not_listed > 0
+                tally.not_listed + tally.not_checked + tally.no_catalogue + tally.not_confirmed > 0
             }
-            Filter::NeedsChoice => standing.needs_choice > 0,
+            Filter::NeedsChoice => tally.choose > 0,
         }
 }
 
@@ -276,7 +225,7 @@ impl Filter {
 }
 
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut DatSourcesPageUi) {
-    let rows = rows(&view.catalogue_coverage, view.system_parts.as_deref());
+    let rows = rows(&view.catalogue_coverage, view.system_tallies.as_deref());
     widgets::full_width_card(ui, |ui| {
         ui.label(egui::RichText::new("Your systems").size(18.0).strong());
         if view.coverage_unreadable {
@@ -287,7 +236,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             });
         } else if view.coverage_loading {
             ui.weak("Counting your library…");
-        } else if view.system_parts.is_none() && !rows.is_empty() {
+        } else if view.system_tallies.is_none() && !rows.is_empty() {
             ui.weak("Your games are still being checked over; the figures follow.");
         }
         if rows.is_empty() {
@@ -319,7 +268,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             .show(ui, |ui| {
                 egui::Grid::new("your-systems-grid")
                     .striped(true)
-                    .num_columns(9)
+                    .num_columns(11)
                     .show(ui, |ui| {
                         for heading in [
                             "System",
@@ -327,9 +276,11 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                             "Lists used",
                             "Games",
                             "Verified",
-                            "No match",
-                            "Never checked",
-                            "Needs choice",
+                            "Need you",
+                            "Not checked",
+                            "In no catalogue",
+                            "Not confirmed",
+                            "No catalogue yet",
                             "Other",
                         ] {
                             ui.strong(heading);
@@ -362,16 +313,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                                     ui_state.system_lists = (!open).then(|| row.name.clone());
                                 }
                             }
-                            match row.standing {
-                                Some(standing) => {
-                                    for count in [
-                                        standing.games(),
-                                        standing.verified,
-                                        standing.no_match,
-                                        standing.never_checked,
-                                        standing.needs_choice,
-                                        standing.other,
-                                    ] {
+                            match row.tally {
+                                Some(tally) => {
+                                    for count in figures(&tally) {
                                         let cell = ui.label(count.to_string());
                                         if !row.detail.is_empty() {
                                             cell.on_hover_text(&row.detail);
@@ -379,7 +323,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                                     }
                                 }
                                 None => {
-                                    for _ in 0..6 {
+                                    for _ in 0..8 {
                                         ui.weak("…");
                                     }
                                 }
@@ -388,9 +332,12 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                         }
                     });
             });
-        for row in shown.iter().filter(|row| row.kind_not_listed > 0) {
+        for (row, files) in shown.iter().filter_map(|row| {
+            let files = row.tally?.kind_not_listed;
+            (files > 0).then_some((row, files))
+        }) {
             ui.horizontal_wrapped(|ui| {
-                ui.label(kind_not_listed_sentence(&row.name, row.kind_not_listed));
+                ui.label(kind_not_listed_sentence(&row.name, files));
                 if ui.button("Show its lists").clicked() {
                     ui_state.system_lists = Some(row.name.clone());
                 }
@@ -471,58 +418,62 @@ mod tests {
         }
     }
 
-    fn parts(verified: usize, no_match: usize, waiting: usize, unsettled: usize) -> Buckets {
-        let mut parts = Buckets {
-            current_games: verified + no_match + waiting + unsettled,
-            verified,
-            checked_no_match: no_match,
-            checked_unsettled: unsettled,
+    fn tally(identified: usize, not_listed: usize, no_catalogue: usize) -> Tally {
+        Tally {
+            games: identified + not_listed + no_catalogue,
+            identified,
+            not_listed,
+            no_catalogue,
             ..Default::default()
-        };
-        if waiting > 0 {
-            parts.waiting.insert(WaitingFor::Catalogue, waiting);
         }
-        parts
     }
 
     #[test]
     fn the_rows_add_up_to_the_whole_collection() {
+        let nes = Tally {
+            games: 36,
+            identified: 1,
+            by_scummvm: 2,
+            choose: 3,
+            not_confirmed: 4,
+            not_listed: 5,
+            not_checked: 6,
+            check_again: 6,
+            no_catalogue: 7,
+            no_system: 8,
+            ..Default::default()
+        };
         let counted = BTreeMap::from([
-            ("NES".to_owned(), parts(3, 2, 1, 4)),
-            ("PlayStation".to_owned(), parts(5, 0, 0, 0)),
-            (NO_SYSTEM.to_owned(), parts(0, 0, 7, 0)),
+            ("NES".to_owned(), nes),
+            ("PlayStation".to_owned(), tally(5, 0, 0)),
+            (UNKNOWN_PLATFORM.to_owned(), tally(0, 0, 7)),
         ]);
         let rows = rows(&[covered("NES"), covered("Amiga")], Some(&counted));
-        let games: usize = rows.iter().map(|r| r.standing.unwrap().games()).sum();
+        let games: usize = rows.iter().map(|r| r.tally.unwrap().games).sum();
         assert_eq!(
             games,
-            counted.values().map(|p| p.current_games).sum::<usize>()
+            counted.values().map(|tally| tally.games).sum::<usize>()
         );
-        let nes = rows
-            .iter()
-            .find(|r| r.name == "NES")
-            .unwrap()
-            .standing
-            .unwrap();
-        assert_eq!(
-            (nes.verified, nes.no_match, nes.never_checked, nes.other),
-            (3, 2, 1, 4)
-        );
+        let nes = rows.iter().find(|r| r.name == "NES").unwrap();
+        let [games, parts @ ..] = figures(&nes.tally.unwrap());
+        assert_eq!(parts, [1, 3, 6, 5, 4, 7, 10]);
+        assert_eq!(parts.iter().sum::<usize>(), games);
         assert!(rows.iter().any(|r| r.name == "System not known yet"));
         assert!(rows.iter().any(|r| r.name == "PlayStation"));
     }
 
     #[test]
     fn files_of_a_kind_no_list_covers_are_counted_and_lead_to_the_lists() {
-        // The words a check saves, through the shared reading of them.
-        let reason = archivefs_core::dat::collection_counts::plain_unsettled_reason(
-            "Format not represented by this catalogue or unsupported container",
-        );
-        let mut amiga = parts(0, 0, 0, 3);
-        amiga.unsettled_reasons = BTreeMap::from([(reason, 2), ("another".to_owned(), 1)]);
+        let amiga = Tally {
+            games: 3,
+            not_confirmed: 3,
+            kind_not_listed: 2,
+            ..Default::default()
+        };
         let counted = BTreeMap::from([("Amiga".to_owned(), amiga)]);
         let rows = rows(&[covered("Amiga")], Some(&counted));
-        assert_eq!(rows[0].kind_not_listed, 2);
+        assert_eq!(rows[0].tally.unwrap().kind_not_listed, 2);
+        assert!(rows[0].detail.contains("none of its lists covers: 2"));
         assert!(matches(&rows[0], "", Filter::HasUnidentified));
         assert!(
             kind_not_listed_sentence("Amiga", 2)
@@ -534,7 +485,7 @@ mod tests {
     #[test]
     fn nothing_is_shown_as_zero_before_the_count_arrives() {
         let rows = rows(&[covered("NES")], None);
-        assert_eq!(rows[0].standing, None);
+        assert_eq!(rows[0].tally, None);
     }
 
     #[test]
@@ -585,7 +536,7 @@ mod tests {
 
     #[test]
     fn search_and_filters_narrow_the_rows() {
-        let counted = BTreeMap::from([("NES".to_owned(), parts(1, 0, 0, 0))]);
+        let counted = BTreeMap::from([("NES".to_owned(), tally(1, 0, 0))]);
         let rows = rows(&[covered("NES")], Some(&counted));
         assert!(matches(&rows[0], "ne", Filter::All));
         assert!(!matches(&rows[0], "amiga", Filter::All));

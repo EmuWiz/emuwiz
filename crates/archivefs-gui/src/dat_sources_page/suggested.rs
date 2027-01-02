@@ -265,7 +265,6 @@ impl DatSourcesPageState {
     /// Says what came of the systems that have no other catalogue. For one that
     /// had some before, nobody can tell which of them a game was read with.
     pub(crate) fn note_outcome_of_suggested(&mut self, by_system: Option<&PartsBySystem>) {
-        self.system_parts = by_system.cloned();
         // Asked in every picture, and there may be thousands of lists.
         let list = self.saved.revision();
         let same_count = |of: &Option<PartsBySystem>| match (of, by_system) {

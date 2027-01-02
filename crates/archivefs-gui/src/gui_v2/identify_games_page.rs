@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts, WaitingFor};
+use archivefs_core::dat::collection_counts::{
+    Buckets, CollectionCounts, REASON_FORMAT_NOT_COVERED, WaitingFor,
+};
 use archivefs_core::dat::open_decisions::decisions_sentence;
 use eframe::egui;
 
@@ -67,7 +69,7 @@ enum FirstCounts {
 
 /// One system's games whose file is present, each in one part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Tally {
+pub(crate) struct Tally {
     pub games: usize,
     pub identified: usize,
     /// Recognised by ScummVM's own detector: identified, not catalogue-checked.
@@ -84,6 +86,9 @@ pub(super) struct Tally {
     /// No catalogue that could check them is installed.
     pub no_catalogue: usize,
     pub no_system: usize,
+    /// Of `not_confirmed` or `no_catalogue`: of a kind none of the system's
+    /// lists names, so checking again gives the same answer.
+    pub kind_not_listed: usize,
     /// From the count of the collection. Before that is made, only what the
     /// saved library says is known, so nothing is called final.
     pub counted: bool,
@@ -112,6 +117,11 @@ impl Tally {
             + waiting(WaitingFor::FileAccess)
             + waiting(WaitingFor::NetworkStorage);
         self.check_again += part.needs_checking_again;
+        self.kind_not_listed += part
+            .unsettled_reasons
+            .get(REASON_FORMAT_NOT_COVERED)
+            .copied()
+            .unwrap_or_default();
         self.no_catalogue += waiting(WaitingFor::Catalogue);
         self.no_system += waiting(WaitingFor::SystemKnown);
         self.counted = true;
@@ -129,13 +139,20 @@ impl Tally {
 /// The systems of a count under the names the Library uses, without the games
 /// that have no system (they are a list of folders, not a system).
 fn tallies(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
+    let mut systems = every_tally(counts);
+    systems.remove(UNKNOWN_PLATFORM);
+    systems
+}
+
+/// The same with the games that have no system, under [`UNKNOWN_PLATFORM`].
+/// DAT Catalogues shows these very figures, so the two pages cannot disagree.
+pub(super) fn every_tally(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
     let mut systems: BTreeMap<String, Tally> = BTreeMap::new();
     for (system, part) in &counts.by_system {
         let special = counts.special_lists_only(system);
         let tally = systems.entry(library_name(system)).or_default();
         tally.add(part, special);
     }
-    systems.remove(UNKNOWN_PLATFORM);
     systems.retain(|_, tally| tally.games > 0);
     systems
 }

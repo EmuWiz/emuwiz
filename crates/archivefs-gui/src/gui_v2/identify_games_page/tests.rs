@@ -683,3 +683,24 @@ fn a_decision_does_not_hide_the_games_that_wait_for_something_else() {
         settled.words
     );
 }
+
+/// The words a check saves reach the figure through their one shared reading.
+#[test]
+fn files_of_a_kind_no_list_names_are_told_apart_in_a_system() {
+    use archivefs_core::dat::collection_counts::plain_unsettled_reason;
+    let reason =
+        plain_unsettled_reason("Format not represented by this catalogue or unsupported container");
+    let part = Buckets {
+        current_games: 3,
+        checked_unsettled: 3,
+        unsettled_reasons: [(reason, 2), ("another".to_string(), 1)].into(),
+        ..Default::default()
+    };
+    let counts = CollectionCounts {
+        by_system: [("Amiga".to_string(), part)].into(),
+        ..Default::default()
+    };
+    let tallies = tallies(&counts);
+    let tally = tallies.values().next().unwrap();
+    assert_eq!((tally.not_confirmed, tally.kind_not_listed), (3, 2));
+}
