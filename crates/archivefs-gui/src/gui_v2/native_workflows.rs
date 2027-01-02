@@ -2376,6 +2376,19 @@ impl NativeWorkflows {
             self.press_play_from_zip(context, game_id);
             return None;
         }
+        if action == ReadinessAction::PlayOnceAnyway {
+            let path = self
+                .selected
+                .clone()
+                .filter(|_| self.selected_game == Some(game_id))?;
+            archivefs_core::archive_mount_stage::play_once_although_faulty(&path);
+            self.recheck_readiness_in_place(context);
+            self.pending_play = Some((game_id, context.cumulative_pass_nr()));
+            self.pending_on_card = true;
+            self.play_asked = Some((game_id, std::time::Instant::now()));
+            context.request_repaint_after(PLAY_WAIT_REPAINT);
+            return None;
+        }
         if action == ReadinessAction::InstallRatarmount {
             // Asks first; nothing is downloaded until the person says yes.
             crate::ratarmount_install::start(context);
@@ -10852,6 +10865,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         | ReadinessAction::LookUpOnline
         | ReadinessAction::UseSavedCheats
         | ReadinessAction::PlayFromZip
+        | ReadinessAction::PlayOnceAnyway
         | ReadinessAction::InstallRatarmount
         | ReadinessAction::UseOtherCopy(_)
         | ReadinessAction::UseProgram { .. } => None,

@@ -3,6 +3,7 @@
 //! message, where `ratarmount` or `fusermount3` is unavailable.
 use super::super::*;
 use super::NestedMountState;
+use crate::dat::archive_mounts::ArchiveMounts;
 use std::process::{Child, Command, Stdio};
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -565,6 +566,432 @@ fn another_size_or_time_inside_a_nested_area_is_still_a_changed_file() {
             .to_string();
         assert!(error.contains("archive changed after scan"), "{error}");
     }
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A folder standing in for a mounted archive of two games, scanned until
+/// nothing in it is read again; and the archive behind it.
+fn wholly_walked(name: &str) -> (Fixture, PathBuf, ScanPersistSummary) {
+    let mut fx = Fixture::new(name);
+    let archive = fx.root.join("collection.tar");
+    write(&archive, b"the archive");
+    for (game, bytes) in GAMES {
+        write(&fx.mount_point.join(game), bytes);
+    }
+    crate::catalogue_health::test_mounts::simulate_archive(&fx.mount_point, &archive, 1);
+    assert_eq!(mount_state(&fx.scan()), NestedMountState::New);
+    let walked = fx.scan();
+    assert_eq!(mount_state(&walked), NestedMountState::Verified);
+    assert!(not_read_again(&walked), "one complete look is enough");
+    (fx, archive, walked)
+}
+
+fn not_read_again(summary: &ScanPersistSummary) -> bool {
+    summary.nested_mounts[0]
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("not read again"))
+}
+
+/// The owner's case: a mounted collection whose archives did not change is
+/// not listed file by file at every scan. Proven by changing what the mount
+/// shows without changing the archive: a scan that looked would see it.
+#[test]
+fn an_unchanged_mounted_collection_is_not_walked_again_and_keeps_its_games() {
+    let (mut fx, archive, walked) = wholly_walked("unchanged");
+    write(&fx.mount_point.join("Later.gba"), b"later rom");
+    fs::remove_file(fx.mount_point.join("Alpha.gba")).unwrap();
+    fs::remove_file(fx.source.join("gone.zip")).unwrap();
+    for pass in ["first", "repeat"] {
+        let kept = fx.scan();
+        assert_eq!(mount_state(&kept), NestedMountState::Verified, "{pass}");
+        assert!(not_read_again(&kept), "{pass}: {:?}", kept.nested_mounts);
+        assert_eq!(kept.nested_mounts[0].archives, 2, "{pass}");
+        assert!(fx.row("gba/ratarmount/Later.gba").is_none(), "{pass}");
+        assert!(!fx.missing("gba/ratarmount/Alpha.gba"), "{pass}");
+        assert!(!fx.missing("gba/ratarmount/Beta.gba"), "{pass}");
+        assert!(fx.missing("gone.zip"), "the rest still reconciles");
+        // The figures and the saved details of the scan stay whole.
+        assert_eq!(kept.counts.archives_seen, 3, "{pass}");
+        assert_eq!(
+            kept.ingestion_stats.game_folders, walked.ingestion_stats.game_folders,
+            "{pass}"
+        );
+        let details = fx
+            .database
+            .query_discovery_details(kept.scan_run_id, 0, 100, DiscoveryDetailFilter::All)
+            .unwrap();
+        // The mount is a folder of game files: one detail, by its own path.
+        let of_the_mount: Vec<_> = details
+            .rows
+            .iter()
+            .filter(|row| row.path.starts_with(&fx.mount_point))
+            .map(|row| row.path.clone())
+            .collect();
+        assert_eq!(of_the_mount, [fx.mount_point.clone()], "{pass}");
+    }
+    // The archive changed: read again, and reconciled from the scan after.
+    write(&archive, b"another archive");
+    let changed = fx.scan();
+    assert!(!not_read_again(&changed));
+    assert!(fx.row("gba/ratarmount/Later.gba").is_some());
+    assert!(
+        !fx.missing("gba/ratarmount/Alpha.gba"),
+        "from the next scan"
+    );
+    assert_eq!(mount_state(&fx.scan()), NestedMountState::Verified);
+    assert!(fx.missing("gba/ratarmount/Alpha.gba"));
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A restart alone is no change. An archive replaced while the old mount still
+/// ran may show its new contents only after one: then it is looked at again.
+#[test]
+fn a_restarted_mounted_collection_is_read_again_only_where_an_archive_may_differ() {
+    use crate::catalogue_health::test_mounts::{simulate_archive, simulate_archive_since};
+    let (mut fx, archive, _) = wholly_walked("unchanged-restart");
+    write(&fx.mount_point.join("Later.gba"), b"later rom");
+    simulate_archive_since(&fx.mount_point, &archive, 2, 1);
+    let restarted = fx.scan();
+    assert_eq!(mount_state(&restarted), NestedMountState::Restarted);
+    assert!(not_read_again(&restarted));
+    assert!(fx.row("gba/ratarmount/Later.gba").is_none());
+    assert!(not_read_again(&fx.scan()));
+    // That mount was older than its archive.
+    simulate_archive(&fx.mount_point, &archive, 3);
+    assert!(!not_read_again(&fx.scan()));
+    assert!(fx.row("gba/ratarmount/Later.gba").is_some());
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A folder of archives, each shown as a folder of its name.
+fn several_archives(name: &str) -> (Fixture, PathBuf) {
+    let fx = Fixture::new(name);
+    let archives = fx.root.join("archives");
+    for (archive, game) in [
+        ("A.zip", "Ant.gba"),
+        ("B.zip", "Bee.gba"),
+        ("C.zip", "Cat.gba"),
+    ] {
+        write(&archives.join(archive), b"an archive");
+        write(&fx.mount_point.join(archive).join(game), game.as_bytes());
+    }
+    crate::catalogue_health::test_mounts::simulate_archive(&fx.mount_point, &archives, 1);
+    (fx, archives)
+}
+
+/// The owner: "When an archive changes, revisit only that archive and its
+/// affected entries, not the entire collection." Proven by games put into the
+/// other archives' folders without changing those archives.
+#[test]
+fn only_the_archive_that_changed_is_looked_at_again() {
+    let (mut fx, archives) = several_archives("one-changed");
+    let first = fx.scan();
+    assert_eq!(mount_state(&first), NestedMountState::New);
+    assert!(not_read_again(&fx.scan()), "from the second scan on");
+
+    let shown = fx.mount_point.clone();
+    write(&shown.join("A.zip/Unseen.gba"), b"never looked for");
+    write(&archives.join("B.zip"), b"a newer archive");
+    fs::remove_file(shown.join("B.zip/Bee.gba")).unwrap();
+    write(&shown.join("B.zip/Bumblebee.gba"), b"bumblebee");
+    fs::remove_file(archives.join("C.zip")).unwrap();
+    fs::remove_dir_all(shown.join("C.zip")).unwrap();
+    write(&archives.join("D.zip"), b"a new archive");
+    write(&shown.join("D.zip/Dog.gba"), b"dog");
+
+    let changed = fx.scan();
+    assert_eq!(mount_state(&changed), NestedMountState::Verified);
+    let said = changed.nested_mounts[0].detail.clone().unwrap();
+    assert!(
+        said.starts_with("2 of its 3 archives were looked at"),
+        "{said}"
+    );
+    assert!(fx.row("gba/ratarmount/B.zip/Bumblebee.gba").is_some());
+    assert!(fx.row("gba/ratarmount/D.zip/Dog.gba").is_some());
+    assert!(fx.row("gba/ratarmount/A.zip/Unseen.gba").is_none());
+    for kept in ["A.zip/Ant.gba", "B.zip/Bee.gba", "C.zip/Cat.gba"] {
+        assert!(!fx.missing(&format!("gba/ratarmount/{kept}")), "{kept}");
+    }
+    // A, B and D in the mount, and the two files outside it.
+    assert_eq!(changed.counts.archives_seen, 5);
+    assert_eq!(changed.ingestion_stats.game_folders, 3);
+    let details = fx
+        .database
+        .query_discovery_details(changed.scan_run_id, 0, 100, DiscoveryDetailFilter::All)
+        .unwrap();
+    assert_eq!(
+        details
+            .rows
+            .iter()
+            .filter(|row| row.path.starts_with(&shown))
+            .count(),
+        3
+    );
+    // What is gone is settled by the next scan, and then all is quiet.
+    let settled = fx.scan();
+    assert!(!not_read_again(&settled));
+    assert!(fx.missing("gba/ratarmount/B.zip/Bee.gba"));
+    assert!(fx.missing("gba/ratarmount/C.zip/Cat.gba"));
+    assert!(!fx.missing("gba/ratarmount/A.zip/Ant.gba"));
+    assert!(not_read_again(&fx.scan()));
+    assert!(fx.row("gba/ratarmount/A.zip/Unseen.gba").is_none());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A link to a game in an archive that is not entered is still that game.
+#[test]
+fn a_link_into_an_unchanged_archive_is_no_second_game() {
+    let (mut fx, archives) = several_archives("link-into-unchanged");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    let link = |name: &str| {
+        let beside = fx.mount_point.parent().unwrap().join(name);
+        std::os::unix::fs::symlink(fx.mount_point.join("A.zip/Ant.gba"), beside).unwrap();
+    };
+    link("Nothing entered.gba");
+    fx.scan();
+    assert!(fx.row("gba/Nothing entered.gba").is_none());
+    write(&archives.join("B.zip"), b"a newer archive");
+    link("One entered.gba");
+    fx.scan();
+    assert!(fx.row("gba/One entered.gba").is_none());
+    assert!(!fx.missing("gba/ratarmount/A.zip/Ant.gba"));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// An archive in several files is not told apart from the others: any change
+/// has the whole mount looked at.
+#[test]
+fn a_changed_volume_has_its_archive_looked_at_again() {
+    let (mut fx, archives) = several_archives("volumes");
+    write(&archives.join("A.z01"), b"one volume");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    write(&archives.join("A.z01"), b"another volume");
+    write(&fx.mount_point.join("A.zip/Aphid.gba"), b"aphid");
+    fx.scan();
+    assert!(fx.row("gba/ratarmount/A.zip/Aphid.gba").is_some());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// The forced look: one archive, and then the whole collection.
+#[test]
+fn what_a_person_asks_to_have_read_again_is_read_although_nothing_changed() {
+    let (mut fx, _) = several_archives("read-again");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    let shown = fx.mount_point.clone();
+    write(&shown.join("A.zip/Ape.gba"), b"ape");
+    write(&shown.join("B.zip/Bat.gba"), b"bat");
+    let again = |fx: &mut Fixture, asked: &Path| {
+        let folders = fx
+            .database
+            .register_source_folders(&fx.config.source_folders)
+            .unwrap();
+        let mount_root = fx.config.mount_root.clone();
+        crate::ScanControl::run_unwatched(|control| {
+            control.read_again = vec![asked.to_path_buf()];
+            scan_and_persist_folders_controlled(
+                &mut fx.database,
+                &folders,
+                "read-again",
+                &[],
+                &mount_root,
+                control,
+            )
+        })
+        .unwrap()
+    };
+    // One game, by its own path: only its archive is entered.
+    again(&mut fx, &shown.join("A.zip/Ant.gba"));
+    assert!(fx.row("gba/ratarmount/A.zip/Ape.gba").is_some());
+    assert!(fx.row("gba/ratarmount/B.zip/Bat.gba").is_none());
+    assert!(not_read_again(&fx.scan()));
+    let source = fx.source.clone();
+    again(&mut fx, &source);
+    assert!(fx.row("gba/ratarmount/B.zip/Bat.gba").is_some());
+    assert!(!fx.missing("gba/ratarmount/C.zip/Cat.gba"));
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A game ScummVM recognises after its archive was looked at: the row of the
+/// folder is new to the library, so the archive is looked at once more.
+#[test]
+fn a_row_added_later_inside_an_unchanged_archive_has_it_looked_at_again() {
+    let (mut fx, _) = several_archives("row-added");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    fx.database
+        .connection
+        .execute(
+            "UPDATE archives SET archive_kind = 'scummvm_directory' \
+             WHERE relative_path = CAST('gba/ratarmount/B.zip/Bee.gba' AS BLOB)",
+            [],
+        )
+        .unwrap();
+    write(&fx.mount_point.join("A.zip/Ape.gba"), b"ape");
+    write(&fx.mount_point.join("B.zip/Bat.gba"), b"bat");
+    assert!(!not_read_again(&fx.scan()));
+    assert!(fx.row("gba/ratarmount/B.zip/Bat.gba").is_some());
+    assert!(fx.row("gba/ratarmount/A.zip/Ape.gba").is_none());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// An older library put back beside a newer store (the store is in no backup),
+/// or one that lost a row in any other way: that archive is read again.
+#[test]
+fn games_that_an_older_library_does_not_have_are_found_again() {
+    let (mut fx, _) = several_archives("older-library");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    fx.database
+        .connection
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             DELETE FROM archives \
+             WHERE relative_path = CAST('gba/ratarmount/B.zip/Bee.gba' AS BLOB); \
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    assert!(fx.row("gba/ratarmount/B.zip/Bee.gba").is_none());
+    assert!(!not_read_again(&fx.scan()));
+    assert!(fx.row("gba/ratarmount/B.zip/Bee.gba").is_some());
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// A mount that does not answer, or is not there, keeps its games; what was
+/// known about its archives still counts when it is back.
+#[test]
+fn a_mount_that_was_away_is_not_read_again_for_it() {
+    use crate::catalogue_health::test_mounts::{forget_archives, simulate_archive};
+    let (mut fx, archives) = several_archives("was-away");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    let shown = fx.mount_point.clone();
+    let aside = fx.root.join("aside");
+    forget_archives();
+    fs::rename(&shown, &aside).unwrap();
+    fs::create_dir_all(&shown).unwrap();
+    let away = fx.scan();
+    assert_eq!(mount_state(&away), NestedMountState::Unavailable);
+    for game in ["A.zip/Ant.gba", "B.zip/Bee.gba", "C.zip/Cat.gba"] {
+        assert!(!fx.missing(&format!("gba/ratarmount/{game}")), "{game}");
+    }
+    fs::remove_dir(&shown).unwrap();
+    fs::rename(&aside, &shown).unwrap();
+    simulate_archive(&shown, &archives, 2);
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// What is known about mounted collections is kept beside the library, not in
+/// it; without that file, or with a damaged one, they are listed again.
+#[test]
+fn what_is_known_about_a_mount_is_outside_the_library_and_may_be_lost() {
+    let (mut fx, _) = several_archives("store");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    let store = mount_looks::store_path(fx.database.path());
+    for damaged in [None, Some("{\"half"), Some("[]")] {
+        match damaged {
+            None => fs::remove_file(&store).unwrap(),
+            Some(text) => fs::write(&store, text).unwrap(),
+        }
+        let listed = fx.scan();
+        assert!(!not_read_again(&listed), "{damaged:?}");
+        assert_eq!(mount_state(&listed), NestedMountState::Verified);
+        assert!(not_read_again(&fx.scan()), "{damaged:?}");
+    }
+    let in_library: i64 = fx
+        .database
+        .connection
+        .query_row(
+            "SELECT count(*) FROM source_nested_boundaries \
+             WHERE instr(binding_json, 'parts') > 0 OR instr(binding_json, 'looked') > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_library, 0);
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// Anything else the last look rested on is no "unchanged" either: a row that
+/// is gone from the library, and the system chosen for the game folder.
+#[test]
+fn a_mounted_collection_is_walked_again_when_the_library_or_the_settings_changed() {
+    let (mut fx, _, _) = wholly_walked("unchanged-library");
+    assert!(not_read_again(&fx.scan()));
+    fx.database
+        .connection
+        .execute(
+            "UPDATE archives SET last_verified_missing_at = '2027-01-01T00:00:00Z' \
+             WHERE relative_path = CAST('gba/ratarmount/Beta.gba' AS BLOB)",
+            [],
+        )
+        .unwrap();
+    assert!(!not_read_again(&fx.scan()));
+    assert!(!fx.missing("gba/ratarmount/Beta.gba"), "found again");
+    assert!(not_read_again(&fx.scan()));
+
+    fx.database
+        .add_platform_alias("gba", "Game Boy Advance")
+        .unwrap();
+    assert!(!not_read_again(&fx.scan()));
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// Where it cannot be told what is behind a mount, nothing is called
+/// unchanged.
+#[test]
+fn what_is_behind_a_mount_is_said_only_when_it_answers_and_can_be_told() {
+    use crate::catalogue_health::test_mounts::{simulate_archive, table};
+    let (fx, archive, _) = wholly_walked("unchanged-behind");
+    let (mounts, processes) = table().unwrap();
+    let point = fx.mount_point.as_path();
+    let behind = |processes: &[Vec<String>], answers: bool| {
+        let mut found = ArchiveMounts::parse_with(&mounts, processes);
+        if answers {
+            found.probe(std::time::Duration::from_secs(5));
+        }
+        found.behind(point)
+    };
+    let now = behind(&processes, true).unwrap();
+    assert_eq!(behind(&processes, true), Some(now.clone()));
+    assert_eq!(behind(&processes, false), None, "it did not answer");
+    assert_eq!(behind(&[], true), None, "its program is not seen");
+    let mut writable = processes.clone();
+    writable[0].splice(1..1, ["--write-overlay".to_string(), "/tmp/x".to_string()]);
+    assert_eq!(behind(&writable, true), None, "it can be written to");
+    let mut other = processes.clone();
+    other[0].insert(1, "--recursive".into());
+    assert_ne!(behind(&other, true).unwrap().sign, now.sign);
+    // However its Python is started, and wherever it keeps its indexes.
+    let args = &processes[0];
+    let at = args.iter().position(|arg| arg == "ratarmount").unwrap();
+    for start in [
+        "/opt/x/env/bin/python -I -m ratarmount",
+        "/opt/x/env/bin/python -I /opt/x/env/bin/ratarmount",
+        "/usr/bin/ratarmount --index-folders /var/x --log-file=/var/y",
+    ] {
+        let words = start.split(' ').map(str::to_string);
+        let line: Vec<String> = words.chain(args[at + 1..].iter().cloned()).collect();
+        let found = behind(&[line], true).expect(start);
+        assert_eq!(found.sign, now.sign, "{start}");
+    }
+    simulate_archive(point, &archive, 2);
+    let restarted = behind(&processes, true).unwrap();
+    assert_eq!(restarted.sign, now.sign);
+    assert!(restarted.parts.is_empty(), "one archive is the whole mount");
+    assert_ne!(restarted.instance, now.instance);
+    fs::remove_file(&archive).unwrap();
+    assert_eq!(behind(&processes, true), None, "its archive is gone");
     let _ = fs::remove_dir_all(&fx.root);
 }
 

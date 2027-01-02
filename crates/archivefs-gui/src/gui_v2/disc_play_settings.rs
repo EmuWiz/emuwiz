@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
 use archivefs_core::disc_keep::{self, DiscPlayMode, DiscPlaySettings, KeptCopy};
+use archivefs_core::ratarmount_runtime::{self, About};
 use eframe::egui;
 
 use crate::ui::theme;
@@ -24,6 +25,103 @@ pub(super) struct State {
     /// The egui pass this section was last drawn in: a gap means it was left
     /// and opened again, and the list is read afresh.
     last_pass: Option<u64>,
+    ratarmount: Ratarmount,
+}
+
+/// Which Ratarmount opens archives. Looked at on a thread of its own: the
+/// program may be started for it.
+#[derive(Default)]
+struct Ratarmount {
+    about: Option<About>,
+    pending: Option<Receiver<(About, Result<(), String>)>>,
+    message: Option<String>,
+}
+
+/// What a press asks: a program, or the usual one again.
+type Chosen = Option<PathBuf>;
+
+impl Ratarmount {
+    fn ask(&mut self, context: &egui::Context, choose: Option<Chosen>) {
+        if cfg!(test) {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let context = context.clone();
+        let started = std::thread::Builder::new()
+            .name("ratarmount-look".into())
+            .spawn(move || {
+                let done = choose.map_or(Ok(()), |program| {
+                    ratarmount_runtime::choose_corrected(program.as_deref())
+                });
+                drop(sender.send((ratarmount_runtime::about(), done)));
+                context.request_repaint();
+            });
+        if started.is_ok() {
+            self.pending = Some(receiver);
+        }
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, reopened: bool) {
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Ok((about, done)) => {
+                    self.about = Some(about);
+                    self.message = done.err();
+                    self.pending = None;
+                }
+                Err(TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
+                Err(TryRecvError::Disconnected) => self.pending = None,
+            }
+        } else if reopened {
+            self.ask(ui.ctx(), None);
+        }
+        ui.strong("Ratarmount, the program that opens archives in place");
+        let busy = self.pending.is_some();
+        let Some(about) = &self.about else {
+            ui.label("Looking at it\u{2026}");
+            return;
+        };
+        let mut choose = None;
+        ui.label(&about.usual);
+        if let Some(said) = &about.stands_in {
+            ui.label(said);
+        }
+        if let Some((used, said)) = &about.chosen {
+            if *used {
+                ui.label(said);
+            } else {
+                ui.colored_label(theme::warning(ui), said);
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let pressed = ui
+                .add_enabled(!busy, egui::Button::new("Choose another Ratarmount\u{2026}"))
+                .on_hover_text("It is tried first, and used for every archive. Nothing is installed or replaced.")
+                .clicked();
+            if let Some(program) = crate::ui::picker::Dialog::new()
+                .set_title("Choose a Ratarmount program")
+                .of("corrected-ratarmount")
+                .pick_file_if(ui.ctx(), pressed)
+            {
+                choose = Some(Some(program));
+            }
+            if about.chosen.is_some()
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Use the usual one"))
+                    .clicked()
+            {
+                choose = Some(None);
+            }
+        });
+        if let Some(message) = &self.message {
+            ui.colored_label(theme::warning(ui), message);
+        }
+        if let Some(choose) = choose {
+            self.ask(ui.ctx(), Some(choose));
+        }
+    }
 }
 
 impl State {
@@ -96,7 +194,7 @@ const MODES: [(DiscPlayMode, &str, &str); 4] = [
 ];
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
-    ui.collapsing("Play discs from a ZIP or a 7z or RAR", |ui| {
+    ui.collapsing(ratarmount_runtime::SETTINGS_PLACE, |ui| {
         let pass = ui.ctx().cumulative_pass_nr();
         let reopened = state
             .last_pass
@@ -242,6 +340,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                 }
             }
         }
+        ui.add_space(6.0);
+        state.ratarmount.show(ui, reopened);
         if let Some(copy) = remove {
             state.removing = None;
             state.read(ui.ctx(), Some(copy));

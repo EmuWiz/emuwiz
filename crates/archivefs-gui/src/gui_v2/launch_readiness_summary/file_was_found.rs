@@ -77,7 +77,10 @@ fn note_unread_disc(summary: &mut GameReadinessSummary, path: &Path, filed: Opti
     if matches!(
         refusal,
         Checked::Known(Some(
-            MountRefusal::ToolMissing | MountRefusal::TooLarge | MountRefusal::NotFromZip
+            MountRefusal::ToolMissing
+                | MountRefusal::TooLarge
+                | MountRefusal::FaultyReader(_)
+                | MountRefusal::NotFromZip
         ))
     ) {
         stopped_by(summary, not_opened(path, system, refusal));
@@ -118,6 +121,9 @@ fn put(summary: &mut GameReadinessSummary, at: usize, mut told: Finding) {
 
 const UNPACK: &str =
     "Your game file was found. Unpack a copy into your games folder, then search for games again.";
+/// Offers the checked copy first, then "Play once anyway".
+pub(super) const FAULTY_RATARMOUNT: &str =
+    "Your Ratarmount can't be trusted to read this ZIP correctly";
 const STILL_LOOKING: &str = "Still checking what is inside this archive";
 
 pub(super) fn disc_problem(reason: &str) -> Finding {
@@ -147,6 +153,16 @@ pub(super) fn disc_problem(reason: &str) -> Finding {
     told
 }
 
+fn play_a_copy(told: &mut Finding, path: &Path, system: &str) {
+    if archivefs_core::recovery::preparation_may_apply(path, Some(system)) {
+        told.why = "Your game file was found. EmuWiz can make a checked copy that it can play, as new files. Your ZIP stays as it is.";
+        told.fix = Some(ReadinessAction::PrepareCopy);
+    } else {
+        told.why = UNPACK;
+        told.fix = Some(ReadinessAction::CheckGamesFolder);
+    }
+}
+
 fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>) -> Finding {
     let archive = path
         .extension()
@@ -172,12 +188,17 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
         }
         Checked::Known(Some(MountRefusal::TooLarge)) => {
             told.title = "This disc is too big to play smoothly from inside its ZIP";
-            if archivefs_core::recovery::preparation_may_apply(path, Some(system)) {
-                told.why = "Your game file was found. EmuWiz can make a checked copy that it can play, as new files. Your ZIP stays as it is.";
-                told.fix = Some(ReadinessAction::PrepareCopy);
+            play_a_copy(&mut told, path, system);
+        }
+        Checked::Known(Some(MountRefusal::FaultyReader(why))) => {
+            told.title = FAULTY_RATARMOUNT;
+            play_a_copy(&mut told, path, system);
+            told.technical.push(format!("Ratarmount: {why}"));
+            if told.fix == Some(ReadinessAction::PrepareCopy) {
+                told.why = "Your game file was found. EmuWiz can make a checked copy that always plays right; your ZIP stays as it is. Play once anyway usually works too, but if another program reads this ZIP at the same time, the game can get wrong data.";
             } else {
-                told.why = UNPACK;
-                told.fix = Some(ReadinessAction::CheckGamesFolder);
+                told.why = "Your game file was found. Play once anyway usually works, but if another program reads this ZIP at the same time, the game can get wrong data. A corrected Ratarmount always reads it right; you can choose one in Settings.";
+                told.fix = Some(ReadinessAction::PlayOnceAnyway);
             }
         }
         Checked::Known(Some(MountRefusal::NotFromZip)) => {

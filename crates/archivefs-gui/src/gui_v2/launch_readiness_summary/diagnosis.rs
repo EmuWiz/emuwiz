@@ -687,6 +687,13 @@ impl Finding {
             let check = ReadinessAction::RecheckReadiness;
             return vec![(check, super::action_label(check).to_owned())];
         }
+        if self.title == super::file_was_found::FAULTY_RATARMOUNT
+            && fix != ReadinessAction::PlayOnceAnyway
+        {
+            return [fix, ReadinessAction::PlayOnceAnyway]
+                .map(|fix| (fix, super::action_label(fix).to_owned()))
+                .into();
+        }
         if !self.is_chosen_copy_refusal() {
             return vec![(fix, super::action_label(fix).to_owned())];
         }

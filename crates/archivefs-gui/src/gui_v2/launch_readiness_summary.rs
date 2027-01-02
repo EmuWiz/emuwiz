@@ -120,6 +120,9 @@ pub(crate) enum ReadinessAction {
     /// missing: ask once, then install the project's own checked release into
     /// EmuWiz's tools folder. Never replaces a Ratarmount the person has.
     InstallRatarmount,
+    /// The Ratarmount in use can read this ZIP wrongly: play this one game
+    /// with it this once. Nothing is remembered.
+    PlayOnceAnyway,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2470,6 +2473,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::UseSavedCheats => "Use for this game",
         ReadinessAction::PlayFromZip => "Play from archive",
         ReadinessAction::PrepareCopy => "Prepare a copy",
+        ReadinessAction::PlayOnceAnyway => "Play once anyway",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",
         ReadinessAction::UseProgram {
