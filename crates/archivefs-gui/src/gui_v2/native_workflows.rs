@@ -397,6 +397,55 @@ fn source_availability_detail(source: &SourceFolderView) -> String {
 /// source with years of scan history never reads as never scanned.
 const SCAN_HISTORY_NOT_LOADED: &str = "Saved scan history not loaded yet";
 
+/// Whether the saved scan records behind the overview's folder card are there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FolderRecords {
+    Read,
+    Loading,
+    Unreadable,
+}
+
+fn folder_records(read: bool, unavailable: bool) -> FolderRecords {
+    if read {
+        FolderRecords::Read
+    } else if unavailable {
+        FolderRecords::Unreadable
+    } else {
+        FolderRecords::Loading
+    }
+}
+
+/// What the folder card says while no folder is known to be up to date. Only
+/// records that were read may say a folder was never scanned.
+fn not_checked_reason(records: FolderRecords, folders: usize) -> String {
+    match records {
+        FolderRecords::Read => format!(
+            "{folders} configured folder(s) are available; at least one has not been scanned yet or needs a new scan. Open them to see which."
+        ),
+        FolderRecords::Loading => {
+            format!(
+                "Checking your {folders} configured folder(s)… Still loading their saved scan records."
+            )
+        }
+        FolderRecords::Unreadable => format!(
+            "{folders} configured folder(s) are available. Their saved scan records could not be read just now, so EmuWiz cannot say here when they were last scanned."
+        ),
+    }
+}
+
+/// Said when ES-DE has no game lists here. It is about ES-DE only: pictures
+/// in folders beside the games are found game by game and are not counted on
+/// this card, so it must not say there are none.
+const NO_ES_DE_LISTS: &str = "No ES-DE game lists were found on this computer. Pictures kept in folders beside your games (covers, screenshots) are still used where they are; they are not counted here. Missing artwork can be filled from ScreenScraper or RomM when set up.";
+
+/// What the local artwork card says about ES-DE's game lists. The figure is
+/// games listed there, not pictures, and says so.
+fn es_de_lists_reason(games: usize, lists: usize) -> String {
+    format!(
+        "ES-DE: {games} games read from {lists} game list(s), and their pictures reused. This is not a count of pictures, and pictures kept in folders beside your games are not counted here. Missing artwork can be filled from ScreenScraper or RomM when set up."
+    )
+}
+
 /// The history is known when the library snapshot loaded (a configured source
 /// with no row then truly has never been scanned) or when the record itself
 /// carries history. Only a bare configured path with no snapshot is unknown.
@@ -5480,10 +5529,21 @@ impl NativeWorkflows {
             .ok()
             .unwrap_or_default()
             .to_vec();
+        // The saved scan records are read here too (off the GUI thread), so a
+        // folder with years of history is never called "not scanned yet" only
+        // because this page opened before the library was loaded.
+        let snapshot_missing = self.app.database_state.snapshot().is_none();
+        self.poll_saved_source_history(ui.ctx(), snapshot_missing);
         let snapshot = self.app.database_state.snapshot();
+        let folder_records = folder_records(
+            snapshot.is_some() || self.saved_source_history.views().is_some(),
+            matches!(self.saved_source_history, SavedSourceHistory::Unavailable),
+        );
         let source_state = crate::source_state::merge_configured_sources(
             &configured_roots,
-            snapshot.map(|snapshot| snapshot.source_views.as_slice()),
+            snapshot
+                .map(|snapshot| snapshot.source_views.as_slice())
+                .or_else(|| self.saved_source_history.views()),
         );
         let roots = source_state
             .sources
@@ -5504,6 +5564,7 @@ impl NativeWorkflows {
                 &source_state.sources,
                 snapshot
                     .map(|snapshot| snapshot.source_health.as_slice())
+                    .or_else(|| self.saved_source_history.health())
                     .unwrap_or(&[]),
             ),
         );
@@ -5538,15 +5599,19 @@ impl NativeWorkflows {
                 SourceStatus::NeedsSetup => "No game folders are configured. Browsing remains available, but no local games are indexed yet.".into(),
                 SourceStatus::Disabled => "Configured game folders are disabled.".into(),
                 SourceStatus::Ready => format!("{} configured folder(s) are available and up to date.", enabled_sources.len()),
-                SourceStatus::NotChecked => format!("{} configured folder(s) are available but have not been scanned yet. Scan them to see your games.", enabled_sources.len()),
+                SourceStatus::NotChecked => not_checked_reason(folder_records, enabled_sources.len()),
                 SourceStatus::NeedsAttention => health_attention.clone().unwrap_or_else(|| "A recent scan needs review.".into()),
                 _ => "At least one configured path is missing or cannot be read.".into(),
-            }, nature: SourceNature::Local, action: Some(if local_status == SourceStatus::NotChecked { "Scan folders" } else { "Manage local folders" }), target: Some(HubAction::LocalSources), advanced: roots,
+            }, nature: SourceNature::Local, action: Some(if local_status == SourceStatus::NotChecked && folder_records == FolderRecords::Read { "Scan folders" } else { "Manage local folders" }), target: Some(HubAction::LocalSources), advanced: roots,
         });
 
-        let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state() {
+        let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state()
+        {
             crate::es_de_media_state::EsDeProviderState::Ready(snapshot)
-                if snapshot.indexes.iter().any(|index| !index.entries.is_empty()) =>
+                if snapshot
+                    .indexes
+                    .iter()
+                    .any(|index| !index.entries.is_empty()) =>
             {
                 let count: usize = snapshot
                     .indexes
@@ -5555,7 +5620,7 @@ impl NativeWorkflows {
                     .sum();
                 (
                     SourceStatus::Ready,
-                    format!("{count} local artwork entries found and reused. Missing artwork can be filled from ScreenScraper or RomM when set up."),
+                    es_de_lists_reason(count, snapshot.indexes.len()),
                 )
             }
             crate::es_de_media_state::EsDeProviderState::NotStarted
@@ -5563,10 +5628,7 @@ impl NativeWorkflows {
                 SourceStatus::NotChecked,
                 "Looking for artwork already in your collection.".into(),
             ),
-            _ => (
-                SourceStatus::Ready,
-                "No local artwork found beside your games yet. Game Library still works; missing artwork can be filled from ScreenScraper or RomM when set up.".into(),
-            ),
+            _ => (SourceStatus::Ready, NO_ES_DE_LISTS.into()),
         };
         cards.push(ProviderCard {
             id: "local-artwork",
@@ -7029,6 +7091,15 @@ mod source_presentation_tests {
         )
         .sources
         .remove(0);
+        // The overview never calls a folder unscanned before its records are read.
+        assert_eq!(folder_records(false, false), FolderRecords::Loading);
+        assert_eq!(folder_records(false, true), FolderRecords::Unreadable);
+        assert_eq!(folder_records(true, true), FolderRecords::Read);
+        assert!(!not_checked_reason(FolderRecords::Loading, 7).contains("not been scanned"));
+        assert!(!not_checked_reason(FolderRecords::Unreadable, 7).contains("not been scanned"));
+        assert!(not_checked_reason(FolderRecords::Loading, 7).contains("Still loading"));
+        assert!(es_de_lists_reason(2401, 20).contains("not a count of pictures"));
+        assert!(!NO_ES_DE_LISTS.contains("No local artwork"));
         assert!(!scan_history_loaded(&bare, false));
         // Once the snapshot has loaded, a source with no row is truly unscanned.
         assert!(scan_history_loaded(&bare, true));

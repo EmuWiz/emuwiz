@@ -272,6 +272,8 @@ pub(super) struct Artwork {
     pub failures: u64,
     pub cancelled: u64,
     pub index_loading: bool,
+    /// The pictures found after the index was shown have been taken up.
+    late_taken: bool,
     /// The index was built read-only; the thumbnail-cache eviction is owed.
     trim_pending: bool,
     pub paused: bool,
@@ -356,10 +358,11 @@ impl Artwork {
                         // Tidying the cache never costs the index just built.
                         let _ = std::panic::catch_unwind(|| thumbnail::trim_cache(&root));
                     }
+                    let index = Arc::new(index);
                     if index_answers
                         .send(Reply::Index {
                             generation: request.generation,
-                            index: Arc::new(index),
+                            index: index.clone(),
                         })
                         .is_err()
                     {
@@ -370,6 +373,23 @@ impl Artwork {
                         request.generation
                     );
                     context.request_repaint();
+                    // The index is in use now. Folders beside the games that
+                    // still have to be listed are read after it, so a slow
+                    // drive never holds the index back.
+                    let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::gui_v2::media_sources::late_beside_games(
+                            &index,
+                            &request.library,
+                            &request.stop,
+                        )
+                    }))
+                    .unwrap_or_default();
+                    if !request.stop.load(Ordering::Relaxed)
+                        && !late.is_empty()
+                        && index.late.set(late).is_ok()
+                    {
+                        context.request_repaint();
+                    }
                 }
             });
         }
@@ -448,6 +468,7 @@ impl Artwork {
             generation: 0,
             cache,
             pictures: HashMap::new(),
+            late_taken: false,
             failed_at: HashMap::new(),
             failure_retry: FAILURE_RETRY,
             pending: HashMap::new(),
@@ -486,6 +507,7 @@ impl Artwork {
         self.index_stop = Arc::default();
         self.pending.clear();
         self.index = None;
+        self.late_taken = false;
         self.index_loading = true;
         self.pictures.clear();
         self.last_seen.clear();
@@ -537,6 +559,19 @@ impl Artwork {
                 context.request_repaint();
             }
             _ => {}
+        }
+        // Pictures found beside the games after the index was shown: a game
+        // answered "no picture" before is asked again, once.
+        if !self.late_taken
+            && self
+                .index
+                .as_ref()
+                .is_some_and(|index| index.late.get().is_some())
+        {
+            self.late_taken = true;
+            self.pictures
+                .retain(|_, picture| !matches!(picture, Picture::Missing));
+            context.request_repaint();
         }
         // Bound uploads per frame; the bounded reply channel supplies backpressure.
         for _ in 0..4 {
