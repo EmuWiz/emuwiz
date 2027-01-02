@@ -2656,13 +2656,19 @@ mod tests {
         let counts = VerificationCounts::of(std::slice::from_ref(&package));
         let mut unknown = package.clone();
         unknown.title_without_read = None;
+        // Only its own figure differs.
+        assert_eq!((counts.title_known, counts.verified), (1, 0));
+        let counts = VerificationCounts {
+            title_known: 0,
+            ..counts
+        };
         assert_eq!(
             format!("{counts:?}"),
             format!(
                 "{:?}",
                 VerificationCounts::of(std::slice::from_ref(&unknown))
             ),
-            "it counts as it did before"
+            "everything else counts as it did before"
         );
 
         // A real result says more, and has its own label.
