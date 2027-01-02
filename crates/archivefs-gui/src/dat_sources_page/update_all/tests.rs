@@ -340,6 +340,7 @@ fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
             support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
             needed: None,
             lists: Default::default(),
+            matched: Default::default(),
         }])
     });
     assert_ne!(counted_on.recv().unwrap(), std::thread::current().id());
@@ -373,6 +374,7 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
         support: platform_catalogue_support("NES", &Default::default(), &Default::default()),
         needed: None,
         lists: Default::default(),
+        matched: Default::default(),
     };
     page.update_all.coverage = vec![earlier.clone()];
     page.refresh_catalogue_coverage();
