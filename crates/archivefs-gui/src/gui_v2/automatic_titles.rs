@@ -28,6 +28,9 @@ use super::library::{Game, Library, SharedLibrary};
 
 /// After a pass that could not save: when to ask again.
 const ASK_AGAIN: Duration = Duration::from_secs(60);
+/// After a library backup that could not be made: what stopped it, such as a
+/// full disk, is seldom gone a minute later, and trying reads the library.
+const BACK_UP_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Default)]
 pub(super) struct AutomaticTitles {
@@ -54,6 +57,8 @@ pub(super) enum Left {
     /// Other work goes first: asked again after a while.
     Later(String),
     Failed(String),
+    /// The library backup could not be made: again much later.
+    NoBackup(String),
 }
 
 type TitlesBySystem = HashMap<String, Arc<ArcadeTitles>>;
@@ -126,6 +131,10 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         (around.may_save)().map_err(Left::Later)
     };
     let failed = |error: archivefs_core::ArchiveFsError| Left::Failed(error.to_string());
+    // Before anything large is read beside a game.
+    if let Some(game) = (around.playing)() {
+        return Err(Left::Later(format!("a game is running: {game}")));
+    }
     let mut facts = TitleFacts::read(around.receipts);
     if facts.unsettled() {
         // EmuWiz was closed in the middle: History lists the change, with its
@@ -227,7 +236,14 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     if sorted.to_set() > 0 {
         give_way()?;
         if !facts.any_automatic() {
-            (around.backup)(around.database).map_err(Left::Later)?;
+            (around.backup)(around.database).map_err(|why| {
+                // Given up for other work, not failed.
+                if around.give_way.load(Ordering::Relaxed) {
+                    Left::Later(why)
+                } else {
+                    Left::NoBackup(why)
+                }
+            })?;
         }
         let mut database =
             archivefs_core::Database::open_existing(around.database).map_err(failed)?;
@@ -433,6 +449,12 @@ impl super::App {
                 log::info!("automatic titles: later: {why}");
                 self.automatic_titles.due = true;
                 self.automatic_titles.not_before = Some(Instant::now() + ASK_AGAIN);
+                None
+            }
+            Err(Left::NoBackup(why)) => {
+                log::warn!("automatic titles: no library backup, so nothing was changed: {why}");
+                self.automatic_titles.due = true;
+                self.automatic_titles.not_before = Some(Instant::now() + BACK_UP_AGAIN);
                 None
             }
             Err(Left::Failed(why)) => {

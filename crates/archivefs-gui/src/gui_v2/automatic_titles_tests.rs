@@ -232,18 +232,21 @@ fn nothing_is_saved_beside_other_work_or_without_a_backup() {
     for held in [
         f.pass_with(&library, &fine, &made, true),
         f.pass_with(&library, &refused, &made, false),
-        f.pass_with(&library, &fine, &full, false),
     ] {
         assert!(matches!(held, Err(Left::Later(_))), "{held:?}");
     }
+    let held = f.pass_with(&library, &fine, &full, false);
+    assert!(matches!(held, Err(Left::NoBackup(_))), "{held:?}");
     assert_eq!(f.titles(), before);
     assert!(title_receipts(&f.receipts()).is_empty());
     // Somebody plays: nothing is saved, and no backup is made.
     *f.playing.borrow_mut() = Some("RetroArch".into());
+    let lists_read = f.list_read.get();
     let backup = |_: &Path| -> Result<(), String> { panic!("no backup beside a game") };
     let held = f.pass_with(&library, &fine, &backup, false);
     assert!(matches!(&held, Err(Left::Later(why)) if why.contains("RetroArch")));
     assert_eq!(f.titles(), before);
+    assert_eq!(f.list_read.get(), lists_read, "nor is the large list read");
     *f.playing.borrow_mut() = None;
     // Asked again later, it does what was due.
     assert_eq!(f.pass(&library).set.len(), 1);
@@ -349,6 +352,11 @@ fn the_library_is_read_once_more_after_a_change_and_not_after_none() {
     let held = job(&mut app);
     app.automatic_titles_ended(held, Err(Left::Later("a game is running".into())));
     assert!(app.automatic_titles.due && app.notice.is_none());
+    let soon = app.automatic_titles.not_before.unwrap();
+    let held = job(&mut app);
+    app.automatic_titles_ended(held, Err(Left::NoBackup("the disk is full".into())));
+    assert!(app.automatic_titles.due && app.notice.is_none());
+    assert!(app.automatic_titles.not_before.unwrap() > soon + Duration::from_secs(3600));
     let changed = job(&mut app);
     let set = BTreeMap::from([("Arcade".to_owned(), 5)]);
     app.automatic_titles_ended(changed, Ok(Done { set, for_review: 0 }));

@@ -1074,6 +1074,22 @@ fn listed_receipts(receipts: Vec<TitleReceipt>) -> Vec<TitleReceipt> {
         .collect()
 }
 
+/// Which changes History lists: the newest of those the person asked for and
+/// the newest of those EmuWiz made by itself, each counted apart, so that the
+/// second never push the first, and their Undo, off the page.
+fn rows_shown(receipts: &[TitleReceipt], all: bool) -> Vec<usize> {
+    const OF_EACH: usize = 20;
+    let mut seen = [0_usize; 2];
+    (receipts.iter().enumerate())
+        .filter(|(_, receipt)| {
+            let seen = &mut seen[usize::from(receipt.automatic.is_some())];
+            *seen += 1;
+            all || *seen <= OF_EACH
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
 /// The title changes listed on the History page.
 #[derive(Default)]
 pub(in crate::gui_v2) struct TitleHistory {
@@ -1082,6 +1098,8 @@ pub(in crate::gui_v2) struct TitleHistory {
     /// The files last read: a change of many titles is large, and is read
     /// again only when one of them changed.
     files: Vec<(std::ffi::OsString, Option<std::time::SystemTime>)>,
+    /// The person asked for the older ones too.
+    show_all: bool,
     confirm: Option<String>,
     /// The Undo at work: which change, and how it ended.
     undoing: Option<Receiver<(String, Result<String, String>)>>,
@@ -1153,8 +1171,17 @@ impl TitleHistory {
         if let Some((_, notice)) = &self.notice {
             ui.label(notice);
         }
-        for at in 0..self.receipts.len().min(20) {
+        let rows = rows_shown(&self.receipts, self.show_all);
+        let more = self.receipts.len() - rows.len();
+        for at in rows {
             self.row(ui, at, database);
+        }
+        if more > 0
+            && ui
+                .button(format!("Show {more} older title changes"))
+                .clicked()
+        {
+            self.show_all = true;
         }
         if self.undoing.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -1301,6 +1328,24 @@ mod own_title_tests {
         ]);
         let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["b", "c"]);
+    }
+
+    /// However many changes EmuWiz makes by itself, the person's own stay
+    /// listed with their Undo; the older ones are one press away.
+    #[test]
+    fn changes_made_by_itself_never_push_the_person_s_own_off_the_page() {
+        let receipt = |automatic: Option<&str>| TitleReceipt {
+            id: String::new(),
+            created_at_unix: 1,
+            state: TitleState::Applied,
+            automatic: automatic.map(str::to_owned),
+            changes: Vec::new(),
+        };
+        let mut all: Vec<TitleReceipt> = (0..50).map(|_| receipt(Some("Arcade"))).collect();
+        all.extend((0..25).map(|_| receipt(None)));
+        let shown = rows_shown(&all, false);
+        assert_eq!(shown, (0..20).chain(50..70).collect::<Vec<_>>());
+        assert_eq!(rows_shown(&all, true).len(), 75);
     }
 
     use super::*;
