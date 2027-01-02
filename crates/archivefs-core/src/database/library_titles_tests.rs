@@ -336,7 +336,7 @@ fn an_undo_that_was_cut_off_is_finished_and_overwrites_nothing_newer() {
     noted.unfinished = true;
     save_receipt(&receipts, &noted).unwrap();
 
-    assert_eq!(f.database.settle_title_receipts(&receipts), 1);
+    assert_eq!(f.database.settle_title_receipts(&receipts).put_back, 1);
     assert_eq!((f.title(0), f.title(1)), (before, "Mine".into()));
     let of = |id: &str| {
         let all = title_receipts(&receipts);
@@ -344,7 +344,181 @@ fn an_undo_that_was_cut_off_is_finished_and_overwrites_nothing_newer() {
     };
     assert_eq!(of(&noted.id).state, TitleState::Undone);
     assert!(!of(&noted.id).unfinished);
-    assert_eq!(f.database.settle_title_receipts(&receipts), 0, "once");
+    assert_eq!(
+        f.database.settle_title_receipts(&receipts),
+        TitlesSettled::default(),
+        "once"
+    );
+}
+
+/// Every title a portion of its own, and time for others in between.
+const ONE_BY_ONE: Portion = Portion {
+    least: 1,
+    time: Duration::ZERO,
+    pause: Duration::from_millis(150),
+};
+
+fn cut_at(f: &Fixture, title: &str) {
+    f.database
+        .connection
+        .execute_batch(&format!(
+            "CREATE TEMP TRIGGER cut BEFORE UPDATE OF display_name ON archives \
+             WHEN NEW.display_name = '{title}' \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;"
+        ))
+        .unwrap();
+}
+
+fn go_on(f: &Fixture) {
+    let drop = "DROP TRIGGER cut";
+    f.database.connection.execute_batch(drop).unwrap();
+}
+
+/// A change written in portions and cut off between two of them: one record,
+/// which an earlier version lists as done, and the next look finishes it. One
+/// Undo then puts all of it back.
+#[test]
+fn a_change_cut_off_between_two_portions_is_finished_and_has_one_undo() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let before = (f.title(0), f.title(1));
+    let requests = [f.request(0, "New One"), f.request(1, "New Two")];
+    cut_at(&f, "New Two");
+    let applied = f
+        .database
+        .change_titles_in(&receipts, &requests, Some("Arcade"), ONE_BY_ONE)
+        .unwrap();
+    assert_eq!((applied.changed, applied.skipped.len()), (1, 1));
+    assert_eq!(
+        (f.title(0), f.title(1)),
+        ("New One".into(), before.1.clone())
+    );
+    let all = title_receipts(&receipts);
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (all[0].state, all[0].unfinished),
+        (TitleState::Applied, true)
+    );
+    assert_eq!(all[0].changes.len(), 2);
+
+    go_on(&f);
+    assert_eq!(
+        f.database.settle_title_receipts(&receipts).set,
+        [(Some("Arcade".to_string()), 1)]
+    );
+    assert_eq!(
+        (f.title(0), f.title(1)),
+        ("New One".into(), "New Two".into())
+    );
+    let all = title_receipts(&receipts);
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (all[0].state, all[0].unfinished),
+        (TitleState::Applied, false)
+    );
+
+    // The Undo, cut off in the same way, is finished as well.
+    cut_at(&f, &before.1);
+    let why = f
+        .database
+        .undo_title_changes_in(&receipts, &all[0].id, ONE_BY_ONE)
+        .unwrap_err();
+    assert!(why.starts_with("1 of 2 titles are put back."), "{why}");
+    go_on(&f);
+    assert_eq!(f.database.settle_title_receipts(&receipts).put_back, 1);
+    assert_eq!((f.title(0), f.title(1)), before);
+    let all = title_receipts(&receipts);
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        (all[0].state, all[0].unfinished),
+        (TitleState::Undone, false)
+    );
+}
+
+/// Cut off before its first portion, a change is forgotten, not finished.
+#[test]
+fn a_change_cut_off_before_its_first_portion_is_forgotten() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let before = (f.title(0), f.title(1));
+    let requests = [f.request(0, "New One"), f.request(1, "New Two")];
+    f.database
+        .change_titles_in(&receipts, &requests, Some("Arcade"), ONE_BY_ONE)
+        .unwrap();
+    let mut noted = title_receipts(&receipts).remove(0);
+    f.database
+        .undo_title_changes_in(&receipts, &noted.id, ONE_BY_ONE)
+        .unwrap();
+    noted.state = TitleState::Applying;
+    noted.unfinished = true;
+    save_receipt(&receipts, &noted).unwrap();
+    assert_eq!(
+        f.database.settle_title_receipts(&receipts),
+        TitlesSettled::default()
+    );
+    assert_eq!((f.title(0), f.title(1)), before);
+    assert!(title_receipts(&receipts).is_empty());
+}
+
+/// Another save that waits gets its turn between two portions.
+#[test]
+fn another_save_gets_in_between_two_portions() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let requests = [f.request(0, "New One"), f.request(1, "New Two")];
+    let path = f.temp.path().join("library.sqlite3");
+    let (begun, wait) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let connection = rusqlite::Connection::open(path).unwrap();
+        connection.busy_timeout(Duration::from_secs(5)).unwrap();
+        wait.recv().unwrap();
+        // The title the first portion set, and the one the second will set.
+        let second = |connection: &rusqlite::Connection| -> String {
+            connection
+                .query_row(
+                    "SELECT display_name FROM archives WHERE relative_path = CAST('two.gba' AS BLOB)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let seen = second(&connection);
+        connection.execute_batch("COMMIT").unwrap();
+        seen
+    });
+    let writes: Vec<TitleChange> = requests
+        .iter()
+        .map(|request| TitleChange {
+            archive_id: f
+                .database
+                .find_archive_id_by_absolute_path(&request.path)
+                .unwrap()
+                .unwrap(),
+            path: request.path.clone(),
+            old_title: request.seen_title.clone(),
+            old_search: search_form(&request.seen_title),
+            new_title: request.new_title.clone(),
+            origin: TitleOrigin::Manual,
+        })
+        .collect();
+    let old_second = f.title(1);
+    let writes: Vec<_> = writes.iter().map(TitleWrite::forward).collect();
+    let slow = Portion {
+        pause: Duration::from_secs(2),
+        ..ONE_BY_ONE
+    };
+    let changed = f.database.write_titles(&writes, slow, || {
+        begun.send(()).unwrap();
+    });
+    assert!(matches!(changed, Ok(2)));
+    assert_eq!(
+        other.join().unwrap(),
+        old_second,
+        "before the second portion"
+    );
+    assert_eq!(f.title(1), "New Two");
+    assert!(title_receipts(&receipts).is_empty());
 }
 
 /// A damaged record is set aside, not deleted, and no other one is touched.

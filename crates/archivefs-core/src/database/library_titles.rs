@@ -10,6 +10,8 @@
 //! since is left alone, both ways, so an interrupted apply is safe to undo.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -79,7 +81,8 @@ pub struct TitleReceipt {
     /// such a change like any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic: Option<String>,
-    /// An Undo that was noted and whose old titles may not be saved yet.
+    /// Not all of its titles may be saved yet: the old ones of an Undo that
+    /// was noted, or the new ones of a change written in portions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unfinished: bool,
     pub changes: Vec<TitleChange>,
@@ -114,6 +117,80 @@ pub fn clean_new_title(title: &str) -> Result<String, String> {
     } else {
         Ok(title.to_string())
     }
+}
+
+/// How much is written before other saves get their turn. Another save waits
+/// five seconds at most and then fails, so one of these has to stay well
+/// below that on a slow disk too.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Portion {
+    /// A change of up to this many titles is one write, whole or not at all.
+    pub least: usize,
+    /// Beyond that, a portion ends after this long.
+    pub time: Duration,
+    /// A waiting save looks every 100 ms whether it can go on.
+    pub pause: Duration,
+}
+
+pub(super) const PORTION: Portion = Portion {
+    least: 250,
+    time: Duration::from_millis(300),
+    pause: Duration::from_millis(150),
+};
+
+/// Title changes, Undos and the finishing of either come one after another:
+/// between two portions nobody else may take the change for a cut-off one.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+}
+
+/// What [`Database::settle_title_changes`] found cut off and finished.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TitlesSettled {
+    /// Old titles put back for an Undo.
+    pub put_back: usize,
+    /// New titles set, with the system for a change EmuWiz made by itself.
+    pub set: Vec<(Option<String>, usize)>,
+}
+
+/// One title to write, where it is still `from`.
+struct TitleWrite<'a> {
+    archive_id: i64,
+    from: &'a str,
+    to: &'a str,
+    search: String,
+}
+
+impl<'a> TitleWrite<'a> {
+    fn forward(change: &'a TitleChange) -> Self {
+        Self {
+            archive_id: change.archive_id,
+            from: &change.old_title,
+            to: &change.new_title,
+            search: search_form(&change.new_title),
+        }
+    }
+
+    fn back(change: &'a TitleChange) -> Self {
+        Self {
+            archive_id: change.archive_id,
+            from: &change.new_title,
+            to: &change.old_title,
+            search: change.old_search.clone(),
+        }
+    }
+}
+
+/// A write that stopped: how many of the titles had their turn and are saved,
+/// how many of them changed, and why it stopped.
+struct Stopped {
+    through: usize,
+    changed: usize,
+    why: String,
 }
 
 fn search_form(title: &str) -> String {
@@ -266,23 +343,55 @@ impl Database {
     ///
     /// An Undo that was noted and cut off before the old titles were saved is
     /// finished: each title only where it is still the undone one, and not
-    /// where a later change is about the same game. How many were put back.
-    pub(super) fn settle_title_receipts(&mut self, dir: &Path) -> usize {
-        let mut put_back = 0;
+    /// where a later change is about the same game. A change that was cut off
+    /// between two portions is finished in the same way.
+    pub(super) fn settle_title_receipts(&mut self, dir: &Path) -> TitlesSettled {
+        let _turn = one_at_a_time();
+        self.settle_in_turn(dir, PORTION)
+    }
+
+    fn settle_in_turn(&mut self, dir: &Path, portion: Portion) -> TitlesSettled {
+        let mut settled = TitlesSettled::default();
         let mut later = std::collections::HashSet::new();
         for mut receipt in title_receipts(dir) {
-            if receipt.unfinished {
-                match self.put_old_titles_back(&receipt, &later) {
-                    Ok(restored) => {
-                        put_back += restored;
+            // Nothing of it was written: below it is forgotten.
+            let never_begun = receipt.state == TitleState::Applying
+                && receipt.unfinished
+                && matches!(self.where_titles_are(&receipt), TitlesAre::AllOld);
+            if receipt.unfinished && !never_begun {
+                let back = receipt.state == TitleState::Undone;
+                let writes: Vec<TitleWrite<'_>> = receipt
+                    .changes
+                    .iter()
+                    .filter(|change| !later.contains(&change.archive_id))
+                    .map(if back {
+                        TitleWrite::back
+                    } else {
+                        TitleWrite::forward
+                    })
+                    .collect();
+                let (changed, stopped) = match self.write_titles(&writes, portion, || {}) {
+                    Ok(changed) => (changed, None),
+                    Err(stopped) => (stopped.changed, Some(stopped.why)),
+                };
+                if back {
+                    settled.put_back += changed;
+                } else if changed > 0 {
+                    settled.set.push((receipt.automatic.clone(), changed));
+                }
+                match stopped {
+                    None => {
                         receipt.unfinished = false;
+                        if !back {
+                            receipt.state = TitleState::Applied;
+                        }
                         let _ = save_receipt(dir, &receipt);
                     }
-                    Err(why) => log::warn!("an Undo of titles is still unfinished: {why}"),
+                    Some(why) => log::warn!("a change of titles is still unfinished: {why}"),
                 }
             }
             later.extend(receipt.changes.iter().map(|change| change.archive_id));
-            if receipt.state != TitleState::Applying {
+            if receipt.state != TitleState::Applying || (receipt.unfinished && !never_begun) {
                 continue;
             }
             match self.where_titles_are(&receipt) {
@@ -297,29 +406,70 @@ impl Database {
                 TitlesAre::Mixed => {}
             }
         }
-        put_back
+        settled
     }
 
-    fn put_old_titles_back(
+    /// Writes `titles` in portions, each saved whole, and lets other saves in
+    /// between. `first_saved` runs once, when a first portion is saved and
+    /// more follow.
+    fn write_titles(
         &mut self,
-        receipt: &TitleReceipt,
-        later: &std::collections::HashSet<i64>,
-    ) -> Result<usize, String> {
-        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
-        let mut restored = 0;
-        for change in &receipt.changes {
-            if !later.contains(&change.archive_id) {
-                restored += set_title(
-                    &transaction,
-                    change.archive_id,
-                    &change.new_title,
-                    &change.old_title,
-                    &change.old_search,
-                )?;
+        titles: &[TitleWrite<'_>],
+        portion: Portion,
+        first_saved: impl FnOnce(),
+    ) -> Result<usize, Stopped> {
+        let mut first_saved = Some(first_saved);
+        let mut changed = 0;
+        let mut through = 0;
+        while through < titles.len() {
+            if through > 0 {
+                std::thread::sleep(portion.pause);
+            }
+            let written = (|| {
+                let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+                let mut count = 0;
+                let mut next = through;
+                // From the first write on: waiting for a turn is no work.
+                let mut began = None;
+                for title in &titles[through..] {
+                    if next - through >= portion.least
+                        && began.is_some_and(|at: Instant| at.elapsed() >= portion.time)
+                    {
+                        break;
+                    }
+                    count += set_title(
+                        &transaction,
+                        title.archive_id,
+                        title.from,
+                        title.to,
+                        &title.search,
+                    )?;
+                    began.get_or_insert_with(Instant::now);
+                    next += 1;
+                }
+                transaction.commit().map_err(|e| e.to_string())?;
+                Ok::<_, String>((count, next))
+            })();
+            match written {
+                Ok((count, next)) => {
+                    changed += count;
+                    through = next;
+                }
+                Err(why) => {
+                    return Err(Stopped {
+                        through,
+                        changed,
+                        why,
+                    });
+                }
+            }
+            if through < titles.len()
+                && let Some(first_saved) = first_saved.take()
+            {
+                first_saved();
             }
         }
-        transaction.commit().map_err(|e| e.to_string())?;
-        Ok(restored)
+        Ok(changed)
     }
 
     /// Reads back every title a receipt changes (ORACLE 2026-12-25: what is
@@ -364,8 +514,22 @@ impl Database {
         requests: &[TitleRequest],
         automatic: Option<&str>,
     ) -> Result<TitleApplied, String> {
+        self.change_titles_in(dir, requests, automatic, PORTION)
+    }
+
+    /// One change with one receipt. A large one is saved in portions: cut off
+    /// between two of them, the next look finishes it, and an earlier version
+    /// lists what is there with its Undo.
+    pub(super) fn change_titles_in(
+        &mut self,
+        dir: &Path,
+        requests: &[TitleRequest],
+        automatic: Option<&str>,
+        portion: Portion,
+    ) -> Result<TitleApplied, String> {
+        let _turn = one_at_a_time();
         let mut done = TitleApplied::default();
-        self.settle_title_receipts(dir);
+        self.settle_in_turn(dir, portion);
         let mut changes = Vec::new();
         for request in requests {
             let skip = |why: &str| (request.path.clone(), why.to_string());
@@ -434,28 +598,36 @@ impl Database {
             created_at_unix: now.as_secs(),
             state: TitleState::Applying,
             automatic: automatic.map(str::to_owned),
-            unfinished: false,
+            unfinished: changes.len() > portion.least,
             changes,
         };
         save_receipt(dir, &receipt)?;
-        let written = (|| {
-            let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
-            let mut changed = 0;
-            for change in &receipt.changes {
-                changed += set_title(
-                    &transaction,
-                    change.archive_id,
-                    &change.old_title,
-                    &change.new_title,
-                    &search_form(&change.new_title),
-                )?;
+        let writes: Vec<TitleWrite<'_>> = receipt.changes.iter().map(TitleWrite::forward).collect();
+        let written = self.write_titles(&writes, portion, || {
+            // From here on there is something to undo.
+            let begun = TitleReceipt {
+                state: TitleState::Applied,
+                ..receipt.clone()
+            };
+            if let Err(why) = save_receipt(dir, &begun) {
+                log::warn!("a change of titles that has begun was not noted: {why}");
             }
-            transaction.commit().map_err(|e| e.to_string())?;
-            Ok::<usize, String>(changed)
-        })();
+        });
         let changed = match written {
             Ok(changed) => changed,
-            Err(raw) => match self.where_titles_are(&receipt) {
+            // What is saved has its Undo; the rest follows at the next look.
+            Err(stopped) if stopped.through > 0 => {
+                log::warn!("a change of titles is still unfinished: {}", stopped.why);
+                let rest = receipt.changes[stopped.through..].iter().map(|change| {
+                    let why = "EmuWiz was saving something else. This title follows by itself.";
+                    (change.path.clone(), why.to_string())
+                });
+                done.skipped.extend(rest);
+                done.changed += stopped.changed;
+                done.receipt_id = Some(receipt.id);
+                return Ok(done);
+            }
+            Err(Stopped { why: raw, .. }) => match self.where_titles_are(&receipt) {
                 // Read back, not assumed: every title still the old one.
                 // The receipt goes, so the page never says a title "is now"
                 // anything (if it cannot go, it stays Applying, which the
@@ -471,6 +643,7 @@ impl Database {
         };
         done.changed += changed;
         receipt.state = TitleState::Applied;
+        receipt.unfinished = false;
         // The titles are changed and the receipt that undoes them is on disk;
         // failing to mark it finished must not report the change as failed.
         let _ = save_receipt(dir, &receipt);
@@ -480,7 +653,17 @@ impl Database {
 
     /// Puts back the titles one receipt changed.
     pub fn undo_title_changes(&mut self, dir: &Path, id: &str) -> Result<TitleUndone, String> {
-        self.settle_title_receipts(dir);
+        self.undo_title_changes_in(dir, id, PORTION)
+    }
+
+    pub(super) fn undo_title_changes_in(
+        &mut self,
+        dir: &Path,
+        id: &str,
+        portion: Portion,
+    ) -> Result<TitleUndone, String> {
+        let _turn = one_at_a_time();
+        self.settle_in_turn(dir, portion);
         let mut receipt = title_receipts(dir)
             .into_iter()
             .find(|receipt| receipt.id == id)
@@ -488,30 +671,36 @@ impl Database {
         if receipt.state == TitleState::Undone {
             return Err("That change has already been undone.".into());
         }
-        let mut undone = TitleUndone::default();
-        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
-        for change in &receipt.changes {
-            let restored = set_title(
-                &transaction,
-                change.archive_id,
-                &change.new_title,
-                &change.old_title,
-                &change.old_search,
-            )?;
-            undone.restored += restored;
-            undone.kept += 1 - restored.min(1);
-        }
         // Noted before the titles are saved: an Undo that is not remembered
         // would not last, so without the note nothing is put back.
         let before = std::mem::replace(&mut receipt.state, TitleState::Undone);
-        receipt.unfinished = true;
+        let unfinished = std::mem::replace(&mut receipt.unfinished, true);
         save_receipt(dir, &receipt).map_err(|why| format!("Nothing was put back. {why}"))?;
-        if let Err(error) = transaction.commit() {
-            receipt.state = before;
-            receipt.unfinished = false;
-            let _ = save_receipt(dir, &receipt);
-            return Err(library_busy_words(&error.to_string(), true));
-        }
+        let writes: Vec<TitleWrite<'_>> = receipt.changes.iter().map(TitleWrite::back).collect();
+        let restored = match self.write_titles(&writes, portion, || {}) {
+            Ok(restored) => restored,
+            Err(stopped) if stopped.through > 0 => {
+                // Noted as undone and unfinished: the next look goes on.
+                return Err(format!(
+                    "{} of {} titles are put back. EmuWiz was saving something else; the others \
+                     follow by themselves, at the latest when EmuWiz is started again. \
+                     (Technical details: {})",
+                    stopped.changed,
+                    receipt.changes.len(),
+                    stopped.why
+                ));
+            }
+            Err(stopped) => {
+                receipt.state = before;
+                receipt.unfinished = unfinished;
+                let _ = save_receipt(dir, &receipt);
+                return Err(library_busy_words(&stopped.why, true));
+            }
+        };
+        let undone = TitleUndone {
+            restored,
+            kept: receipt.changes.len() - restored,
+        };
         receipt.unfinished = false;
         // When this fails, the next look finds the old titles in place.
         let _ = save_receipt(dir, &receipt);

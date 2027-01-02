@@ -17,7 +17,8 @@ use std::time::SystemTime;
 
 use super::Database;
 use super::library_titles::{
-    TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, all_title_receipts,
+    TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, TitlesSettled,
+    all_title_receipts,
 };
 
 /// The purpose of the library backup made before the first automatic titles.
@@ -705,8 +706,8 @@ pub fn note_asked(receipts: &Path, key: &str) {
 impl Database {
     /// Looks up in the library whether a change that was cut off is there:
     /// one that is gets its Undo in History, one that is not is forgotten. An
-    /// Undo that was cut off is finished; how many titles that put back.
-    pub fn settle_title_changes(&mut self, dir: &Path) -> usize {
+    /// Undo or a change that was cut off on the way is finished.
+    pub fn settle_title_changes(&mut self, dir: &Path) -> TitlesSettled {
         self.settle_title_receipts(dir)
     }
 
