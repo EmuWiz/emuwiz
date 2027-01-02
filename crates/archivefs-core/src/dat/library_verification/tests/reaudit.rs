@@ -670,33 +670,55 @@ fn a_run_only_touches_rows_in_its_plan() {
 
 #[test]
 fn a_game_that_leaves_the_library_under_a_set_is_not_saved_and_the_others_are() {
-    // A game the set would save leaves the library under the run. Nothing is
-    // saved for it, the other game gets its result and the run goes on.
-    let f = Fixture::legacy_library(2);
+    // Three sets of two games. While the second set is read, its first game
+    // leaves the library. Nothing is saved for it, everything else is saved
+    // under its own id, and the third set still gets its turn.
+    let f = Fixture::legacy_library(6);
     let report = f
-        .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
-            if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
+        .reaudit_with(&f.plan(), 2, &AtomicBool::new(false), &|p| {
+            if matches!(&p, ReauditProgress::Audit(DatAuditProgress::Hashing { file_name, .. }) if file_name.contains("g0002"))
+            {
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
                     .execute_batch(
-                        "DELETE FROM screenscraper_enrichments WHERE archive_id = 1;
-                         DELETE FROM library_dat_identities WHERE archive_id = 1;
-                         DELETE FROM verified_identity_facts WHERE archive_id = 1;
-                         DELETE FROM platform_assignments WHERE archive_id = 1;
-                         DELETE FROM archive_scan_observations WHERE archive_id = 1;
-                         DELETE FROM archives WHERE id = 1;",
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = 3;
+                         DELETE FROM library_dat_identities WHERE archive_id = 3;
+                         DELETE FROM verified_identity_facts WHERE archive_id = 3;
+                         DELETE FROM platform_assignments WHERE archive_id = 3;
+                         DELETE FROM archive_scan_observations WHERE archive_id = 3;
+                         DELETE FROM archives WHERE id = 3;",
                     )
                     .unwrap();
             }
         })
         .unwrap();
     assert!(report.stopped.is_none(), "{report:?}");
-    assert_eq!((report.verified, report.saved), (1, 1), "{report:?}");
+    assert_eq!((report.verified, report.saved), (5, 5), "{report:?}");
     assert!(
-        f.statuses().values().all(|s| *s != Status::MissingProof),
-        "{:?}",
-        f.statuses()
+        report.not_checked.iter().all(|note| note.archive_id == 3),
+        "{report:?}"
     );
+    assert!(f.notes().iter().all(|note| note.archive_id == 3));
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let saved: Vec<(i64, String)> = conn
+        .prepare("SELECT archive_id, facts_json FROM library_dat_identities ORDER BY archive_id")
+        .unwrap()
+        .query_map([], |r| {
+            let facts: Vec<u8> = r.get(1)?;
+            Ok((r.get(0)?, String::from_utf8(facts).unwrap()))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let ids: Vec<i64> = saved.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [1, 2, 4, 5, 6]);
+    for (id, facts) in &saved {
+        for other in 1..=6 {
+            let name = format!("Game {:04}", other - 1);
+            assert_eq!(facts.contains(&name), other == *id, "{id}: {facts}");
+        }
+    }
+    assert!(f.statuses().values().all(|s| *s != Status::MissingProof));
 }
 
 /// Games added to the library outside the set during a run cannot harm what
