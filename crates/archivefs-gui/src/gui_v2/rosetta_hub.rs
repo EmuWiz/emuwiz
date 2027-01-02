@@ -68,6 +68,8 @@ pub(super) struct Rosetta {
     pub results: Option<archivefs_core::research_results::ResultsScan>,
     pub results_for: String,
     pub results_loaded: bool,
+    /// The Museum's look at every system's earlier results.
+    pub museum: super::museum_research::MuseumResearch,
     pub jobs: Option<archivefs_core::research_job::RecordsScan>,
     pub jobs_for: String,
     pub jobs_loaded: bool,
@@ -106,6 +108,7 @@ impl Default for Rosetta {
             results: None,
             results_for: String::new(),
             results_loaded: false,
+            museum: Default::default(),
             jobs: None,
             jobs_for: String::new(),
             jobs_loaded: false,

@@ -100,7 +100,7 @@ impl Default for Form {
 }
 
 /// The systems this window knows how to pick games for: (id as the research tools know it, label, library platform name).
-const SYSTEMS: [(&str, &str, &str); 2] = [
+pub(super) const SYSTEMS: [(&str, &str, &str); 2] = [
     ("megadrive", "Mega Drive", "MegaDrive"),
     ("snes", "Super Nintendo", "SNES"),
 ];
@@ -167,7 +167,7 @@ pub(super) fn stage_archived(
     })
 }
 
-fn system_label(id: &str) -> &'static str {
+pub(super) fn system_label(id: &str) -> &'static str {
     SYSTEMS
         .iter()
         .find(|s| s.0 == id)
@@ -194,7 +194,7 @@ impl Rosetta {
 
 /// What a person reads when the research tools are missing: what is needed
 /// and where to set it, with the folder path left to the technical details.
-fn bridge_problem_text(message: &str) -> &'static str {
+pub(super) fn bridge_problem_text(message: &str) -> &'static str {
     if message.contains("no ROSETTA research tools found") {
         "The research tools need the ROSETTA folder, and none is set up yet. Choose it under Settings, AI Providers."
     } else {
@@ -1122,7 +1122,7 @@ impl App {
 }
 
 /// `20261230T232710Z` as `2026-12-30 23:27 UTC`; anything else is shown as it is.
-fn when_text(raw: &str) -> String {
+pub(super) fn when_text(raw: &str) -> String {
     let b = raw.as_bytes();
     if b.len() >= 13
         && b[8] == b'T'
@@ -1294,6 +1294,7 @@ impl App {
                 self.museum_library(ui);
                 self.museum_investigate_link(ui);
                 self.museum_own_discoveries(ui);
+                self.museum_research_results(ui);
                 self.cheats_centre
                     .known
                     .show_in_museum(ui, Some(&mut self.artwork));
