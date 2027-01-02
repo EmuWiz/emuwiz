@@ -3979,6 +3979,72 @@ mod first_matching {
             plan.plan.groups.retain(|group| !group.items.is_empty());
         }
 
+        /// The same size and time, but other contents: the proof goes for every
+        /// other list, together with the new answer. Where that save fails,
+        /// nothing at all is changed, and the game can be asked again.
+        #[test]
+        fn other_contents_end_every_lists_proof_only_with_the_new_answer_saved() {
+            use crate::dat::library_identity_summary::DiscFileState;
+            let mut c = c64();
+            c.dats[2].2.push(("Shared".into(), tape("Shared")));
+            c.dats[1].2.push(("Sharex".into(), tape("Sharex")));
+            c.write();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let lists = ["c64-adventure", "c64-arcade", "c64-misc"];
+            let path = c.f.root.join("shared.tap");
+            let saved = || {
+                let database = Database::open_read_only(&c.f.db).unwrap();
+                lists.map(|list| {
+                    let row = database.library_dat_identity_for_item(2, list).unwrap();
+                    row.unwrap_or_else(|| panic!("{list}"))
+                })
+            };
+            let before = saved();
+            assert!(before.iter().all(|row| row.audit_file.is_some()));
+            let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+            std::fs::write(&path, tape("Sharex")).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+
+            let check_arcade = || {
+                let registry = c.registry();
+                let arcade = crate::dat::configured_catalogues::resolve_configured_catalogue(
+                    "c64-arcade",
+                    inputs_for(&registry, &c.f),
+                )
+                .unwrap();
+                preview_game_verification(arcade, c.f.db.clone(), C64.into(), 2, path.clone())
+                    .unwrap()
+                    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+                    .is_ok_and(|done| done.verified == 1)
+            };
+            let sql = |text: &str| {
+                let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+                conn.execute_batch(text).unwrap();
+            };
+            // Cut off at the last withdrawal, after the new answer was written.
+            sql(
+                "CREATE TRIGGER stop BEFORE UPDATE ON library_dat_identities \
+                 WHEN NEW.dat_source_id = 'c64-misc' \
+                 BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+            );
+            assert!(!check_arcade());
+            assert_eq!(saved(), before, "neither saved nor withdrawn");
+            for row in saved() {
+                let state = row.file_state_for_path(&path);
+                assert_ne!(state, DiscFileState::Unchanged, "asked again");
+            }
+            sql("DROP TRIGGER stop;");
+
+            assert!(check_arcade());
+            let [adventure, arcade, misc] = saved();
+            assert!(arcade.audit_file.is_some() && arcade != before[1]);
+            for (mut was, now) in [(before[0].clone(), adventure), (before[2].clone(), misc)] {
+                was.audit_file = None;
+                assert_eq!(now, was, "only the proof went");
+            }
+        }
+
         /// Storage that ends a file too early: nothing is saved for that game,
         /// the next one is checked, and it is tried again later. What lists
         /// had saved for it stays when a check of it ends the same way.

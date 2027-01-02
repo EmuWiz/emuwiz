@@ -11183,14 +11183,17 @@ impl Database {
                     continue;
                 }
                 let written = persist_library_dat_identity_row(tx, *archive_id, persisted, &now)?;
-                withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
                 if matches!(
                     written,
                     LibraryDatIdentityPersistOutcome::Inserted
                         | LibraryDatIdentityPersistOutcome::Updated
-                ) && persisted.carries_identity()
-                {
-                    identified_rows.push(*archive_id);
+                ) {
+                    // Only together with a saved new answer, in this one
+                    // transaction: both stand, or neither.
+                    withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
+                    if persisted.carries_identity() {
+                        identified_rows.push(*archive_id);
+                    }
                 }
                 match written {
                     LibraryDatIdentityPersistOutcome::Inserted => inserted += 1,

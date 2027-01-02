@@ -412,20 +412,20 @@ fn a_changed_file_leaves_every_lists_record_and_put_back_all_answer_again() {
     }
 }
 
-/// The same size and time, but other contents were read: no other list's
-/// match counts as proven any more. The records themselves stay.
+/// The archive was replaced by a broken one of the same size and time. Its
+/// check saves no new answer, so no list loses its proof either.
 #[test]
-fn other_contents_in_a_file_that_looks_the_same_end_the_proof_for_every_list() {
+fn a_check_that_saves_no_answer_withdraws_no_other_lists_proof() {
     let (mut fx, lists) = three_lists();
-    let mut expected = [saved_for(&fx, lists[1]), saved_for(&fx, lists[2])];
+    let before = lists.map(|list| saved_for(&fx, list));
     let size = std::fs::metadata(&fx.archive).unwrap().len() as usize;
     let mut body = b"PK\x03\x04".to_vec();
     body.resize(size, b'x');
     replace_keeping_time(&fx, &body);
     let failed = fx.audit();
     save(&mut fx, &failed);
-    for (list, expected) in lists[1..].iter().zip(&mut expected) {
-        assert!(expected.audit_file.take().is_some(), "{list} had its proof");
-        assert_eq!(&saved_for(&fx, list), expected, "{list}");
+    for (list, before) in lists.iter().zip(&before) {
+        assert!(before.audit_file.is_some(), "{list} had its proof");
+        assert_eq!(&saved_for(&fx, list), before, "{list}");
     }
 }
