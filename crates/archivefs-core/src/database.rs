@@ -127,6 +127,7 @@ mod checks_follow_drive;
 #[cfg(test)]
 #[path = "database/checks_follow_drive_tests.rs"]
 mod checks_follow_drive_tests;
+mod mount_looks;
 mod nested_scan;
 pub use arrivals::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use installed_games::{
@@ -5974,6 +5975,111 @@ pub(crate) fn negatives_that_apply(
     Ok(applicability)
 }
 
+/// One saved identity row: what the library keeps beside the identity.
+struct SavedDatRow {
+    identity: crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    source_id: String,
+    marked_stale: bool,
+}
+
+/// What is known now about one saved identity: live hashes of the file, the
+/// revision of its configured catalogue, and whether that is configured.
+pub(crate) type DatRowNow = (
+    Option<crate::dat::library_identity_summary::LibraryItemHashes>,
+    Option<String>,
+    bool,
+);
+
+pub(crate) type DatIdentityAndSummary = (
+    crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
+);
+
+fn has_file_proof(
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+) -> bool {
+    persisted.audit_file.is_some() || !persisted.disc_members.is_empty()
+}
+
+/// The summary of one saved identity; `item` is where the library has the
+/// game and its size there. See
+/// [`Database::library_dat_identity_summary_for_item`].
+fn summary_of_saved(
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    item: Option<&(PathBuf, Option<i64>)>,
+    revision_marked_stale: bool,
+    current_hashes: Option<&crate::dat::library_identity_summary::LibraryItemHashes>,
+    current_source_revision: Option<&str>,
+    source_available: bool,
+) -> crate::dat::library_identity_summary::LibraryDatIdentitySummary {
+    let context = crate::dat::library_identity_summary::SourceFreshnessContext {
+        current_source_revision,
+        source_available,
+        revision_marked_stale,
+    };
+    use crate::dat::library_identity_summary::{DatProvenanceFreshness, DiscFileState};
+    let has_proof = has_file_proof(persisted);
+    let mut proof_state = None;
+    let mut proof_size = None;
+    if has_proof && let Some((path, size)) = item {
+        proof_state = Some(persisted.file_state_for_path(path));
+        proof_size = size
+            .and_then(|value| u64::try_from(value).ok())
+            .zip(persisted.audited_hashes.size_bytes)
+            .map(|(now, audited)| now == audited);
+    }
+    let supplied_hash = current_hashes.is_some_and(|hashes| {
+        hashes.sha256.is_some()
+            || hashes.sha1.is_some()
+            || hashes.md5.is_some()
+            || hashes.crc32.is_some()
+    });
+    let size_drift = current_hashes
+        .and_then(|hashes| hashes.size_bytes)
+        .zip(persisted.audited_hashes.size_bytes)
+        .is_some_and(|(now, audited)| now != audited);
+    // Reuse native audited bytes only after their exact path/object and
+    // cached size agree. Never replace caller-supplied hash evidence.
+    let effective_hashes = if !supplied_hash
+        && !size_drift
+        && proof_state == Some(DiscFileState::Unchanged)
+        && proof_size == Some(true)
+    {
+        Some(&persisted.audited_hashes)
+    } else {
+        current_hashes
+    };
+    let mut summary = persisted.reconstruct_summary(effective_hashes, context);
+    summary.person_choice = persisted.person_choice.clone();
+    if has_proof {
+        if matches!(
+            proof_state,
+            Some(DiscFileState::Changed(_) | DiscFileState::Missing(_))
+        ) || proof_size == Some(false)
+            || size_drift
+        {
+            summary.provenance_freshness = DatProvenanceFreshness::Stale;
+        } else if (proof_state != Some(DiscFileState::Unchanged) || proof_size.is_none())
+            && summary.provenance_freshness != DatProvenanceFreshness::Stale
+        {
+            summary.provenance_freshness = DatProvenanceFreshness::Unknown;
+        }
+    }
+    // A disc verified as a CUE sheet plus its files is only current while
+    // every one of those files is still the object that was hashed.
+    // A file that changed, vanished or was never recorded makes it stale.
+    // One that is merely uncertain (storage that cannot show a change:
+    // network, FUSE, ratarmount) stays Unknown, as for any single file
+    // above: its content is not known to differ, only unproven.
+    match persisted.disc_files_state() {
+        DiscFileState::Unchanged | DiscFileState::IdentityUncertain(_) => {}
+        DiscFileState::Changed(_) | DiscFileState::Missing(_) | DiscFileState::NotRecorded => {
+            summary.provenance_freshness = DatProvenanceFreshness::Stale;
+        }
+    }
+    summary
+}
+
 /// Shared read path behind [`Database::library_dat_identity_for_item`] -
 /// see [`persist_library_dat_identity_row`] for why this takes `&Connection`
 /// rather than `&Database`.
@@ -8203,6 +8309,39 @@ impl Database {
         Ok(rows)
     }
 
+    /// Those of `paths` the library holds as a file it found present with a
+    /// size: never an extracted game folder, and never a path it does not
+    /// know. What was recorded, not a look at the disk. Read-only.
+    pub fn paths_recorded_as_files(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<std::collections::HashSet<PathBuf>> {
+        let failed = |error| db_error("failed to read what kind of game a path is", error);
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT archive_kind FROM archives WHERE absolute_path_cached = ?1 \
+                 AND last_verified_missing_at IS NULL AND size_bytes IS NOT NULL",
+            )
+            .map_err(failed)?;
+        let mut files = std::collections::HashSet::new();
+        for path in paths {
+            let kinds: Vec<String> = stmt
+                .query_map(params![path.as_os_str().as_bytes()], |row| row.get(0))
+                .map_err(failed)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(failed)?;
+            if !kinds.is_empty()
+                && !(kinds.iter()).any(|kind| {
+                    kind == "installed_game" || crate::archive_kind_is_directory_item(kind)
+                })
+            {
+                files.insert(path.clone());
+            }
+        }
+        Ok(files)
+    }
+
     /// The file name now held for archive `id` when it is present, else `None`
     /// (same test as [`Self::present_archive_names`]).
     pub fn present_archive_name_of(&self, id: i64) -> Result<Option<Vec<u8>>> {
@@ -9482,6 +9621,7 @@ impl Database {
         scan_run_id: i64,
         folder: &RegisteredSourceFolder,
         archives: &[Archive],
+        kept_rows: &[i64],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<ScanRunCounts>> {
         let source_folder_id = folder.id;
@@ -9588,10 +9728,14 @@ impl Database {
         // walk. Preserve the existing missing-file semantics, including the
         // missing observation, while leaving the common zero-missing path
         // entirely write-free.
+        seen_ids.extend_from_slice(kept_rows);
+        let kept_rows: HashSet<i64> = kept_rows.iter().copied().collect();
         let missing = catalogue
             .iter()
-            .filter(|(path, (_, _, _, already_missing))| {
-                !seen_paths.contains((*path).as_slice()) && !*already_missing
+            .filter(|(path, (id, _, _, already_missing))| {
+                !seen_paths.contains((*path).as_slice())
+                    && !*already_missing
+                    && !kept_rows.contains(id)
             })
             .count();
         if missing > 0 {
@@ -11005,40 +11149,57 @@ impl Database {
         &self,
         archive_id: i64,
     ) -> Result<Vec<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>> {
+        Ok(self
+            .saved_dat_rows_for_item(archive_id)?
+            .into_iter()
+            .map(|row| row.identity)
+            .collect())
+    }
+
+    /// [`Self::library_dat_identities_for_item`] with what the library keeps
+    /// beside each identity, so its summary needs no second read of it.
+    fn saved_dat_rows_for_item(&self, archive_id: i64) -> Result<Vec<SavedDatRow>> {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT facts_json FROM library_dat_identities \
+                "SELECT facts_json, dat_source_id, revision_marked_stale \
+                 FROM library_dat_identities \
                  WHERE archive_id = ?1 ORDER BY audited_at DESC, dat_source_id ASC",
             )
             .map_err(|error| db_error("failed to prepare library DAT identities query", error))?;
         let rows = statement
-            .query_map(params![archive_id], |row| row.get::<_, Vec<u8>>(0))
+            .query_map(params![archive_id], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?))
+            })
             .map_err(|error| db_error("failed to query library DAT identities", error))?;
         let mut identities = Vec::new();
         for row in rows {
-            let bytes =
+            let (bytes, source_id, marked_stale): (_, String, i64) =
                 row.map_err(|error| db_error("failed to read library DAT identity row", error))?;
-            identities.push(serde_json::from_slice(&bytes).map_err(|error| {
+            let identity = serde_json::from_slice(&bytes).map_err(|error| {
                 ArchiveFsError::Database(format!(
                     "stored library DAT identity is unreadable: {error}"
                 ))
-            })?);
+            })?;
+            identities.push(SavedDatRow {
+                identity,
+                source_id,
+                marked_stale: marked_stale == 1,
+            });
         }
         // A saved negative from a catalogue that is not this item's platform
         // (or for an item with no platform) is kept in the database as
         // history but is not evidence about the item, so it is not returned.
         let platform = self.current_platform_for_archive(archive_id)?;
-        identities.retain(
-            |identity: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
-                identity.carries_identity()
-                    || crate::dat::identity::negative_dat_result_applies(
-                        &identity.source.catalogue_names,
-                        identity.source.ecosystem,
-                        platform.as_deref(),
-                    )
-            },
-        );
+        identities.retain(|row: &SavedDatRow| {
+            let identity = &row.identity;
+            identity.carries_identity()
+                || crate::dat::identity::negative_dat_result_applies(
+                    &identity.source.catalogue_names,
+                    identity.source.ecosystem,
+                    platform.as_deref(),
+                )
+        });
         Ok(identities)
     }
 
@@ -11140,84 +11301,79 @@ impl Database {
         let Some(persisted) = self.library_dat_identity_for_item(archive_id, dat_source_id)? else {
             return Ok(None);
         };
-        let context = crate::dat::library_identity_summary::SourceFreshnessContext {
+        let item = if has_file_proof(&persisted) {
+            self.path_and_size_of(archive_id)?
+        } else {
+            None
+        };
+        Ok(Some(summary_of_saved(
+            &persisted,
+            item.as_ref(),
+            revision_marked_stale == Some(1),
+            current_hashes,
             current_source_revision,
             source_available,
-            revision_marked_stale: revision_marked_stale == Some(1),
-        };
-        use crate::dat::library_identity_summary::{DatProvenanceFreshness, DiscFileState};
-        let has_proof = persisted.audit_file.is_some() || !persisted.disc_members.is_empty();
-        let mut proof_state = None;
-        let mut proof_size = None;
-        if has_proof {
-            let item: Option<(Option<Vec<u8>>, Option<i64>)> = self
-                .connection
-                .query_row(
-                    "SELECT absolute_path_cached, size_bytes FROM archives WHERE id = ?1",
-                    [archive_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| db_error("failed to read DAT file proof path", error))?;
-            if let Some((Some(path), size)) = item {
-                let path = PathBuf::from(OsString::from_vec(path));
-                proof_state = Some(persisted.file_state_for_path(&path));
-                proof_size = size
-                    .and_then(|value| u64::try_from(value).ok())
-                    .zip(persisted.audited_hashes.size_bytes)
-                    .map(|(now, audited)| now == audited);
-            }
-        }
-        let supplied_hash = current_hashes.is_some_and(|hashes| {
-            hashes.sha256.is_some()
-                || hashes.sha1.is_some()
-                || hashes.md5.is_some()
-                || hashes.crc32.is_some()
-        });
-        let size_drift = current_hashes
-            .and_then(|hashes| hashes.size_bytes)
-            .zip(persisted.audited_hashes.size_bytes)
-            .is_some_and(|(now, audited)| now != audited);
-        // Reuse native audited bytes only after their exact path/object and
-        // cached size agree. Never replace caller-supplied hash evidence.
-        let effective_hashes = if !supplied_hash
-            && !size_drift
-            && proof_state == Some(DiscFileState::Unchanged)
-            && proof_size == Some(true)
-        {
-            Some(&persisted.audited_hashes)
+        )))
+    }
+
+    /// Where the library has a game and how large it is there.
+    fn path_and_size_of(&self, archive_id: i64) -> Result<Option<(PathBuf, Option<i64>)>> {
+        let item: Option<(Option<Vec<u8>>, Option<i64>)> = self
+            .connection
+            .query_row(
+                "SELECT absolute_path_cached, size_bytes FROM archives WHERE id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read DAT file proof path", error))?;
+        Ok(item.and_then(|(path, size)| Some((PathBuf::from(OsString::from_vec(path?)), size))))
+    }
+
+    /// Every saved identity of one game with its summary as it stands now,
+    /// each row read and parsed once. The same as
+    /// [`Self::library_dat_identities_for_item`] and then, per row,
+    /// [`Self::library_dat_identity_summary_for_item`]; `now` gives what
+    /// that one is told about the row: the live hashes, the revision of the
+    /// configured catalogue, and whether it is configured.
+    pub(crate) fn library_dat_identities_and_summaries(
+        &self,
+        archive_id: i64,
+        now: &dyn Fn(
+            &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> DatRowNow,
+    ) -> Result<Vec<DatIdentityAndSummary>> {
+        let rows = self.saved_dat_rows_for_item(archive_id)?;
+        let item = if rows.iter().any(|row| has_file_proof(&row.identity)) {
+            self.path_and_size_of(archive_id)?
         } else {
-            current_hashes
+            None
         };
-        let mut summary = persisted.reconstruct_summary(effective_hashes, context);
-        summary.person_choice = persisted.person_choice.clone();
-        if has_proof {
-            if matches!(
-                proof_state,
-                Some(DiscFileState::Changed(_) | DiscFileState::Missing(_))
-            ) || proof_size == Some(false)
-                || size_drift
-            {
-                summary.provenance_freshness = DatProvenanceFreshness::Stale;
-            } else if (proof_state != Some(DiscFileState::Unchanged) || proof_size.is_none())
-                && summary.provenance_freshness != DatProvenanceFreshness::Stale
-            {
-                summary.provenance_freshness = DatProvenanceFreshness::Unknown;
-            }
+        let mut all = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (hashes, revision, configured) = now(&row.identity);
+            let summary = if row.source_id == row.identity.source.source_id {
+                Some(summary_of_saved(
+                    &row.identity,
+                    item.as_ref(),
+                    row.marked_stale,
+                    hashes.as_ref(),
+                    revision.as_deref(),
+                    configured,
+                ))
+            } else {
+                // Saved under another source than it names: asked as named.
+                self.library_dat_identity_summary_for_item(
+                    archive_id,
+                    &row.identity.source.source_id,
+                    hashes.as_ref(),
+                    revision.as_deref(),
+                    configured,
+                )?
+            };
+            all.push((row.identity, summary));
         }
-        // A disc verified as a CUE sheet plus its files is only current while
-        // every one of those files is still the object that was hashed.
-        // A file that changed, vanished or was never recorded makes it stale.
-        // One that is merely uncertain (storage that cannot show a change:
-        // network, FUSE, ratarmount) stays Unknown, as for any single file
-        // above: its content is not known to differ, only unproven.
-        match persisted.disc_files_state() {
-            DiscFileState::Unchanged | DiscFileState::IdentityUncertain(_) => {}
-            DiscFileState::Changed(_) | DiscFileState::Missing(_) | DiscFileState::NotRecorded => {
-                summary.provenance_freshness = DatProvenanceFreshness::Stale;
-            }
-        }
-        Ok(Some(summary))
+        Ok(all)
     }
 
     // Expected DAT inventory (migration 0011).
@@ -12707,6 +12863,29 @@ impl Database {
         Ok(())
     }
 
+    /// Takes over single saved details into this scan: of what it did not look
+    /// at because nothing there changed.
+    fn keep_discovery_details(&mut self, scan_run_id: i64, ids: &[i64]) -> Result<()> {
+        let mut keep = self
+            .connection
+            .prepare(
+                "INSERT INTO discovery_details \
+                 (scan_run_id, path, container, content, platform_hint, validation_state, \
+                  skip_reason, skip_reason_detail, explanation, identity_display_name, \
+                  identity_platform) \
+                 SELECT ?1, path, container, content, platform_hint, validation_state, \
+                  skip_reason, skip_reason_detail, explanation, identity_display_name, \
+                  identity_platform FROM discovery_details WHERE id = ?2",
+            )
+            .map_err(|error| db_error("failed to prepare kept discovery details", error))?;
+        for id in ids {
+            crate::exit_hold::progress();
+            keep.execute(params![scan_run_id, id])
+                .map_err(|error| db_error("failed to keep discovery details", error))?;
+        }
+        Ok(())
+    }
+
     /// Reuse the most recent completed detail projection when semantic
     /// discovery evidence is unchanged. The older payload is retained.
     fn reuse_discovery_details(
@@ -12980,6 +13159,9 @@ pub(crate) fn scan_and_persist_folders_controlled(
     // not end the process once this transaction has written into the
     // library file (see `exit_hold`).
     let unfinished = crate::exit_hold::unfinished_write(database.path());
+    let looks_store = mount_looks::store_path(database.path());
+    let mut looks = mount_looks::load(&looks_store);
+    let looks_before = looks.clone();
     let result = scan_and_persist_folders_transaction(
         database,
         folders,
@@ -12987,6 +13169,7 @@ pub(crate) fn scan_and_persist_folders_controlled(
         skipped,
         mount_root,
         control,
+        &mut looks,
     );
     if result.is_ok() {
         control.report(crate::job_progress::JobProgress::new(
@@ -13003,6 +13186,10 @@ pub(crate) fn scan_and_persist_folders_controlled(
             if let Err(error) = database.commit_catalogue_refresh() {
                 database.rollback_catalogue_refresh();
                 return Err(error);
+            }
+            // Only now: it must never know more than the library does.
+            if looks != looks_before {
+                mount_looks::save(&looks_store, &looks);
             }
             // Manual system choices outlive the database: restore any the
             // catalogue lost (rebuild, restore, re-added folder). Best effort;
@@ -13050,6 +13237,7 @@ fn scan_and_persist_folders_transaction(
     skipped: &[PathBuf],
     mount_root: &Path,
     control: &mut crate::ScanControl<'_>,
+    mount_looks: &mut mount_looks::Looks,
 ) -> Result<ScanPersistSummary> {
     database.mark_interrupted_scan_runs()?;
     let scan_run_id = database.start_scan_run(triggered_by, None)?;
@@ -13091,6 +13279,11 @@ fn scan_and_persist_folders_transaction(
     // Files looked at in the folders read so far, for the progress line.
     let mut files_looked_at = 0_u64;
     let mut stopped = false;
+    // Which archives are behind each mount, and whether it answers.
+    let archive_mounts = crate::dat::archive_mounts::ArchiveMounts::for_scan();
+    let read_again = control.read_again.clone();
+    let asked_again =
+        |path: &Path| -> bool { read_again.iter().any(|asked| path.starts_with(asked)) };
     for (index, folder) in folders.iter().enumerate() {
         if control.stopped() {
             // Between sources only: what is finished is kept.
@@ -13172,7 +13365,7 @@ fn scan_and_persist_folders_transaction(
         let db_read_started = std::time::Instant::now();
         let fingerprints = database.load_scan_fingerprints(folder.id)?;
         let db_read_ms = db_read_started.elapsed().as_millis();
-        let fingerprint_refs: Vec<_> = fingerprints
+        let mut fingerprint_refs: Vec<_> = fingerprints
             .into_iter()
             .map(|fingerprint| (folder.id, fingerprint))
             .collect();
@@ -13220,15 +13413,57 @@ fn scan_and_persist_folders_transaction(
         }
         // Remembered nested mounts: which are the same trusted mount as last
         // time (only those may reuse cached observations).
+        let links_followed = crate::scan_links::ScanLinkSettings::load().follow_folder_links;
+        // What a walk of a mount depends on besides the mount itself.
+        let own_names: Vec<(String, String)> = database
+            .list_platform_aliases()?
+            .into_iter()
+            .map(|alias| (alias.normalized_alias, alias.platform))
+            .collect();
+        let how = format!(
+            "{}|{own_names:?}|{SCANNER_VERSION}|{ARCHIVE_PARSER_VERSION}|{SCAN_CACHE_VERSION}|{}|{:?}|{:?}|{links_followed}|{arcade_specialist}|{source_exclusions:?}",
+            mount_looks::LISTING_RULES,
+            crate::ingestion::INGESTION_PARSER_VERSION,
+            folder.assigned_platform,
+            folder.role,
+        );
         let area_plans = match crate::catalogue_health::BoundRoot::open(&folder.path)
             .filter(|root| Some(root.identity) == covered.root_identity)
         {
-            Some(root) => nested_scan::plan_areas(database, folder.id, &root)?,
+            Some(root) => nested_scan::plan_areas(
+                database,
+                folder.id,
+                &root,
+                &nested_scan::Now {
+                    mounts: &archive_mounts,
+                    looks: mount_looks,
+                    how: &how,
+                    read_again: &read_again,
+                    scan_run_id,
+                },
+            )?,
             None => Vec::new(),
         };
+        // What is saved about a file does not count where its archive changed or
+        // a person asked to have it read again. The row itself stays known.
+        for (_, fingerprint) in &mut fingerprint_refs {
+            let path = folder.path.join(&fingerprint.relative_path);
+            if asked_again(&path) || nested_scan::is_fresh(&area_plans, &path) {
+                fingerprint.cache_version = 0;
+            }
+        }
+        let not_walked: HashSet<PathBuf> = nested_scan::unchanged_paths(&area_plans)
+            .into_iter()
+            .chain(nested_scan::unchanged_parts(&area_plans))
+            .collect();
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
+            .with_unchanged_areas(
+                nested_scan::unchanged_paths(&area_plans),
+                nested_scan::unchanged_parts(&area_plans),
+                nested_scan::unentered_games(&area_plans),
+            )
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
             .scan_archives_watched(
@@ -13294,6 +13529,7 @@ fn scan_and_persist_folders_transaction(
                 &root,
                 &area_plans,
                 &discovery.nested_areas,
+                &discovery.archives,
             )?;
         } else {
             for area in &discovery.nested_areas {
@@ -13425,6 +13661,9 @@ fn scan_and_persist_folders_transaction(
         // the ingestion integration) alongside the archive scanner above,
         // never in place of it - see `ScanPersistSummary::ingestion_stats`.
         let mut ingestion_evidence = Vec::new();
+        // Which scan has the details that are valid now: `None` when this one
+        // could not take its view of the folder.
+        let mut details_run = arcade_specialist.then_some(Some(scan_run_id));
         let ingestion_started = std::time::Instant::now();
         if !arcade_specialist
             && !paused_here
@@ -13432,6 +13671,7 @@ fn scan_and_persist_folders_transaction(
                 &folder.path,
                 &fingerprint_refs,
                 &mut whdload_catalogues,
+                &not_walked,
             )
         {
             info!(
@@ -13455,18 +13695,30 @@ fn scan_and_persist_folders_transaction(
             ingestion_evidence = report.archive_evidence.clone();
             ingestion_stats.merge(&report.stats);
             ingestion_skip_reasons.merge(&report.skip_reasons);
+            let mut detail_fingerprint = report.detail_fingerprint.clone();
+            for kept in &settled_areas.kept {
+                ingestion_stats.merge(&kept.view.stats);
+                ingestion_skip_reasons.merge(&kept.view.skip_reasons);
+                for (platform, games) in &kept.view.platforms {
+                    *ingestion_platform_counts
+                        .entry(platform.clone())
+                        .or_insert(0) += games;
+                }
+                detail_fingerprint += &kept.sign;
+            }
             let detail_write_started = std::time::Instant::now();
-            let details_reused = database.reuse_discovery_details(
-                scan_run_id,
-                folder.id,
-                &report.detail_fingerprint,
-            )?;
+            let details_reused =
+                database.reuse_discovery_details(scan_run_id, folder.id, &detail_fingerprint)?;
+            details_run = Some((!details_reused).then_some(scan_run_id));
             if !details_reused {
                 database.set_discovery_details_fingerprint(
                     scan_run_id,
                     folder.id,
-                    &report.detail_fingerprint,
+                    &detail_fingerprint,
                 )?;
+                for kept in &settled_areas.kept {
+                    database.keep_discovery_details(scan_run_id, &kept.details)?;
+                }
             }
             for item in &report.items {
                 crate::exit_hold::progress();
@@ -13566,6 +13818,11 @@ fn scan_and_persist_folders_transaction(
             scummvm_report.detector_available = true;
             let cache_path = scummvm_discovery_cache_path(database.path());
             let mut cache = load_scummvm_discovery_cache(&cache_path);
+            cache.retain(|searched, _| {
+                let searched = Path::new(searched);
+                !asked_again(searched)
+                    && !read_again.iter().any(|asked| asked.starts_with(searched))
+            });
             let catalogued_games = catalogued_scummvm_game_folders(database, &folder.path);
             // A pack that is not connected (its mount is gone) leaves its
             // games unavailable: never called missing, never searched for.
@@ -13632,15 +13889,17 @@ fn scan_and_persist_folders_transaction(
                 );
                 let cache_key = detection_root.display().to_string();
                 let started = std::time::Instant::now();
-                match crate::scummvm_detection::discover_scummvm_game_directories_cached(
+                match crate::scummvm_detection::discover_scummvm_game_directories_kept(
                     &detection_root,
                     &executable,
                     cache.get(&cache_key),
+                    &archive_mounts,
                 ) {
                     Ok((found, entry)) => {
                         let hit = entry
                             .as_ref()
-                            .is_some_and(|e| cache.get(&cache_key) == Some(e));
+                            .zip(cache.get(&cache_key))
+                            .is_some_and(|(now, before)| now.same_run(before));
                         if hit {
                             scummvm_report.cache_hits += 1;
                         } else {
@@ -14052,7 +14311,13 @@ fn scan_and_persist_folders_transaction(
         let persisted = match identities_recorded {
             Err(error) => Err(error),
             Ok(()) if fully_reused => database
-                .reconcile_fully_reused_source(scan_run_id, folder, &archives, control.cancel)?
+                .reconcile_fully_reused_source(
+                    scan_run_id,
+                    folder,
+                    &archives,
+                    &settled_areas.kept_rows,
+                    control.cancel,
+                )?
                 .map(Ok)
                 .unwrap_or_else(|| {
                     persist_one_folder(
@@ -14085,6 +14350,44 @@ fn scan_and_persist_folders_transaction(
                 ),
             ),
         };
+        // Once the games are saved: what each mount looks like now, so that the
+        // next scan enters only what changes from here on. Kept once the scan
+        // is committed.
+        let mut looks_now = mount_looks::Looks::new();
+        let kept_games: i64 = settled_areas.kept.iter().map(|kept| kept.games).sum();
+        let persisted = persisted.and_then(|mut result| {
+            result.archives_seen += kept_games;
+            result.archives_unchanged += kept_games;
+            if let Some(details_run) = details_run
+                && !paused_here
+                && let Some(root) = crate::catalogue_health::BoundRoot::open(&folder.path)
+            {
+                let unsettled: Vec<PathBuf> = folder_changed
+                    .iter()
+                    .cloned()
+                    .chain(
+                        archives
+                            .iter()
+                            .filter(|archive| !archive.identity.inspection_problems.is_empty())
+                            .map(|archive| archive.path.clone()),
+                    )
+                    .collect();
+                looks_now = nested_scan::looks_after(
+                    database,
+                    folder.id,
+                    &root,
+                    (&area_plans, &settled_areas),
+                    &nested_scan::Saved {
+                        how: &how,
+                        found: &archives,
+                        unsettled: &unsettled,
+                        details_run,
+                        scan_run_id,
+                    },
+                )?;
+            }
+            Ok(result)
+        });
         let persisted = persisted.and_then(|result| {
             if crate::catalogue_health::source_root_identity(&folder.path) != covered.root_identity
                 || !settled_areas.owners_current()
@@ -14138,7 +14441,7 @@ fn scan_and_persist_folders_transaction(
                         folder.id,
                         SourceScanStatus::Success,
                         None,
-                        Some(archives.len().saturating_sub(set_aside) as i64),
+                        Some(archives.len().saturating_sub(set_aside) as i64 + kept_games),
                     )?;
                 } else {
                     let message = folder_errors
@@ -14155,6 +14458,7 @@ fn scan_and_persist_folders_transaction(
                     )?;
                 }
                 database.commit_folder_refresh()?;
+                mount_looks.append(&mut looks_now);
                 database.remember_linked_storage(
                     &folder.path,
                     archives.iter().map(|archive| archive.path.as_path()),
@@ -14658,6 +14962,7 @@ fn persist_one_folder(
     // list: nothing is marked missing from this partial view.
     let complete = complete && changed_during_scan.is_empty();
     if complete {
+        seen_archive_ids.extend_from_slice(&areas.kept_rows);
         counts.archives_missing = database.mark_unseen_archives_missing(
             scan_run_id,
             folder.id,
@@ -22344,6 +22649,7 @@ echo "$out"
             output: "table".into(),
             checked_unix: 0,
             confirmed: Vec::new(),
+            behind: None,
         };
         let mut cache = std::collections::BTreeMap::new();
         cache.insert("/a".to_string(), entry("ka"));

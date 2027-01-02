@@ -1421,6 +1421,44 @@ pub struct DiscoveryCacheEntry {
     /// the detector confirmed is ever stored; absent in older sidecars.
     #[serde(default)]
     pub confirmed: Vec<(PathBuf, ScummVmDetectedGame)>,
+    /// For a folder inside an archive mount, or with archive mounts in it: the
+    /// archives behind it and this ScummVM. While that is the same, `key`
+    /// holds and the mounted folder is not listed for it. Absent in older
+    /// sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<BehindKey>,
+}
+
+/// See [`DiscoveryCacheEntry::behind`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BehindKey {
+    key: String,
+    instance: String,
+    started: Option<i64>,
+    changed: i64,
+}
+
+impl BehindKey {
+    /// Whether the folder shows now what it showed at `before`: the same
+    /// archives, and after a restart none that was replaced while the earlier
+    /// mount ran.
+    fn shows_what_it_did(&self, before: &Self) -> bool {
+        self.key == before.key
+            && (self.instance == before.instance
+                || !crate::dat::archive_mounts::may_show_more_after_restart(
+                    before.changed,
+                    before.started,
+                ))
+    }
+}
+
+impl DiscoveryCacheEntry {
+    /// Whether both are the answer of one run of ScummVM.
+    pub(crate) fn same_run(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.output == other.output
+            && self.checked_unix == other.checked_unix
+    }
 }
 
 /// How long a cached run that found games may be reused.
@@ -1558,9 +1596,27 @@ fn tree_signature(root: &Path) -> Option<String> {
 }
 
 fn discovery_cache_key(root: &Path, executable: &Path) -> Option<String> {
+    cache_key(root, executable, &tree_signature(root)?)
+}
+
+/// See [`DiscoveryCacheEntry::behind`].
+fn behind_key(
+    root: &Path,
+    executable: &Path,
+    mounts: &crate::dat::archive_mounts::ArchiveMounts,
+) -> Option<BehindKey> {
+    let behind = mounts.behind_folder(root)?;
+    Some(BehindKey {
+        key: cache_key(root, executable, &format!("behind {}", behind.sign))?,
+        instance: behind.instance,
+        started: behind.started,
+        changed: behind.changed,
+    })
+}
+
+fn cache_key(root: &Path, executable: &Path, signature: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
-    let signature = tree_signature(root)?;
     let version = scummvm_version(executable)?;
     let exe = fs::metadata(executable).ok()?;
     let mut hasher = Sha256::new();
@@ -1569,7 +1625,7 @@ fn discovery_cache_key(root: &Path, executable: &Path) -> Option<String> {
         &root.display().to_string(),
         &executable.display().to_string(),
         &version,
-        &signature,
+        signature,
     ] {
         hasher.update(part.as_bytes());
         hasher.update([0]);
@@ -1860,10 +1916,33 @@ pub fn discover_scummvm_game_directories_cached(
     executable: &Path,
     cached: Option<&DiscoveryCacheEntry>,
 ) -> Result<(ScummVmDiscovery, Option<DiscoveryCacheEntry>), ScummVmDetectionError> {
+    discover_scummvm_game_directories_kept(root, executable, cached, &Default::default())
+}
+
+/// [`discover_scummvm_game_directories_cached`] that also takes the saved
+/// answer, without listing the folder, for a folder in an archive mount whose
+/// archives are as they were.
+pub(crate) fn discover_scummvm_game_directories_kept(
+    root: &Path,
+    executable: &Path,
+    cached: Option<&DiscoveryCacheEntry>,
+    mounts: &crate::dat::archive_mounts::ArchiveMounts,
+) -> Result<(ScummVmDiscovery, Option<DiscoveryCacheEntry>), ScummVmDetectionError> {
     let root = root
         .canonicalize()
         .map_err(|error| ScummVmDetectionError::InvalidRoot(error.to_string()))?;
-    let key = discovery_cache_key(&root, executable);
+    let behind = behind_key(&root, executable, mounts);
+    let key = match cached {
+        Some(entry)
+            if behind
+                .as_ref()
+                .zip(entry.behind.as_ref())
+                .is_some_and(|(now, before)| now.shows_what_it_did(before)) =>
+        {
+            Some(entry.key.clone())
+        }
+        _ => discovery_cache_key(&root, executable),
+    };
     // A cached run is reused only while all of this holds: the key (tree
     // signature, ScummVM version and executable, root) matches, the entry is
     // young enough, and every fresh per-folder check still agrees with it. Any
@@ -1883,7 +1962,11 @@ pub fn discover_scummvm_game_directories_cached(
         && found.unreadable.is_empty()
         && entry_is_young_enough(entry, !found.games.is_empty(), unix_now())
     {
-        return Ok((found, Some(entry.clone())));
+        let entry = DiscoveryCacheEntry {
+            behind,
+            ..entry.clone()
+        };
+        return Ok((found, Some(entry)));
     }
     let text = {
         let _progress = ProgressGuard::start(&root);
@@ -1914,6 +1997,7 @@ pub fn discover_scummvm_game_directories_cached(
         output: text,
         checked_unix: unix_now(),
         confirmed,
+        behind,
     });
     Ok((discovery, entry))
 }
@@ -2599,6 +2683,92 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
         assert!(parse_detection_output_for(single.as_bytes(), Some(&root.join("lsl"))).is_err());
     }
 
+    /// A game folder in an archive mount is neither listed nor searched again
+    /// while its archive is as it was; a changed archive and a restarted mount
+    /// are looked at.
+    #[cfg(unix)]
+    #[test]
+    fn a_mounted_game_is_looked_at_again_only_when_its_archive_or_mount_changed() {
+        use crate::catalogue_health::test_mounts::{simulate_archive, simulate_archive_since};
+        use crate::dat::archive_mounts::ArchiveMounts;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (archives, view) = (base.join("archives"), base.join("view"));
+        let game = view.join("Queen.zip");
+        fs::create_dir_all(&archives).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(archives.join("Queen.zip"), b"archive").unwrap();
+        fs::write(archives.join("Other.zip"), b"archive").unwrap();
+        fs::write(game.join("queen.1c"), b"x").unwrap();
+        let runs = base.join("runs");
+        let exe = base.join("scummvm");
+        fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --path=*) p=\"${{a#--path=}}\";; --version) echo 'ScummVM 2.8.0 (test)'; exit 0;; --recursive) echo run >> '{}';; esac; done\n\
+                 printf '%-30s %-58s %s\\n' GameID Description 'Full Path'\n\
+                 printf '%-30s %-58s %s\\n' ------------------------------ ---------------------------------------------------------- ---------\n\
+                 printf '%-30s %-58s %s\\n' queen:queen 'Flight of the Amazon Queen (CD/DOS/English)' \"$p\"\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let count = || {
+            fs::read_to_string(&runs)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let look = |cached: Option<&DiscoveryCacheEntry>| {
+            let (found, entry) = discover_scummvm_game_directories_kept(
+                &game,
+                &exe,
+                cached,
+                &ArchiveMounts::for_scan(),
+            )
+            .unwrap();
+            assert_eq!(found.games.len(), 1);
+            entry.unwrap()
+        };
+        simulate_archive(&view, &archives, 1);
+        // An answer saved by an earlier version is kept, and learns what is
+        // behind the folder.
+        let first = look(None);
+        let older = DiscoveryCacheEntry {
+            behind: None,
+            ..first.clone()
+        };
+        assert_eq!(look(Some(&older)), first);
+        assert_eq!(count(), 1);
+        // The folder itself would say "changed": it is not listed at all. Nor
+        // does another archive of the collection matter.
+        fs::write(game.join("new file"), b"x").unwrap();
+        fs::write(archives.join("Other.zip"), b"another archive").unwrap();
+        assert_eq!(look(Some(&first)), first);
+        assert_eq!(count(), 1, "not searched again");
+        // A restart alone changes nothing: not listed either.
+        simulate_archive_since(&view, &archives, 2, 1);
+        let again = look(Some(&first));
+        assert_eq!(count(), 1);
+        assert_ne!(again.behind, first.behind);
+        // That mount was older than its archive: one replaced under it shows
+        // its new contents after the next restart. Listed, and it has changed.
+        simulate_archive_since(&view, &archives, 3, 1);
+        let again = look(Some(&again));
+        assert_eq!(count(), 2);
+        // The same again with the same contents: listed, not searched.
+        simulate_archive(&view, &archives, 4);
+        look(Some(&again));
+        assert_eq!(count(), 2);
+        // Its own archive changed, and so did what it shows.
+        fs::write(archives.join("Queen.zip"), b"a newer archive").unwrap();
+        fs::write(game.join("newer file"), b"x").unwrap();
+        look(Some(&again));
+        assert_eq!(count(), 3);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_single_check_matches_scummvms_normalised_spelling_of_the_folder() {
@@ -3118,6 +3288,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
             output: NO_GAMES.into(),
             checked_unix: now - age,
             confirmed: Vec::new(),
+            behind: None,
         };
         // Within 24 hours the (untrusted, unverifiable) empty result is reused.
         let (young, _) =

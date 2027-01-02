@@ -7,7 +7,7 @@
 //! not network storage, and background identification may read them in its
 //! small bounded batches. Any other FUSE or network mount stays out: its
 //! cost and reliability are unknown, so only a person includes it.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -89,8 +89,13 @@ struct ArchiveMount {
     /// The archives it serves, from the same command line; empty when they
     /// cannot be told.
     sources: Vec<PathBuf>,
+    /// The options it was mounted with, passwords left out; `None` when the
+    /// mounting program is not seen, or can write or rename what it shows.
+    options: Option<Vec<String>>,
     /// Whether the mount answered a quick look; `None` until probed.
     responsive: Option<bool>,
+    /// Unix seconds when its program started; `None` when that is not seen.
+    started: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,6 +115,186 @@ pub struct MountedOrigin {
     pub member: Option<PathBuf>,
 }
 
+/// What is behind a mount, or behind one folder in it (see
+/// [`ArchiveMounts::behind`] and [`ArchiveMounts::behind_folder`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Behind {
+    /// The archives and the options.
+    pub(crate) sign: String,
+    /// The options alone.
+    pub(crate) options: String,
+    /// The mount instance, and those it reads through.
+    pub(crate) instance: String,
+    /// When the earliest of them started; `None` when that is not seen.
+    pub(crate) started: Option<i64>,
+    /// When the latest of the files and folders behind it last changed.
+    pub(crate) changed: i64,
+    /// Each archive behind it, by the path in the mount that it shows
+    /// something at. Empty for one folder.
+    pub(crate) parts: BTreeMap<String, Part>,
+    /// The other files behind it.
+    pub(crate) rest: Part,
+}
+
+/// One archive (or the other files) behind a mount.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub(crate) sign: String,
+    pub(crate) changed: i64,
+}
+
+/// An archive changed this shortly before its mount started may have been
+/// read before the change: reading a large collection takes a program a while.
+const MOUNTING_TAKES_AT_MOST: i64 = 24 * 3600;
+
+/// Whether an archive last changed at `changed` may show something else after
+/// a restart than it did in the mount that `started` then: an archive replaced
+/// under a running mount shows its new contents only when mounted again.
+pub(crate) fn may_show_more_after_restart(changed: i64, started: Option<i64>) -> bool {
+    started.is_none_or(|started| changed.saturating_add(MOUNTING_TAKES_AT_MOST) >= started)
+}
+
+/// At most this many files behind one mount are looked at.
+const MAX_SIGNED_FILES: usize = 200_000;
+/// With more archives than this behind one mount they are not told apart.
+const MAX_PARTS: usize = 20_000;
+
+/// The names of files that a mount may show as a folder.
+fn is_archive_name(path: &Path) -> bool {
+    const ENDINGS: &[&str] = &[
+        "zip", "7z", "rar", "tar", "tgz", "tbz", "tbz2", "txz", "tzst", "gz", "bz2", "xz", "zst",
+        "lz4", "lha", "lzh", "cab", "iso",
+    ];
+    path.extension()
+        .and_then(|ending| ending.to_str())
+        .is_some_and(|ending| {
+            ENDINGS
+                .iter()
+                .any(|known| ending.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Whether `path` is one volume of an archive in several files: a change in it
+/// changes what the first one shows.
+fn is_a_volume(path: &Path) -> bool {
+    let (Some(stem), Some(ending)) = (
+        path.file_stem().and_then(|stem| stem.to_str()),
+        path.extension().and_then(|ending| ending.to_str()),
+    ) else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let ending = ending.to_ascii_lowercase();
+    let stem = stem.to_ascii_lowercase();
+    (ending.len() == 3 && digits(ending.trim_start_matches(['r', 'z'])))
+        || (ending == "rar" && stem.rsplit_once(".part").is_some_and(|(_, n)| digits(n)))
+}
+
+/// A file or folder behind a mount.
+struct Shown {
+    /// Where the mount shows it.
+    at: PathBuf,
+    is_dir: bool,
+    /// Its own path, size, times and number.
+    sign: Vec<u8>,
+    changed: i64,
+}
+
+/// Collects what [`ArchiveMounts::behind`] compares.
+#[derive(Default)]
+struct Sign {
+    hasher: sha2::Sha256,
+    changed: i64,
+}
+
+impl Sign {
+    fn part(&mut self, bytes: &[u8]) {
+        use sha2::Digest;
+        self.hasher.update((bytes.len() as u64).to_le_bytes());
+        self.hasher.update(bytes);
+    }
+
+    fn options(&mut self, mount: &ArchiveMount) -> Option<()> {
+        use std::os::unix::ffi::OsStrExt;
+        self.part(mount.point.as_os_str().as_bytes());
+        for option in mount.options.as_ref()? {
+            self.part(option.as_bytes());
+        }
+        Some(())
+    }
+
+    fn shown(&mut self, shown: &Shown) {
+        self.part(&shown.sign);
+        self.changed = self.changed.max(shown.changed);
+    }
+
+    fn finish(self) -> Part {
+        use sha2::Digest;
+        Part {
+            sign: self
+                .hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+            changed: self.changed,
+        }
+    }
+}
+
+/// `root` and everything beneath it, shown at `at` and beneath. Only names,
+/// sizes and times are read. `None` when any of it cannot be, or is on
+/// another filesystem, or there is too much of it.
+fn tree(root: &Path, at: &Path, found: &mut Vec<Shown>) -> Option<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let device = std::fs::metadata(root).ok()?.dev();
+    let mut pending = vec![(root.to_path_buf(), at.to_path_buf())];
+    while let Some((path, at)) = pending.pop() {
+        if found.len() >= MAX_SIGNED_FILES {
+            return None;
+        }
+        let own = std::fs::symlink_metadata(&path).ok()?;
+        let real = std::fs::metadata(&path).ok()?;
+        if real.dev() != device || (own.is_symlink() && real.is_dir() && path != root) {
+            return None;
+        }
+        let mut sign = path.as_os_str().as_bytes().to_vec();
+        for value in [
+            i64::from(real.mode()),
+            real.len() as i64,
+            real.mtime(),
+            real.mtime_nsec(),
+            real.ctime(),
+            real.ctime_nsec(),
+            real.ino() as i64,
+        ] {
+            sign.extend(value.to_le_bytes());
+        }
+        if real.is_dir() {
+            let mut names = std::fs::read_dir(&path)
+                .ok()?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            names.sort();
+            pending.extend(
+                names
+                    .into_iter()
+                    .map(|name| (path.join(&name), at.join(&name))),
+            );
+        }
+        found.push(Shown {
+            at,
+            is_dir: real.is_dir(),
+            sign,
+            // A link moved to another file changes itself, not the file.
+            changed: real.ctime().max(own.ctime()),
+        });
+    }
+    Some(())
+}
+
 /// Mounts of mounts followed at most (an archive view shown by another).
 const MAX_MOUNTS_DEEP: usize = 4;
 
@@ -122,10 +307,23 @@ impl ArchiveMounts {
     /// The archive mounts of this system now (`/proc/self/mountinfo`), and the
     /// archives each serves (from the mounting programs' command lines).
     pub fn load() -> Self {
-        let processes = running_command_lines();
-        std::fs::read_to_string("/proc/self/mountinfo")
-            .map(|text| Self::parse_with(&text, &processes))
-            .unwrap_or_default()
+        let (processes, starts): (Vec<_>, Vec<_>) = running_command_lines().into_iter().unzip();
+        let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+            return Self::default();
+        };
+        let mut this = Self::parse_with(&text, &processes);
+        for mount in &mut this.mounts {
+            // Of two programs for one place, the earlier start: it makes
+            // more archives count as "changed since", never fewer.
+            mount.started = processes
+                .iter()
+                .zip(&starts)
+                .filter(|(args, _)| mounts_at(args, &mount.point))
+                .map(|(_, start)| *start)
+                .min()
+                .flatten();
+        }
+        this
     }
 
     /// Parses mountinfo with no process information: no mount counts as
@@ -161,8 +359,10 @@ impl ArchiveMounts {
                 local_backing: false,
                 through: Vec::new(),
                 sources: archives_served(&point, processes),
+                options: mounted_with(&point, processes),
                 point,
                 responsive: None,
+                started: None,
             })
             .collect();
         let mut this = Self { mounts, all };
@@ -381,6 +581,289 @@ impl ArchiveMounts {
         }
     }
 
+    /// The mounts for one scan, each looked at once (see [`Self::probe`]).
+    pub(crate) fn for_scan() -> Self {
+        #[cfg(test)]
+        if let Some((table, processes)) = crate::catalogue_health::test_mounts::table() {
+            let mut mounts = Self::parse_with(&table, &processes);
+            for mount in &mut mounts.mounts {
+                mount.started = crate::catalogue_health::test_mounts::started(&mount.point);
+            }
+            mounts.probe(Duration::from_secs(5));
+            return mounts;
+        }
+        let mut mounts = Self::load();
+        mounts.probe(Duration::from_secs(5));
+        mounts
+    }
+
+    /// The places of the archive mounts beneath `folder`.
+    pub(crate) fn points_beneath<'a>(
+        &'a self,
+        folder: &'a Path,
+    ) -> impl Iterator<Item = &'a Path> + 'a {
+        self.mounts
+            .iter()
+            .map(|mount| mount.point.as_path())
+            .filter(move |point| *point != folder && point.starts_with(folder))
+    }
+
+    /// How everything the mount at `point` shows looks from behind: every
+    /// archive file it serves (name, size, times), its options, and which
+    /// mount instance it is. Two equal answers mean that the mount shows what
+    /// it showed then; nothing in the mount is listed or opened for it.
+    ///
+    /// `None`, which is never "unchanged", when that cannot be said: the
+    /// mount does not answer, its archives cannot be told or are not on local
+    /// disks, or something else is mounted inside it.
+    pub(crate) fn behind(&self, point: &Path) -> Option<Behind> {
+        let mut here = self
+            .mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, mount)| mount.point == point);
+        let (index, mount) = here.next()?;
+        if here.next().is_some()
+            || !mount.local_backing
+            || !self.answers_all_the_way(mount)
+            || self
+                .all
+                .iter()
+                .any(|(other, _)| other != point && other.starts_with(point))
+        {
+            return None;
+        }
+        let mut found = Vec::new();
+        self.shown_in(index, 0, &mut found)?;
+        found.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.sign.cmp(&b.sign)));
+        let mut parts: BTreeMap<String, Sign> = BTreeMap::new();
+        for shown in &found {
+            if !shown.is_dir
+                && is_archive_name(&shown.at)
+                && let Some(at) = shown.at.to_str()
+            {
+                parts.entry(at.to_string()).or_default().shown(shown);
+            }
+        }
+        // An archive that shows something where a folder of others is: they
+        // cannot be told apart by place.
+        let nested = parts.keys().any(|key| {
+            Path::new(key).ancestors().skip(1).any(|above| {
+                above
+                    .to_str()
+                    .is_some_and(|above| parts.contains_key(above))
+            })
+        });
+        let volumes = found
+            .iter()
+            .any(|shown| !shown.is_dir && is_a_volume(&shown.at));
+        if nested || volumes || parts.len() > MAX_PARTS {
+            parts.clear();
+        }
+        let (mut whole, mut rest) = (Sign::default(), Sign::default());
+        for shown in &found {
+            whole.shown(shown);
+            let a_part = shown.at.to_str().is_some_and(|at| parts.contains_key(at));
+            if !shown.is_dir && !a_part {
+                rest.shown(shown);
+            }
+        }
+        let mut behind = self.signed(index, whole)?;
+        behind.parts = parts
+            .into_iter()
+            .map(|(at, sign)| (at, sign.finish()))
+            .collect();
+        behind.rest = rest.finish();
+        Some(behind)
+    }
+
+    /// Everything on disk that the mount at `index` shows, and where.
+    fn shown_in(&self, index: usize, deep: usize, found: &mut Vec<Shown>) -> Option<()> {
+        if deep >= MAX_MOUNTS_DEEP {
+            return None;
+        }
+        for source in &self.mounts[index].sources {
+            let Some((inner, mount)) = self.innermost(source) else {
+                tree(source, Path::new(""), found)?;
+                continue;
+            };
+            // It shows a part of another mount, or all of it.
+            let from = source.strip_prefix(&mount.point).ok()?;
+            let mut all = Vec::new();
+            self.shown_in(inner, deep + 1, &mut all)?;
+            for shown in all {
+                if let Ok(at) = shown.at.strip_prefix(from) {
+                    found.push(Shown {
+                        at: at.to_path_buf(),
+                        ..shown
+                    });
+                } else if !shown.is_dir && from.starts_with(&shown.at) {
+                    // The archive that holds the part it shows.
+                    found.push(Shown {
+                        at: PathBuf::new(),
+                        ..shown
+                    });
+                }
+            }
+            if found.len() >= MAX_SIGNED_FILES {
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// [`Self::behind`] for one `folder` inside a mount (only the archives
+    /// that show something there), or for a folder on a local disk that has
+    /// archive mounts in it: its own files, and what is behind each mount.
+    pub(crate) fn behind_folder(&self, folder: &Path) -> Option<Behind> {
+        let Some((index, mount)) = self.innermost(folder) else {
+            return self.around(folder);
+        };
+        if !mount.local_backing || !self.answers_all_the_way(mount) {
+            return None;
+        }
+        let mut files = Vec::new();
+        self.shown_by(folder, 0, &mut files)?;
+        if files.is_empty() {
+            return None;
+        }
+        let mut found = Vec::new();
+        for file in files {
+            tree(&file, Path::new(""), &mut found)?;
+        }
+        let mut sign = Sign::default();
+        for shown in &found {
+            sign.shown(shown);
+        }
+        self.signed(index, sign)
+    }
+
+    fn around(&self, folder: &Path) -> Option<Behind> {
+        let points: Vec<&Path> = self.points_beneath(folder).collect();
+        if points.is_empty() || !self.on_local_disk(folder) {
+            return None;
+        }
+        let (mut sign, mut options) = (Sign::default(), Sign::default());
+        let (mut instance, mut started) = (Vec::new(), Some(i64::MAX));
+        for point in &points {
+            let behind = self.behind(point)?;
+            sign.part(behind.sign.as_bytes());
+            sign.changed = sign.changed.max(behind.changed);
+            options.part(behind.options.as_bytes());
+            instance.push(behind.instance);
+            started = started.zip(behind.started).map(|(a, b)| a.min(b));
+        }
+        let mut pending = vec![folder.to_path_buf()];
+        let mut found = Vec::new();
+        while let Some(path) = pending.pop() {
+            let mut names = std::fs::read_dir(&path)
+                .ok()?
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            names.sort_by_key(std::fs::DirEntry::file_name);
+            for entry in names {
+                let path = entry.path();
+                // Judged by the mount table before it is touched.
+                if points.contains(&path.as_path()) {
+                    continue;
+                }
+                if self.all.iter().any(|(point, _)| *point == path) {
+                    return None;
+                }
+                let kind = entry.file_type().ok()?;
+                // A folder link may lead anywhere: not told from here.
+                if kind.is_symlink() && std::fs::metadata(&path).ok()?.is_dir() {
+                    return None;
+                }
+                if kind.is_dir() && points.iter().any(|point| point.starts_with(&path)) {
+                    pending.push(path);
+                } else {
+                    tree(&path, Path::new(""), &mut found)?;
+                }
+            }
+        }
+        for shown in &found {
+            sign.shown(shown);
+        }
+        let all = sign.finish();
+        Some(Behind {
+            sign: all.sign,
+            options: options.finish().sign,
+            instance: instance.join(" "),
+            started,
+            changed: all.changed,
+            parts: BTreeMap::new(),
+            rest: Part::default(),
+        })
+    }
+
+    fn signed(&self, index: usize, mut sign: Sign) -> Option<Behind> {
+        let mut options = Sign::default();
+        let mut instance = vec![crate::cheat_finder::running_guard::boot_id()?];
+        let mut started = Some(i64::MAX);
+        for index in std::iter::once(&index).chain(&self.mounts[index].through) {
+            let mount = &self.mounts[*index];
+            sign.options(mount)?;
+            options.options(mount)?;
+            let here = crate::catalogue_health::directory_mount(&mount.point);
+            instance.push(here.ok()?.mount_id.to_string());
+            started = started.zip(mount.started).map(|(a, b)| a.min(b));
+        }
+        let all = sign.finish();
+        Some(Behind {
+            sign: all.sign,
+            options: options.finish().sign,
+            instance: instance.join(" "),
+            started,
+            changed: all.changed,
+            parts: BTreeMap::new(),
+            rest: Part::default(),
+        })
+    }
+
+    fn innermost(&self, path: &Path) -> Option<(usize, &ArchiveMount)> {
+        self.mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, mount)| path.starts_with(&mount.point))
+            .max_by_key(|(_, mount)| mount.point.as_os_str().len())
+    }
+
+    /// Every file or folder on disk that shows something at `path`.
+    fn shown_by(&self, path: &Path, deep: usize, found: &mut Vec<PathBuf>) -> Option<()> {
+        if deep >= MAX_MOUNTS_DEEP {
+            return None;
+        }
+        let (_, mount) = self.innermost(path)?;
+        let inside = path.strip_prefix(&mount.point).ok()?;
+        for source in &mount.sources {
+            if self.covers(source) {
+                self.shown_by(&source.join(inside), deep + 1, found)?;
+                continue;
+            }
+            let mut file = source.clone();
+            let mut rest = inside.components();
+            loop {
+                match std::fs::metadata(&file) {
+                    Ok(kind) if kind.is_dir() => match rest.next() {
+                        Some(part) => file.push(part),
+                        None => {
+                            found.push(file);
+                            break;
+                        }
+                    },
+                    Ok(_) => {
+                        found.push(file);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) => return None,
+                }
+            }
+        }
+        Some(())
+    }
+
     /// [`Self::kind`] of the storage `path` really leads to. Links are
     /// followed one part at a time, and every part is judged by the mount
     /// table before it is looked at: nothing on a network, behind FUSE or on
@@ -493,8 +976,29 @@ impl ArchiveMounts {
     }
 }
 
-/// Command lines of the processes this user can read, as argument lists.
-fn running_command_lines() -> Vec<Vec<String>> {
+/// Whether `args` started the program that made the mount at `point`.
+fn mounts_at(args: &[String], point: &Path) -> bool {
+    args.last().is_some_and(|last| Path::new(last) == point) && program_at(args).is_some()
+}
+
+/// When a process started, in Unix seconds, from its `stat` line.
+fn start_of(stat: &str, booted: i64, ticks: i64) -> Option<i64> {
+    // The name in brackets may hold spaces; the start is field 22.
+    let (_, after) = stat.rsplit_once(')')?;
+    let since_boot: i64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    Some(booted + since_boot / ticks.max(1))
+}
+
+/// Command lines of the processes this user can read, as argument lists, each
+/// with its start.
+fn running_command_lines() -> Vec<(Vec<String>, Option<i64>)> {
+    let booted = std::fs::read_to_string("/proc/stat").ok().and_then(|text| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("btime "))
+            .and_then(|at| at.trim().parse::<i64>().ok())
+    });
+    // SAFETY: a plain query of a system constant.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -507,16 +1011,81 @@ fn running_command_lines() -> Vec<Vec<String>> {
                 .bytes()
                 .all(|b| b.is_ascii_digit())
         })
-        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
-        .filter(|bytes| !bytes.is_empty())
-        .map(|bytes| {
-            bytes
+        .filter_map(|entry| {
+            let bytes = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let args: Vec<String> = bytes
                 .split(|b| *b == 0)
                 .filter(|part| !part.is_empty())
                 .map(|part| String::from_utf8_lossy(part).into_owned())
-                .collect()
+                .collect();
+            let start = || {
+                let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                start_of(&stat, booted?, ticks)
+            };
+            (!args.is_empty()).then(|| {
+                let start = start();
+                (args, start)
+            })
         })
         .collect()
+}
+
+/// The options of `ratarmount` whose value may be a path, which is none of the
+/// archives it shows.
+const TAKES_A_VALUE: [&str; 12] = [
+    "-o",
+    "--fuse",
+    "--index-file",
+    "--index-folders",
+    "-w",
+    "--write-overlay",
+    "--log-file",
+    "--password-file",
+    "--transform",
+    "--transform-recursive-mount-point",
+    "-p",
+    "--prefix",
+];
+
+/// Where `ratarmount` stands in a command line that runs it: as the program
+/// itself, or as what a Python runs, its script or its module. That is told
+/// by how a Python reads its own command line, never by counting words.
+fn program_at(args: &[String]) -> Option<usize> {
+    let name = |at: usize| args.get(at).and_then(|arg: &String| arg.rsplit('/').next());
+    let program = name(0)?;
+    if program == "ratarmount" {
+        return Some(0);
+    }
+    if !program.starts_with("python") && !program.starts_with("pypy") {
+        return None;
+    }
+    let mut at = 1;
+    while let Some(switch) = args.get(at).filter(|arg| arg.starts_with('-')) {
+        if switch == "--check-hash-based-pycs" {
+            at += 2;
+            continue;
+        }
+        at += 1;
+        let Some(letters) = switch.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+            continue;
+        };
+        // Letters may stand together ("-Im"). The first of these four takes
+        // the rest of the word, or the next word when nothing is left.
+        let Some(takes) = letters.find(['m', 'c', 'W', 'X']) else {
+            continue;
+        };
+        let rest = &letters[takes + 1..];
+        match letters.as_bytes()[takes] {
+            b'm' if rest.is_empty() => {
+                return (args.get(at)? == "ratarmount").then_some(at);
+            }
+            b'm' => return (rest == "ratarmount").then_some(at - 1),
+            b'c' => return None,
+            _ if rest.is_empty() => at += 1,
+            _ => {}
+        }
+    }
+    (name(at) == Some("ratarmount")).then_some(at)
 }
 
 /// The archives `point` serves, from the command line of the program that
@@ -525,12 +1094,7 @@ fn running_command_lines() -> Vec<Vec<String>> {
 /// value (`-o allow_other`) is skipped. Empty when no such program is seen.
 fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
     for args in processes {
-        let (Some(last), Some(at)) = (
-            args.last(),
-            args.iter()
-                .take(3)
-                .position(|a| a.rsplit('/').next() == Some("ratarmount")),
-        ) else {
+        let (Some(last), Some(at)) = (args.last(), program_at(args)) else {
             continue;
         };
         if Path::new(last) != point {
@@ -541,7 +1105,7 @@ fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
         for arg in &args[at + 1..args.len() - 1] {
             if skip_value {
                 skip_value = false;
-            } else if arg == "-o" || arg == "--fuse" {
+            } else if TAKES_A_VALUE.contains(&arg.as_str()) {
                 skip_value = true;
             } else if arg.starts_with('/') {
                 sources.push(PathBuf::from(arg));
@@ -550,6 +1114,32 @@ fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
         return sources;
     }
     Vec::new()
+}
+
+/// The options `point` was mounted with (see `ArchiveMount::options`).
+fn mounted_with(point: &Path, processes: &[Vec<String>]) -> Option<Vec<String>> {
+    let args = processes.iter().find(|args| mounts_at(args, point))?;
+    let mut kept = Vec::new();
+    let mut skip_value = false;
+    // How its Python was started, and where it keeps its indexes and its log,
+    // change nothing about what it shows.
+    for arg in &args[program_at(args)? + 1..] {
+        if std::mem::take(&mut skip_value) {
+            continue;
+        }
+        if arg.starts_with("--password")
+            || arg == "-p"
+            || arg.starts_with("--index-f")
+            || arg.starts_with("--log-file")
+        {
+            skip_value = !arg.contains('=');
+        } else if arg == "-w" || arg.starts_with("--write-overlay") || arg.contains("strip") {
+            return None;
+        } else {
+            kept.push(arg.clone());
+        }
+    }
+    Some(kept)
 }
 
 fn responds(point: &Path, wait: Duration) -> bool {
@@ -642,6 +1232,48 @@ mod tests {
     const DISK: &str = "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n";
     fn fuse(point: &str) -> String {
         format!("77 36 0:50 / {point} rw - fuse FuseMount rw\n")
+    }
+
+    /// However its Python is started, the archives behind a mount are known;
+    /// a command that only has the name among its arguments is none.
+    #[test]
+    fn a_mount_is_known_however_ratarmount_was_started() {
+        let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let point = Path::new("/games/psx/mounted");
+        for program in [
+            "ratarmount",
+            "/usr/local/bin/ratarmount",
+            "/usr/bin/python3 /usr/local/bin/ratarmount",
+            "/opt/py/bin/python -I -m ratarmount",
+            "/opt/py/bin/python -I -E -s -m ratarmount",
+            "/opt/py/bin/python -I /opt/py/bin/ratarmount",
+            "/opt/py/bin/python3.14 -X utf8 -W ignore -B -I -m ratarmount",
+            "/opt/py/bin/python -Xutf8 -Wignore -Im ratarmount",
+            "python3 -mratarmount",
+        ] {
+            let line = format!(
+                "{program} -o allow_other --index-folders /var/index /games/a.zip /games/b.zip {}",
+                point.display()
+            );
+            assert_eq!(
+                archives_served(point, &[words(&line)]),
+                ["/games/a.zip", "/games/b.zip"].map(PathBuf::from),
+                "{program}"
+            );
+        }
+        for other in [
+            "/bin/cp -v /games/a.zip /opt/x /opt/ratarmount /games/psx/mounted",
+            "/bin/cp /opt/ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 /opt/tool.py /opt/ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -m tool ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -W ratarmount /opt/tool.py /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -c pass ratarmount /games/a.zip /games/psx/mounted",
+        ] {
+            assert!(
+                archives_served(point, &[words(other)]).is_empty(),
+                "{other}"
+            );
+        }
     }
 
     /// The shape of a real collection: a folder of archives shown by one
@@ -1016,6 +1648,32 @@ mod tests {
         assert_eq!(at("share/back/two.zip"), StorageKind::Network);
         assert_eq!(at("waiting/game.zip"), StorageKind::NotKnown);
         assert_eq!(at("ring-a/game.zip"), StorageKind::NotKnown);
+    }
+
+    #[test]
+    fn a_programs_start_is_read_past_any_name_it_has() {
+        let stat = "7 (a (b) c) S 1 7 7 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 1 0 12345 99 100";
+        assert_eq!(start_of(stat, 1_000, 100), Some(1_123));
+        assert_eq!(start_of("7 (cut) S 1", 1_000, 100), None);
+        // This very test run is seen, and it started in the past.
+        let own = running_command_lines()
+            .into_iter()
+            .filter_map(|(_, start)| start)
+            .max()
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(own > 0 && own <= now + 2, "{own} {now}");
+    }
+
+    #[test]
+    fn a_restart_matters_only_for_what_changed_since_the_mount_was_made() {
+        let day = MOUNTING_TAKES_AT_MOST;
+        assert!(!may_show_more_after_restart(0, Some(day + 1)));
+        assert!(may_show_more_after_restart(1, Some(day + 1)));
+        assert!(may_show_more_after_restart(0, None), "not known");
     }
 
     #[test]

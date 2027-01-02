@@ -59,6 +59,9 @@ pub(super) enum FolderAction {
     Load,
     /// Rescan these folders one after another, then read the list again.
     Rescan(Vec<PathBuf>),
+    /// Read these games, archives or folders again although nothing about them
+    /// changed, then read the list again.
+    ForceRescan(Vec<PathBuf>),
     /// Add `folder` as a game folder, scan it, then read the list again.
     Add(PathBuf),
     /// List what arrived in the game folders (see [`super::new_arrivals`]);
@@ -134,6 +137,16 @@ pub(super) fn run(action: &FolderAction) -> Result<LibraryFolders, String> {
                         .map_err(|error| error.to_string())
                 })?,
             ));
+        }
+        FolderAction::ForceRescan(paths) => {
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let mut untold = |_| {};
+            let summary = archivefs_core::read_again_controlled(
+                paths,
+                &mut archivefs_core::ScanControl::new(&never, &mut untold),
+            )
+            .map_err(|error| error.to_string())?;
+            report = Some((named(paths), RescanReport::from_summary(&summary, None)));
         }
         FolderAction::Add(folder) => {
             let added = archivefs_core::add_source_folder_default(folder)
@@ -238,7 +251,60 @@ fn counted_once(
     }
 }
 
+/// What a forced rescan is for, and what it leaves alone.
+const FORCE_RESCAN_NOTE: &str = "An ordinary scan skips what has not changed. Use this when a game is listed wrongly: it is read again although its file is the same. Game files, saves, artwork and names you chose stay as they are.";
+
+/// The forced rescan of one folder of games, or of one game or archive in it;
+/// returns what to read again.
+fn force_rescan_choice(ui: &mut egui::Ui, folder: &Path, can: bool) -> Option<PathBuf> {
+    ui.label(FORCE_RESCAN_NOTE);
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        let mut button = |text: &str| ui.add_enabled(can, egui::Button::new(text)).clicked();
+        let whole = button("This whole folder");
+        let game = button("One game\u{2026}");
+        let archive = button("One archive or folder\u{2026}");
+        let dialog = |title: &str, what: &str| {
+            crate::ui::picker::Dialog::new()
+                .set_title(title)
+                .set_directory(folder)
+                .of((what, folder))
+        };
+        chosen = whole
+            .then(|| folder.to_path_buf())
+            .or_else(|| {
+                dialog("Choose the game to read again", "force-rescan-game")
+                    .pick_file_if(ui.ctx(), game)
+            })
+            .or_else(|| {
+                // An archive of a mounted collection is a folder there.
+                dialog(
+                    "Choose the archive or folder to read again",
+                    "force-rescan-folder",
+                )
+                .pick_folder_if(ui.ctx(), archive)
+            });
+    });
+    chosen
+}
+
 impl App {
+    /// Reads one game of the library again, although its file is the same.
+    pub(super) fn force_rescan_game(&mut self, game: i64) {
+        let Some(path) = self
+            .library
+            .game(game)
+            .map(|game| game.archive.absolute_path.clone())
+        else {
+            return;
+        };
+        if self.library_scan_running() {
+            return;
+        }
+        self.go(Route::LibraryFolders);
+        self.start_library_folders(FolderAction::ForceRescan(vec![path]));
+    }
+
     /// Scans these game folders with the ordinary folder scan and shows the
     /// page that reports it. Does nothing while a scan is running.
     pub(super) fn rescan_folders(&mut self, folders: Vec<PathBuf>) {
@@ -304,6 +370,7 @@ impl App {
         let label = match &action {
             FolderAction::Load => "Reading your game folders".to_string(),
             FolderAction::Rescan(folders) => format!("Scanning {}", named(folders)),
+            FolderAction::ForceRescan(paths) => format!("Reading again {}", named(paths)),
             FolderAction::Arrivals { .. } => "Listing new games".to_string(),
             FolderAction::Add(folder) => format!("Adding and scanning {}", folder.display()),
             FolderAction::SetRole(folder, _) => {
@@ -560,6 +627,7 @@ impl App {
         }
         let mut choice = None;
         let mut check = None;
+        let mut force = None;
         let mut set_role = None;
         let mut role_choice = self.library_folders.role_choice.take();
         if page_kit::action_bar(ui, "Add New Folder", &[]) == Some(0) && !busy {
@@ -644,6 +712,15 @@ impl App {
             {
                 super::cleanup_folders_ui::open_for(ui.ctx(), Some(folder.path.clone()));
             }
+            if folder.check_needed.is_none() {
+                egui::CollapsingHeader::new("Force rescan")
+                    .id_salt(("force-rescan", index))
+                    .show(ui, |ui| {
+                        if let Some(path) = force_rescan_choice(ui, &folder.path, can) {
+                            force = Some(path);
+                        }
+                    });
+            }
             page_kit::advanced_section(ui, ("folder-details", index), |ui| {
                 ui.label(folder.path.display().to_string());
                 if let Some(problem) = &folder.last_scan_problem {
@@ -665,6 +742,9 @@ impl App {
             Some(None) => self.quick_target(QuickTarget::AddFolder),
             Some(Some(path)) => self.start_library_folders(FolderAction::Rescan(vec![path])),
             None => {}
+        }
+        if let Some(path) = force {
+            self.start_library_folders(FolderAction::ForceRescan(vec![path]));
         }
     }
 }
@@ -891,6 +971,65 @@ mod tests {
         let shown = text(&frame(&context, &mut app, [1280.0, 1600.0]));
         assert!(has(&shown, "Connected"));
         assert!(!has(&shown, crate::catalogue_health_ui::CHECK_FOLDER));
+    }
+
+    /// The owner's "Force rescan": for the whole folder, one game or one
+    /// archive, on the scanning page; a folder not reached offers none of it.
+    #[test]
+    fn a_forced_rescan_is_offered_for_the_folder_a_game_and_an_archive() {
+        use crate::gui_v2::tests::{frame, text};
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.router.current = Route::LibraryFolders;
+        app.library_folders.loaded = true;
+        app.library_folders.folders = vec![FolderOverview {
+            path: "/nowhere/games".into(),
+            enabled: true,
+            games: Some(3),
+            unidentified: 0,
+            reach: FolderReach::Available,
+            last_scan_at: None,
+            last_scan_problem: None,
+            check_needed: None,
+            role: SourceRole::Games,
+        }];
+        frame(&context, &mut app, [1280.0, 1600.0]);
+        let shown = text(&frame(&context, &mut app, [1280.0, 1600.0]));
+        assert!(shown.iter().any(|line| line == "Force rescan"), "{shown:?}");
+        let context = egui::Context::default();
+        let mut words = Vec::new();
+        for _ in 0..2 {
+            let output = context.run(Default::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    let asked = force_rescan_choice(ui, Path::new("/nowhere/games"), true);
+                    assert_eq!(asked, None, "only when pressed");
+                });
+            });
+            words = text(&output);
+        }
+        for part in ["This whole folder", "One game", "One archive or folder"] {
+            assert!(words.iter().any(|line| line.contains(part)), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_forced_rescan_of_one_game_reads_that_game_and_waits_for_a_running_scan() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.load_job = None;
+        app.library = std::sync::Arc::new(crate::gui_v2::library::Library::new(vec![
+            crate::gui_v2::tests::archive(1, "Mario", Some("SNES")),
+        ]));
+        let game = app.library.games[0].archive.id;
+        app.load_job = Some(1);
+        app.force_rescan_game(game);
+        assert!(app.library_folders.job.is_none(), "a scan is running");
+        app.load_job = None;
+        app.force_rescan_game(-1);
+        assert!(app.library_folders.job.is_none(), "no such game");
+        app.force_rescan_game(game);
+        assert!(app.library_folders.job.is_some());
+        assert_eq!(app.router.current, Route::LibraryFolders);
     }
 
     /// One Escape closes the check of a folder and nothing more; the next one

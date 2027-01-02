@@ -1059,6 +1059,7 @@ pub fn preview_by_rule_streaming(
         // A playlist-led disc set whose every disc is selected is one game,
         // named by its playlist.
         let led = super::run_cache::scoped(|| lead_disc_sets(games));
+        super::run_cache::proposing();
         preview_by_rule_streaming_inner(
             database,
             &led,
@@ -1105,6 +1106,7 @@ pub fn preview_rows_again(
 ) {
     let run = |sink: &mut dyn FnMut(Vec<RuleRow>)| {
         super::run_cache::scoped(|| {
+            super::run_cache::proposing();
             preview_by_rule_streaming_inner(
                 database,
                 games,
@@ -1775,12 +1777,12 @@ impl SlowestGames {
             self.by_step[Step::EarlierCheckNote as usize].as_secs_f32(),
             self.by_step[Step::RenamePreview as usize].as_secs_f32(),
         );
-        let [library, sidecars, saves, owners, plan, record] =
+        let [library, sidecars, saves, owners, plan, record, rest] =
             super::game_rename::take_preview_times();
         log::info!(
             "rename preview: of the last step: library {library:.1} s, files naming it \
              {sidecars:.1} s, saves {saves:.1} s, owners of the saves {owners:.1} s, file and \
-             new place {plan:.1} s, record {record:.1} s (games that are refused stop earlier)"
+             new place {plan:.1} s, record {record:.1} s, up to a refusal {rest:.1} s"
         );
         let (pairs, bytes) = super::game_rename::take_compared();
         log::info!(

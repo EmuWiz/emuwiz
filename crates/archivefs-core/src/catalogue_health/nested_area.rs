@@ -191,6 +191,10 @@ pub(crate) fn stable_identity(
 /// `device` at `mount_point`. Stacked copies of one mount (a parent mounted
 /// twice) appear more than once; they must all agree.
 fn mount_table_entry(device: u64, mount_point: &Path) -> Result<(String, String), &'static str> {
+    #[cfg(test)]
+    if let Some((table, _)) = super::test_mounts::table() {
+        return mount_table_entry_in(&table, device, mount_point);
+    }
     let table = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|_| "the kernel mount table could not be read")?;
     mount_table_entry_in(&table, device, mount_point)

@@ -1,9 +1,9 @@
 //! The title a game's own file gives from inside: a WHDLoad install in an
-//! Amiga hard-disk image names its game, publisher and install version in its
-//! `.slave` file.
+//! Amiga hard-disk image or `.lha` archive names its game, publisher and
+//! install version in its `.slave` file.
 //!
-//! No catalogue lists hard-disk images, so what the image says about itself
-//! is the evidence there is. It is a title to show and to find artwork with,
+//! No catalogue lists hard-disk images, and many installs are in none, so what
+//! the file says about itself is the evidence there is. It is a title to show and to find artwork with,
 //! never a catalogue match: nothing here makes a game verified, renames a
 //! file or merges two files. Images are only ever opened for reading.
 
@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use sha1::{Digest, Sha1};
 
 use crate::amiga_disk::{self, AmigaDisk, DiskError, FilesystemError};
+use crate::amiga_whdload_archive::{self, WhdloadArchiveError};
 use crate::identity_source::whdload::slave::{SlaveNames, whdload_slave_names};
 
 /// Where a title read from inside a file came from.
@@ -96,30 +97,68 @@ fn limits() -> amiga_disk::PartitionTraversalLimits {
     }
 }
 
-/// Looks inside one Amiga hard-disk image for the title its WHDLoad install
-/// gives. Read-only and bounded (see [`limits`]).
+/// Whether a WHDLoad install may be inside a file of this name.
+pub(crate) fn may_hold_an_install(path: &Path) -> bool {
+    is_image(path) || is_install_archive(path)
+}
+
+fn named(path: &Path, endings: &[&str]) -> bool {
+    path.extension()
+        .is_some_and(|is| endings.iter().any(|ending| is.eq_ignore_ascii_case(ending)))
+}
+
+fn is_image(path: &Path) -> bool {
+    named(path, &["hdf", "hdfx"])
+}
+
+/// A WHDLoad install as it is given out. A catalogue may list these.
+pub(crate) fn is_install_archive(path: &Path) -> bool {
+    named(path, &["lha", "lzh"])
+}
+
+/// Looks inside one Amiga hard-disk image or `.lha` archive for the title its
+/// WHDLoad install gives. Read-only and bounded (see [`limits`]); of an
+/// archive only the list of its files and its `.slave` files are read.
 pub(crate) fn read_inside_title(path: &Path, stop: &AtomicBool) -> InsideRead {
     let key = |path: &Path| std::fs::metadata(path).map(|found| inside_title_file_key(&found));
     let before = match key(path) {
         Ok(before) => before,
         Err(error) => return InsideRead::Unreadable(error.to_string()),
     };
-    let disk = match amiga_disk::inspect_amiga_image(path) {
-        Ok(disk) => disk,
-        // Read, and not an Amiga disk: another computer's .hdf.
-        Err(DiskError::NoRdb | DiskError::TooSmall) => {
-            return InsideRead::NoTitle("It is not an Amiga hard-disk image.");
+    let found = if is_install_archive(path) {
+        match slaves_in_archive(path, stop) {
+            Ok(found) => found,
+            Err(error) => return InsideRead::Unreadable(error.to_string()),
         }
-        Err(error) => return InsideRead::Unreadable(error.to_string()),
-    };
-    let found = match slaves_inside(&disk, stop) {
-        Ok(found) => found,
-        Err(error) => return InsideRead::Unreadable(error.to_string()),
+    } else {
+        let disk = match amiga_disk::inspect_amiga_image(path) {
+            Ok(disk) => disk,
+            // Read, and not an Amiga disk: another computer's .hdf.
+            Err(DiskError::NoRdb | DiskError::TooSmall) => {
+                return InsideRead::NoTitle("It is not an Amiga hard-disk image.");
+            }
+            Err(error) => return InsideRead::Unreadable(error.to_string()),
+        };
+        match slaves_inside(&disk, stop) {
+            Ok(found) => found,
+            Err(error) => return InsideRead::Unreadable(error.to_string()),
+        }
     };
     if key(path).ok().as_ref() != Some(&before) {
         return InsideRead::Unreadable("the file changed while it was read".into());
     }
-    if found.slaves.len() > 1 {
+    // One game's install may hold a slave for each of its editions, and they
+    // name the same game.
+    let differ = |(names, _): &(SlaveNames, String)| {
+        let name = |names: &SlaveNames| {
+            names
+                .name
+                .as_deref()
+                .map(|name| plain_line(name).to_lowercase())
+        };
+        name(names) != name(&found.slaves[0].0)
+    };
+    if found.slaves.iter().skip(1).any(differ) {
         return InsideRead::NoTitle("It holds several WHDLoad installs, so it names no one game.");
     }
     if let Some(why) = found.not_looked_through {
@@ -134,6 +173,25 @@ pub(crate) fn read_inside_title(path: &Path, stop: &AtomicBool) -> InsideRead {
     }
 }
 
+/// The WHDLoad slaves in a `.lha` archive.
+fn slaves_in_archive(path: &Path, stop: &AtomicBool) -> Result<SlavesFound, WhdloadArchiveError> {
+    let limits = limits();
+    let members = amiga_whdload_archive::slave_members(
+        path,
+        ARCHIVE_SLAVES,
+        limits.max_individual_slave_bytes,
+        stop,
+    )?;
+    let mut found = SlavesFound::default();
+    for bytes in &members {
+        found.add(bytes);
+    }
+    Ok(found)
+}
+
+/// More `.slave` files than this are a collection, not one game's install.
+const ARCHIVE_SLAVES: usize = 16;
+
 #[derive(Default)]
 struct SlavesFound {
     /// The texts of each slave, with its SHA-1.
@@ -143,6 +201,21 @@ struct SlavesFound {
     /// Why part of the image was not looked through, if it was not: then a
     /// slave may have been missed.
     not_looked_through: Option<String>,
+}
+
+impl SlavesFound {
+    /// Adds the slave in `bytes`; `false` when it is none.
+    fn add(&mut self, bytes: &[u8]) -> bool {
+        let Some(names) = whdload_slave_names(bytes) else {
+            return false;
+        };
+        let sha1 = Sha1::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.slaves.push((names, sha1));
+        true
+    }
 }
 
 /// The WHDLoad slaves inside the first few partitions.
@@ -162,15 +235,7 @@ fn slaves_inside(disk: &AmigaDisk, stop: &AtomicBool) -> Result<SlavesFound, Fil
             found.not_looked_through = files.not_looked_through;
         }
         for bytes in &files.slaves {
-            let Some(names) = whdload_slave_names(bytes) else {
-                continue;
-            };
-            let sha1 = Sha1::digest(bytes)
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            found.slaves.push((names, sha1));
-            if found.volume.is_none() {
+            if found.add(bytes) && found.volume.is_none() {
                 found.volume = files.volume_label.clone();
             }
         }

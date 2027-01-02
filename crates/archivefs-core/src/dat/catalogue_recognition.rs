@@ -423,7 +423,7 @@ pub fn is_playstation(platform: &str) -> bool {
 }
 
 /// Whether `path` is named as a PlayStation package.
-pub(crate) fn is_package(path: &std::path::Path) -> bool {
+pub fn is_package(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|kind| kind.eq_ignore_ascii_case("pkg"))
 }
