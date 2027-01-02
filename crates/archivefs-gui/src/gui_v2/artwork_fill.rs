@@ -9,7 +9,9 @@ use super::get_artwork::{Catalogues, Refusals, back_off_seconds, evidence_with, 
 use super::library::{Game, Library};
 use super::media_sources::{Kind, MediaIndex, RommList, Source};
 use archivefs_core::PersistedArchive;
-use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, MetadataField, Provider};
+use archivefs_core::metadata_aggregation::{
+    AggregationInput, ArtworkCandidate, AssetKind, MetadataField, Provider,
+};
 use archivefs_core::metadata_engine::{
     EngineLock,
     assets::AssetCache,
@@ -18,10 +20,10 @@ use archivefs_core::metadata_engine::{
     evidence::GameKey,
     limiter::{Priority, RequestLimiter},
     now_unix,
-    policy::load_policy,
+    policy::{ProviderPolicy, load_policy},
     room_left,
     runner::{RunSettings, engine_root, with_engine},
-    store::{MetadataStore, RecordState, add_candidates},
+    store::{GameRecord, MetadataStore, RecordState, add_candidates},
 };
 use eframe::egui;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -582,19 +584,40 @@ fn write_added(root: &Path, entry: &Entry) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-/// What was stored for a game before the search came to it.
+/// The covers stored for a game, the one in use first.
+fn covers_of(
+    record: &GameRecord,
+    assets: &AssetCache,
+    policy: &ProviderPolicy,
+) -> impl Iterator<Item = ArtworkCandidate> + use<> {
+    let mut held = AggregationInput::default();
+    add_candidates(record, assets, policy, &mut held);
+    held.artwork
+        .into_iter()
+        .filter(|picture| picture.kind == AssetKind::CoverFront)
+}
+
+/// What was stored for a game before automatic work came to it.
 #[derive(Debug, Default, PartialEq)]
-struct Before {
+pub(super) struct Before {
     /// The person chose its cover.
     chosen: bool,
-    /// Providers that had answered already; not this search's to take back.
+    /// Providers that had answered already; not the automatic work's to take
+    /// back.
     answers: Vec<Provider>,
+    covers: Vec<PathBuf>,
 }
 
 impl Before {
     /// Under its place and under its content: a renamed game or a copy is
     /// known only by the second.
-    fn of(store: &MetadataStore, key: &GameKey, place: &Path) -> Result<Self, String> {
+    pub(super) fn of(
+        store: &MetadataStore,
+        assets: &AssetCache,
+        policy: &ProviderPolicy,
+        key: &GameKey,
+        place: &Path,
+    ) -> Result<Self, String> {
         let mut before = Self::default();
         for record in store
             .find(None, place)?
@@ -603,9 +626,65 @@ impl Before {
         {
             before.chosen |= record.manual_assets.contains_key(&AssetKind::CoverFront);
             before.answers.extend(record.providers.keys());
+            before
+                .covers
+                .extend(covers_of(&record, assets, policy).map(|cover| cover.path));
         }
         Ok(before)
     }
+}
+
+/// Writes down what an automatic look added to a game, with its source, so
+/// that it can be taken away again. `window` is the window's key of the game.
+pub(super) fn record_added(
+    root: &Path,
+    store: &MetadataStore,
+    policy: &ProviderPolicy,
+    before: &Before,
+    key: &GameKey,
+    place: &Path,
+    window: &str,
+) -> Result<(), String> {
+    let record = store.load(key)?;
+    let new = covers_of(&record, &AssetCache::new(root), policy).find(|cover| {
+        cover.provenance.provider != Provider::Manual && !before.covers.contains(&cover.path)
+    });
+    let answers: Vec<Provider> = record
+        .providers
+        .keys()
+        .filter(|provider| !before.answers.contains(provider))
+        .copied()
+        .collect();
+    // A copy in another archive shares the cover.
+    let shares = shown().shares(key.as_str(), window);
+    if new.is_none() && answers.is_empty() && !shares {
+        return Ok(());
+    }
+    write_added(
+        root,
+        &Entry {
+            game: place.to_path_buf(),
+            key: key.as_str().to_string(),
+            cover: new.as_ref().map(|cover| cover.path.clone()),
+            from: new.as_ref().map(|cover| cover.provenance.provider),
+            answers,
+            windows: BTreeSet::from([window.to_string()]),
+            at: now_unix(),
+            undone: false,
+        },
+    )?;
+    let mut shown = shown();
+    if let Some(cover) = &new {
+        shown
+            .covers
+            .insert(key.as_str().to_string(), cover.provenance.provider);
+    }
+    if new.is_some() || shares {
+        shown
+            .windows
+            .insert(window.to_string(), key.as_str().to_string());
+    }
+    Ok(())
 }
 
 /// Takes away what the search added, for one game or for all: the cover's
@@ -1053,7 +1132,9 @@ fn run(
                     let before = evidence
                         .as_ref()
                         .map_err(Clone::clone)
-                        .and_then(|evidence| Before::of(store, &evidence.key, &game.absolute_path));
+                        .and_then(|evidence| {
+                            Before::of(store, &assets, policy, &evidence.key, &game.absolute_path)
+                        });
                     let answer = match evidence {
                         // Not known what is there already: left alone.
                         _ if before.is_err() => Answer::Partly,
@@ -1074,59 +1155,26 @@ fn run(
                         ) {
                             Ok(report) => {
                                 note_asked(&report);
-                                let mut held = AggregationInput::default();
-                                let mut answers = Vec::new();
-                                if let Ok(record) = store.load(&report.key) {
-                                    add_candidates(&record, &assets, policy, &mut held);
-                                    answers = record
-                                        .providers
-                                        .keys()
-                                        .filter(|provider| {
-                                            !before.as_ref().is_ok_and(|before| {
-                                                before.answers.contains(provider)
-                                            })
-                                        })
-                                        .copied()
-                                        .collect();
+                                let noted =
+                                    before.as_ref().map_err(Clone::clone).and_then(|before| {
+                                        record_added(
+                                            &root,
+                                            store,
+                                            policy,
+                                            before,
+                                            &report.key,
+                                            &game.absolute_path,
+                                            &wanted.key,
+                                        )
+                                    });
+                                // Without its record it could not be undone.
+                                if let Err(error) = noted {
+                                    unrecorded = Some(error);
                                 }
-                                let cover = held
-                                    .artwork
-                                    .into_iter()
-                                    .find(|picture| picture.kind == AssetKind::CoverFront);
-                                let fetched = cover.as_ref().filter(|_| report.downloaded > 0);
-                                // A copy in another archive shares the cover.
-                                let shares = shown().shares(report.key.as_str(), &wanted.key);
-                                if fetched.is_some() || !answers.is_empty() || shares {
-                                    let noted = write_added(
-                                        &root,
-                                        &Entry {
-                                            game: game.absolute_path.clone(),
-                                            key: report.key.as_str().to_string(),
-                                            cover: fetched.map(|cover| cover.path.clone()),
-                                            from: fetched.map(|cover| cover.provenance.provider),
-                                            answers,
-                                            windows: BTreeSet::from([wanted.key.clone()]),
-                                            at: now_unix(),
-                                            undone: false,
-                                        },
-                                    );
-                                    // Without its record it could not be undone.
-                                    if let Err(error) = noted {
-                                        unrecorded = Some(error);
-                                    }
-                                }
-                                if let Some(cover) = fetched {
-                                    shown().covers.insert(
-                                        report.key.as_str().to_string(),
-                                        cover.provenance.provider,
-                                    );
-                                }
-                                if fetched.is_some() || shares {
-                                    shown().windows.insert(
-                                        wanted.key.clone(),
-                                        report.key.as_str().to_string(),
-                                    );
-                                }
+                                let cover = store
+                                    .load(&report.key)
+                                    .ok()
+                                    .and_then(|record| covers_of(&record, &assets, policy).next());
                                 if let Some(cover) = cover {
                                     covers += 1;
                                     if let Some(numbers) = numbers().as_mut() {
@@ -1334,6 +1382,9 @@ impl App {
                     settings.paused = false;
                 }
                 if added > 0 && !REMOVING.load(Ordering::Acquire) {
+                    ui.label(
+                        "Covers that earlier versions of EmuWiz fetched have no such record and stay.",
+                    );
                     let all = if added == 1 {
                         "the 1 cover it added".to_string()
                     } else {
@@ -1768,6 +1819,8 @@ mod tests {
         let entry = added(folder.path(), "one", RecordState::Accepted);
         let before = Before::of(
             &MetadataStore::new(folder.path()),
+            &AssetCache::new(folder.path()),
+            &ProviderPolicy::default(),
             &GameKey::parse(&entry.key).unwrap(),
             Path::new("/fixture/new name.gba"),
         );
@@ -1776,6 +1829,7 @@ mod tests {
             Ok(Before {
                 chosen: false,
                 answers: vec![Provider::LibretroThumbnails],
+                covers: Vec::new(),
             })
         );
     }
@@ -1810,5 +1864,47 @@ mod tests {
         for key in ["file of one", "file of two", &entry.key] {
             assert!(removed.contains(key), "{key}");
         }
+    }
+
+    #[test]
+    fn a_cover_is_recorded_as_added_only_when_it_was_not_there_before() {
+        use archivefs_core::metadata_engine::provider::AssetReference;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let (store, assets) = (MetadataStore::new(root), AssetCache::new(root));
+        let policy = ProviderPolicy::default();
+        let from = Provider::LibretroThumbnails;
+        let entry = added(root, "one", RecordState::Accepted);
+        std::fs::remove_file(root.join(ADDED)).unwrap();
+        let key = GameKey::parse(&entry.key).unwrap();
+        let before = || Before::of(&store, &assets, &policy, &key, &entry.game).unwrap();
+        let nothing = before();
+        // The cover its answer names comes in.
+        let cover = AssetReference {
+            kind: AssetKind::CoverFront,
+            url: "https://example.invalid/cover.png".into(),
+            region: None,
+        };
+        let file = assets
+            .stem_for_test(&key, from, &cover)
+            .with_extension("png");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "cover").unwrap();
+        store
+            .update(&key, |record| {
+                record.providers.get_mut(&from).unwrap().assets.push(cover);
+                Ok(())
+            })
+            .unwrap();
+        let record = |before: &Before| {
+            record_added(root, &store, &policy, before, &key, &entry.game, "window").unwrap();
+            read_added(root).into_values().next()
+        };
+        // It was there already: nothing of ours.
+        assert_eq!(record(&before()), None);
+        let noted = record(&nothing).unwrap();
+        assert_eq!((noted.cover, noted.from), (Some(file), Some(from)));
+        assert!(noted.answers.is_empty(), "the answer was there before");
+        assert!(noted.windows.contains("window"));
     }
 }

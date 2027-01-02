@@ -3,7 +3,7 @@
 //! goes through the shared limiter. Nothing runs until the button is pressed,
 //! and the person's own choices are never replaced.
 
-use super::artwork_fill::{Rules, key_of};
+use super::artwork_fill::{Before, Rules, key_of, record_added};
 use super::library::{Game, Library};
 use super::media_sources::MediaIndex;
 use archivefs_core::PersistedArchive;
@@ -13,6 +13,7 @@ use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
     EngineLock,
+    assets::AssetCache,
     catch_up::CatchUpSettings,
     engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, needs_another_look},
     evidence::{GameEvidence, evidence_from_view},
@@ -23,6 +24,7 @@ use archivefs_core::metadata_engine::{
     store::{GameRecord, MetadataStore, RecordState},
 };
 use eframe::egui;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -233,7 +235,7 @@ pub(super) fn catch_up(
                 // The person took the automatic cover away: not wanted again.
                 known.assets.insert(AssetKind::CoverFront);
             }
-            due.push((archive.absolute_path.clone(), evidence, known));
+            due.push((archive.absolute_path.clone(), evidence, known, key_of(game)));
         }
     }
     // Not held on to while the providers are asked.
@@ -256,6 +258,8 @@ pub(super) fn catch_up(
     let mut worked = 0;
     let mut by_person = false;
     let mut used_up = None;
+    let assets = AssetCache::new(&root);
+    let unrecorded = RefCell::new(None);
     let _progress = Progress::start(due.len());
     // A few at a time: "Get artwork" is not locked out until all are done.
     for group in due.chunks(5) {
@@ -268,16 +272,24 @@ pub(super) fn catch_up(
                 screenscraper: None,
             },
             &mut |_| {},
-            |scraper, _, _| {
+            |scraper, store, policy| {
                 stopped = each_until(
                     group,
                     || {
                         let settings = CatchUpSettings::load(&root);
                         by_person = by_person || !settings.may_run();
                         used_up = settings.used_up_until(&limiter, now_unix());
-                        by_person || used_up.is_some() || refusals.any()
+                        by_person
+                            || used_up.is_some()
+                            || unrecorded.borrow().is_some()
+                            || refusals.any()
                     },
-                    |(path, evidence, known)| {
+                    |(path, evidence, known, window)| {
+                        // Not known what is there already: left for later.
+                        let Ok(before) = Before::of(store, &assets, policy, &evidence.key, path)
+                        else {
+                            return;
+                        };
                         let report = scraper.scrape_game(
                             evidence,
                             known,
@@ -285,6 +297,20 @@ pub(super) fn catch_up(
                             now_unix(),
                             None,
                         );
+                        if let Ok(report) = &report
+                            && let Err(error) = record_added(
+                                &root,
+                                store,
+                                policy,
+                                &before,
+                                &report.key,
+                                path,
+                                window,
+                            )
+                        {
+                            // Without its record it could not be undone.
+                            *unrecorded.borrow_mut() = Some(error);
+                        }
                         if report.is_ok_and(|report| finished(&report)) {
                             state.games.remove(path);
                         }
@@ -311,6 +337,9 @@ pub(super) fn catch_up(
         state.not_before = now_unix() + back_off_seconds(state.failures);
     }
     write_pending(&pending_file, &state)?;
+    if let Some(error) = unrecorded.into_inner() {
+        return Err(error);
+    }
     Ok(worked)
 }
 
