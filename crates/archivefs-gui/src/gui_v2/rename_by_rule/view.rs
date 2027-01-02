@@ -36,6 +36,8 @@ struct RowAsks {
     recheck: Option<(std::path::PathBuf, CandidateName)>,
     include: Option<(std::path::PathBuf, bool)>,
     edit_title: Option<(std::path::PathBuf, String)>,
+    /// The title read from inside this game's file is chosen.
+    use_inside: Option<std::path::PathBuf>,
     suggestion: Option<super::suggestions::SuggestionAsk>,
     system: Option<super::other_system::SystemAsk>,
     /// A button under the reason a game was not renamed.
@@ -415,7 +417,7 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
     state.memoised(format!("count:{filter:?}"), || count_now(state, filter))
 }
 
-fn count_now(state: &RuleState, filter: RowFilter) -> usize {
+pub(super) fn count_now(state: &RuleState, filter: RowFilter) -> usize {
     let unchanged_rows = RowFilter::PARTS
         .contains(&filter)
         .then(|| super::unchanged_by_place(&state.rows));
@@ -1467,6 +1469,9 @@ fn table(
     if let Some(edit) = asks.edit_title.take() {
         state.titles.editing = Some(edit);
     }
+    if let Some(path) = asks.use_inside.take() {
+        state.titles.detected.accept([path]);
+    }
     if let Some((path, included)) = asks.include {
         if included {
             state.excluded.remove(&path);
@@ -1831,6 +1836,9 @@ fn row(
     // A game in a collection archive offers a new title, never a new file name.
     let collection = super::titles::row_title_only(row);
     let title = super::titles::new_title(row, state.effective_kind(), &state.titles);
+    let inside = (!kept)
+        .then(|| super::titles::inside_to_offer(row, state.effective_kind(), &state.titles))
+        .flatten();
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if kept {
             // Answered: nothing is open, so no reason and no warning colour.
@@ -1850,6 +1858,11 @@ fn row(
         } else if super::titles::cell(ui, row, title.as_ref(), checked) {
             let text = title.as_ref().map_or(row.title.as_str(), |new| new.text());
             asks.edit_title = Some((row.source.clone(), text.to_owned()));
+        }
+        if let Some(inside) = &inside
+            && super::titles::offer_inside(ui, inside)
+        {
+            asks.use_inside = Some(row.source.clone());
         }
     };
     // Worked out before the row borrows the page state for its own use.
@@ -1890,7 +1903,7 @@ fn row(
                     if let Some(c) = &layout {
                         cell(ui, c.current, |ui| current_name(ui, row, size, &platform));
                         middle(ui, 28.0, neon::arrow);
-                        if !collection && one_line(row, keep_title) {
+                        if !collection && inside.is_none() && one_line(row, keep_title) {
                             middle(ui, c.new, |ui| new_name(ui, asks));
                         } else {
                             cell(ui, c.new, |ui| new_name(ui, asks));
