@@ -2468,11 +2468,13 @@ impl super::App {
 
     /// Lists were just saved, and what was verified is being carried over to
     /// them: a check now would read those games again for nothing.
-    fn results_follow_new_lists(&self) -> bool {
-        self.native_workflows
-            .as_ref()
-            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
-            .is_some_and(|page| page.results_are_moving())
+    pub(super) fn results_follow_new_lists(&self) -> bool {
+        self.lists_to_take_in_are_looked_for()
+            || self
+                .native_workflows
+                .as_ref()
+                .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
+                .is_some_and(|page| page.results_are_moving())
     }
 
     /// Library work that Activity does not list, or not at once.

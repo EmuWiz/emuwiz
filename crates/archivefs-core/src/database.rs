@@ -160,7 +160,7 @@ pub use name_candidates::{CHOICES_DAMAGED, SavedNameCandidates};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
-pub use dat_relink::{GoneResult, InstalledList, RelinkReport};
+pub use dat_relink::{EntryMove, GoneResult, InstalledList, RelinkReport};
 #[cfg(test)]
 #[path = "database/dat_relink_tests.rs"]
 mod dat_relink_tests;

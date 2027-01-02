@@ -381,7 +381,10 @@ impl Database {
                    json_extract(f, '$.audited_hashes.size_bytes'), \
                    json_extract(f, '$.hash_evidence.matched_algorithm'), \
                    json_extract(f, '$.hash_evidence.matched_value'), \
-                   json_array_length(f, '$.matched_entries'), updated_at \
+                   json_array_length(f, '$.matched_entries'), updated_at, \
+                   json_extract(f, '$.source.source_revision'), \
+                   json_extract(f, '$.source.dat_path'), \
+                   json_extract(f, '$.source.catalogue_sha256') \
                  FROM (SELECT id, archive_id, updated_at, CAST(facts_json AS TEXT) AS f \
                        FROM library_dat_identities \
                        WHERE dat_source_id = ?1 \
@@ -407,6 +410,11 @@ impl Database {
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<i64>>(9)?,
                     row.get::<_, String>(10)?,
+                    (
+                        row.get::<_, Option<String>>(11)?,
+                        row.get::<_, Option<String>>(12)?,
+                        row.get::<_, Option<String>>(13)?,
+                    ),
                 ))
             })
             .map_err(|error| {
@@ -428,7 +436,13 @@ impl Database {
                 value,
                 entries,
                 updated_at,
+                (revision, path, digest),
             ) = row.map_err(|error| db_error("failed to read a result", error))?;
+            // Found without the file's header: saved without a checksum.
+            let value = value.or_else(|| {
+                let hashes = crate::dat::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL;
+                hashes.contains(&algorithm.as_deref()?).then(String::new)
+            });
             // Exactly one matched entry, with everything that names it.
             let (
                 Some(ecosystem),
@@ -457,6 +471,8 @@ impl Database {
                     algorithm: algorithm.to_ascii_lowercase(),
                     value: value.to_ascii_lowercase(),
                 },
+                revision,
+                its_list: path.map(PathBuf::from).zip(digest),
             });
         }
         Ok(())
@@ -497,8 +513,8 @@ impl Database {
                      FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3 \
                        AND d.verification_state = 'verified_single_match' \
                        AND d.updated_at = ?4 \
-                       AND lower(json_extract(CAST(d.facts_json AS TEXT), \
-                             '$.hash_evidence.matched_value')) = ?5",
+                       AND COALESCE(lower(json_extract(CAST(d.facts_json AS TEXT), \
+                             '$.hash_evidence.matched_value')), '') = ?5",
                         params![
                             id,
                             now,
@@ -618,12 +634,10 @@ impl Database {
     /// the replaced row in the history (`replaced_by_state =
     /// 'relinked_by_entry'`). The result's facts then name the new list and
     /// its digest and revision, and it is no longer marked stale: the entry it
-    /// matched is in that list unchanged. A game that already has a result
+    /// matched is in that list unchanged, or under the name given with it (the
+    /// file is not renamed by that). A game that already has a result
     /// from the new list keeps that one.
-    pub fn relink_results_by_entry(
-        &mut self,
-        moves: &[(&GoneResult, &InstalledList, Option<String>)],
-    ) -> Result<RelinkReport> {
+    pub fn relink_results_by_entry(&mut self, moves: &[EntryMove<'_>]) -> Result<RelinkReport> {
         let mut report = RelinkReport::default();
         if moves.is_empty() {
             return Ok(report);
@@ -640,13 +654,14 @@ impl Database {
                 }
                 let transaction = self.portion("failed to start a relink of saved results")?;
                 for one in portion {
-                    let (result, list, revision) = one;
+                    let (result, list, revision, renamed) = one;
                     let (id, archive_id) = (result.id, result.archive_id);
                     let taken: bool = transaction
                         .query_row(
                             "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
-                     WHERE archive_id = ?1 AND dat_source_id = ?2)",
-                            params![archive_id, list.source_id],
+                     WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                       AND id <> ?3)",
+                            params![archive_id, list.source_id, id],
                             |row| row.get(0),
                         )
                         .map_err(|error| {
@@ -670,8 +685,8 @@ impl Database {
                      FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3 \
                        AND d.verification_state = 'verified_single_match' \
                        AND d.updated_at = ?4 \
-                       AND lower(json_extract(CAST(d.facts_json AS TEXT), \
-                             '$.hash_evidence.matched_value')) = ?5",
+                       AND COALESCE(lower(json_extract(CAST(d.facts_json AS TEXT), \
+                             '$.hash_evidence.matched_value')), '') = ?5",
                             params![
                                 id,
                                 now,
@@ -710,6 +725,25 @@ impl Database {
                         ],
                     )
                     .map_err(|error| db_error("failed to move a result to its list", error))?;
+                    if let Some((game, rom)) = renamed {
+                        let (region, version) =
+                            crate::dat::library_identity_summary::region_revision_from_name(game);
+                        transaction
+                            .execute(
+                                "UPDATE library_dat_identities SET facts_json = CAST(json_set( \
+                                 CAST(facts_json AS TEXT), \
+                                 '$.matched_entries[0].game_name', ?2, \
+                                 '$.matched_entries[0].rom_name', ?3, \
+                                 '$.canonical.canonical_dat_name', ?2, \
+                                 '$.canonical.canonical_rom_name', ?3, \
+                                 '$.canonical.region', ?4, \
+                                 '$.canonical.revision', ?5) AS BLOB) WHERE id = ?1",
+                                params![id, game, rom, region, version],
+                            )
+                            .map_err(|error| {
+                                db_error("failed to save the new name of an entry", error)
+                            })?;
+                    }
                     report.relinked += 1;
                 }
                 transaction
@@ -749,4 +783,17 @@ pub struct GoneResult {
     /// The list's own name (its header), e.g. "Nintendo - Game Boy Advance".
     pub list: String,
     pub entry: ListedEntry,
+    /// The version of the list it was found in.
+    pub revision: Option<String>,
+    /// That list's file then, and its digest.
+    pub its_list: Option<(PathBuf, String)>,
 }
+
+/// Where a result goes: its list, that list's version, and the (game, file) the
+/// list calls the same dump now, where that is another name.
+pub type EntryMove<'a> = (
+    &'a GoneResult,
+    &'a InstalledList,
+    Option<String>,
+    Option<(String, String)>,
+);

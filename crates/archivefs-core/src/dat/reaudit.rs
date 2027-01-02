@@ -1851,15 +1851,11 @@ fn relink_by_matched_entry(
             .or_default()
             .push(result);
     }
-    let mut moves: Vec<(
-        &crate::database::GoneResult,
-        &crate::database::InstalledList,
-        Option<String>,
-    )> = Vec::new();
+    let mut moves: Vec<crate::database::EntryMove<'_>> = Vec::new();
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
-        let mut same: Vec<(&crate::database::InstalledList, Option<String>, Dumps)> = Vec::new();
+        let mut same: Vec<(&crate::database::InstalledList, Option<String>, Entries)> = Vec::new();
         for list in installed {
             let Some(row) = configured.get(&list.source_id) else {
                 continue;
@@ -1886,31 +1882,14 @@ fn relink_by_matched_entry(
             {
                 continue;
             }
-            let entries = dumps_of(&parsed);
+            let entries = entries_of(&parsed);
             // What a check would record: the list's own version.
             same.push((list, parsed.source.version.clone(), entries));
         }
+        let mut before = ListsBefore::default();
         for result in results {
-            // Every form of the list that has the dump gives the very same
-            // entry, or none is chosen. An older revision kept for what the
-            // newer list lacks is one, too. The newest counts.
-            let key = dump_key(result);
-            let having: Vec<_> = same
-                .iter()
-                .filter(|(.., all)| all.contains_key(&key))
-                .collect();
-            if !having
-                .iter()
-                .all(|(.., entries)| still_the_only_entry(entries, result))
-            {
-                continue;
-            }
-            let newest = having
-                .into_iter()
-                .map(|(list, version, _)| (*list, version.clone()))
-                .reduce(|best, one| if is_newer(&one, &best) { one } else { best });
-            if let Some((list, revision)) = newest {
-                moves.push((result, list, revision));
+            if let Some(chosen) = list_for(&same, result, &mut before) {
+                moves.push(chosen);
             }
         }
     }
@@ -1934,7 +1913,7 @@ fn is_newer(
 ) -> bool {
     use std::cmp::Ordering;
     let (a, b) = (one.1.as_deref(), than.1.as_deref());
-    let dated = |text: Option<&str>| text.is_some_and(|text| !text.starts_with('#'));
+    let dated = |text: Option<&str>| text.is_some() && !is_numbered(text);
     match a
         .zip(b)
         .and_then(|(a, b)| super::catalogue_import::compare_revisions(a, b))
@@ -1946,50 +1925,208 @@ fn is_newer(
     }
 }
 
-/// Per (size, algorithm, value): every (game, file) a list gives it.
-type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
+/// Whether a version is one of the numbered form of a No-Intro list, in which
+/// every name begins with a release number.
+fn is_numbered(version: Option<&str>) -> bool {
+    version.is_some_and(|version| version.starts_with('#'))
+}
 
-fn dumps_of(parsed: &super::model::ParsedDat) -> Dumps {
-    let mut entries: Dumps = HashMap::new();
+/// The form of its list a result goes to, with what that calls the dump.
+///
+/// The dated and the numbered form name every game differently: a result stays
+/// with the form it was found in, and where that is not known the one without
+/// numbers comes first. Within a form every revision that has the dump gives it
+/// the very same entry, and the newest counts (an older one may be kept for what
+/// the newer lacks); or the newest has a corrected name for the very same dump.
+fn list_for<'a>(
+    same: &[(&'a crate::database::InstalledList, Option<String>, Entries)],
+    result: &'a crate::database::GoneResult,
+    before: &mut ListsBefore,
+) -> Option<crate::database::EntryMove<'a>> {
+    let key = before.dump_key(result)?;
+    let mut forms = vec![false, true];
+    if result.revision.is_some() {
+        let its = is_numbered(result.revision.as_deref());
+        forms.sort_by_key(|form| *form != its);
+    }
+    let forms: Vec<Vec<_>> = forms
+        .into_iter()
+        .map(|numbered| {
+            same.iter()
+                .filter(|(_, version, entries)| {
+                    is_numbered(version.as_deref()) == numbered
+                        && !entries.named(&key, result).is_empty()
+                })
+                .collect()
+        })
+        .filter(|having: &Vec<_>| !having.is_empty())
+        .collect();
+    let newest = |having: &[&(&'a crate::database::InstalledList, Option<String>, Entries)]| {
+        having
+            .iter()
+            .map(|(list, version, entries)| ((*list, version.clone()), entries))
+            .reduce(
+                |best, one| {
+                    if is_newer(&one.0, &best.0) { one } else { best }
+                },
+            )
+    };
+    for having in &forms {
+        if having
+            .iter()
+            .all(|(.., entries)| still_the_only_entry(entries, &key, result, before))
+        {
+            let ((list, revision), _) = newest(having)?;
+            return Some((result, list, revision, None));
+        }
+    }
+    let ((list, revision), entries) = newest(forms.first()?)?;
+    let named = entries.named(&key, result);
+    let [(game, rom)] = named.as_slice() else {
+        return None;
+    };
+    // A game of several files is looked at again as a whole.
+    let same_form = result.revision.is_none()
+        || is_numbered(result.revision.as_deref()) == is_numbered(revision.as_deref());
+    (same_form && !entries.sets.contains_key(game.as_str()))
+        .then(|| (result, list, revision, Some((game.clone(), rom.clone()))))
+}
+
+/// An algorithm and a checksum.
+type Dump = (String, String);
+/// A file of a game: name, size, SHA-1, MD5, CRC32.
+type SetMember = (
+    String,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// What a list says, for comparing saved results with it.
+struct Entries {
+    /// Every (game, file, size) a list gives a dump.
+    dumps: HashMap<Dump, BTreeSet<(String, String, Option<u64>)>>,
+    /// The files of each game that has more than one.
+    sets: HashMap<String, BTreeSet<SetMember>>,
+}
+
+impl Entries {
+    /// What the list calls the dump a result matched. A CRC32 is no proof
+    /// without the size; a full hash needs none, and the size saved with the
+    /// result is that of the file, which for a zipped game is the ZIP.
+    fn named(&self, key: &Dump, result: &crate::database::GoneResult) -> Vec<(String, String)> {
+        let any_size = key.0 != "crc32";
+        let named: BTreeSet<_> = (self.dumps.get(key).into_iter().flatten())
+            .filter(|(.., size)| any_size || *size == Some(result.entry.size))
+            .map(|(game, rom, _)| (game.clone(), rom.clone()))
+            .collect();
+        named.into_iter().collect()
+    }
+}
+
+fn entries_of(parsed: &super::model::ParsedDat) -> Entries {
+    let lower = |value: &Option<String>| value.as_ref().map(|value| value.to_ascii_lowercase());
+    let mut entries = Entries {
+        dumps: HashMap::new(),
+        sets: HashMap::new(),
+    };
     for game in &parsed.games {
         for rom in &game.roms {
-            let Some(size) = rom.size_bytes else { continue };
             for (algorithm, value) in [
                 ("sha1", &rom.sha1),
                 ("md5", &rom.md5),
                 ("crc32", &rom.crc32),
                 ("sha256", &rom.sha256),
             ] {
-                if let Some(value) = value {
+                if let Some(value) = lower(value) {
                     entries
-                        .entry((size, algorithm.into(), value.to_ascii_lowercase()))
+                        .dumps
+                        .entry((algorithm.into(), value))
                         .or_default()
-                        .insert((game.name.clone(), rom.name.clone()));
+                        .insert((game.name.clone(), rom.name.clone(), rom.size_bytes));
                 }
             }
+        }
+        if game.roms.len() > 1 {
+            let set = entries.sets.entry(game.name.clone()).or_default();
+            set.extend(game.roms.iter().map(|rom| {
+                (
+                    rom.name.clone(),
+                    rom.size_bytes,
+                    lower(&rom.sha1),
+                    lower(&rom.md5),
+                    lower(&rom.crc32),
+                )
+            }));
         }
     }
     entries
 }
 
-/// How [`Dumps`] names the dump a result matched.
-fn dump_key(result: &crate::database::GoneResult) -> (u64, String, String) {
-    let entry = &result.entry;
-    (
-        entry.size,
-        algorithm_key(&entry.algorithm),
-        entry.value.clone(),
-    )
+/// The lists as they were when results were found in them, where their files
+/// are still there unchanged (a pack used before is kept for Undo). Each is
+/// read once, and only when a result needs it.
+#[derive(Default)]
+struct ListsBefore(HashMap<(PathBuf, String), Option<Entries>>);
+
+impl ListsBefore {
+    fn list_of(&mut self, result: &crate::database::GoneResult) -> Option<&Entries> {
+        let its = result.its_list.as_ref()?;
+        if !self.0.contains_key(its) {
+            let limits = super::limits::DatLimits::default();
+            let (path, digest) = its;
+            let unchanged = super::catalogue_selection::bounded_sha256(path, limits.max_file_size)
+                .is_ok_and(|now| now == *digest);
+            let read = unchanged
+                .then(|| super::parsers::parse_dat_file(path, limits).ok())
+                .flatten()
+                .map(|parsed| entries_of(&parsed.dat));
+            self.0.insert(its.clone(), read);
+        }
+        self.0.get(its)?.as_ref()
+    }
+
+    /// The dump a result matched. One found after its file's header was taken
+    /// off was saved without the checksum: the list it was found in has it.
+    fn dump_key(&mut self, result: &crate::database::GoneResult) -> Option<Dump> {
+        let entry = &result.entry;
+        if !entry.value.is_empty() {
+            return Some((algorithm_key(&entry.algorithm), entry.value.clone()));
+        }
+        let algorithm = algorithm_key(entry.algorithm.split(' ').next()?);
+        let list = self.list_of(result)?;
+        let mut keys = list.dumps.iter().filter(|(key, named)| {
+            key.0 == algorithm
+                && named
+                    .iter()
+                    .any(|(game, rom, _)| *game == entry.game && *rom == entry.rom)
+        });
+        let key = keys.next()?.0.clone();
+        keys.next().is_none().then_some(key)
+    }
 }
 
-/// Whether `entries` still gives the dump of `entry` exactly the entry the
-/// result matched, and no other: a second game with the same dump would make
-/// a new check say "several matches", never one.
-fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -> bool {
+/// Whether `entries` still gives the dump exactly the entry the result matched,
+/// and no other: a second game with the same dump would make a new check say
+/// "several matches", never one. Of a game with several files (a disc with its
+/// tracks) all must be as they were, and that only its earlier list can say.
+fn still_the_only_entry(
+    entries: &Entries,
+    key: &Dump,
+    result: &crate::database::GoneResult,
+    before: &mut ListsBefore,
+) -> bool {
     let entry = &result.entry;
-    entries.get(&dump_key(result)).is_some_and(|named| {
-        named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
-    })
+    if entries.named(key, result) != [(entry.game.clone(), entry.rom.clone())] {
+        return false;
+    }
+    match entries.sets.get(&entry.game) {
+        None => true,
+        Some(files) => before
+            .list_of(result)
+            .is_some_and(|then| then.sets.get(&entry.game) == Some(files)),
+    }
 }
 
 /// A list that kept its id and got new content (a managed list updated in
@@ -2040,13 +2177,16 @@ fn keep_results_of_updated_lists(
         let its_ecosystem = serde_json::to_value(parsed.source.ecosystem)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
-        let entries = dumps_of(&parsed);
+        let entries = entries_of(&parsed);
+        let mut before = ListsBefore::default();
         let revision = parsed.source.version.clone();
         for result in results {
             // Still the same list: its own name and kind, as the result saw it.
             if parsed.source.name.as_deref() == Some(result.list.as_str())
                 && its_ecosystem.as_deref() == Some(result.ecosystem.as_str())
-                && still_the_only_entry(&entries, result)
+                && before
+                    .dump_key(result)
+                    .is_some_and(|key| still_the_only_entry(&entries, &key, result, &mut before))
             {
                 keeps.push((result, list, revision.clone()));
             }

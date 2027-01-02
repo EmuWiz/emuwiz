@@ -325,7 +325,7 @@ fn verified_results_of_a_replaced_list_carry_their_entry_and_move_with_history()
     );
     let list = installed(NEW, OTHER);
     let report = database
-        .relink_results_by_entry(&[(result, &list, None)])
+        .relink_results_by_entry(&[(result, &list, None, None)])
         .unwrap();
     assert_eq!(report.relinked, 1);
     assert_eq!(
@@ -387,7 +387,7 @@ fn a_result_saved_anew_meanwhile_is_never_given_another_list() {
         )
         .unwrap();
     let list = installed(NEW, OTHER);
-    let moves: Vec<_> = gone.iter().map(|result| (result, &list, None)).collect();
+    let moves: Vec<_> = (gone.iter().map(|result| (result, &list, None, None))).collect();
     let report = database.relink_results_by_entry(&moves).unwrap();
     assert_eq!((report.relinked, report.changed_meanwhile), (0, 2));
     let here = installed(OLD, OTHER);

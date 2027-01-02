@@ -881,6 +881,12 @@ impl super::App {
         }
     }
 
+    /// It is not known yet whether the page is needed: results may still wait to
+    /// be carried over, and a check must not read those games.
+    pub(super) fn lists_to_take_in_are_looked_for(&self) -> bool {
+        self.dat_auto_update.take_in.is_some()
+    }
+
     /// Takes the pack check's answer: refreshed lists are adopted (into the
     /// open DAT page, or the saved file when the page is not open), offers
     /// are announced. Nothing is ticked or added, no result is touched.

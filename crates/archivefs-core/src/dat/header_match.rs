@@ -42,7 +42,7 @@ use crate::safe_read::{TrustedRoots, open_bounded_read};
 pub const MATCHED_AFTER_HEADER_REMOVAL: &str = "Matched after header removal";
 
 /// How a match by a full hash of the headerless bytes is saved.
-pub(super) const FULL_HASHES_AFTER_HEADER_REMOVAL: [&str; 2] =
+pub(crate) const FULL_HASHES_AFTER_HEADER_REMOVAL: [&str; 2] =
     ["SHA-1 after header removal", "SHA-256 after header removal"];
 
 /// What a header-removal match records, separately from the whole-file
