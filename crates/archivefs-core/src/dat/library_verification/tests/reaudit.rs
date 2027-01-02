@@ -4558,6 +4558,15 @@ mod first_matching {
                 "Arcade",
                 ("Arcade Only", tape("Arcade Only")),
             );
+            // Changed "in the moment of the read" however slow this machine
+            // is: a record of such a read never saves a result by itself
+            // (one that may is the next test), so the save reads the file.
+            std::fs::File::options()
+                .write(true)
+                .open(c.f.root.join("unlisted.tap"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+                .unwrap();
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
             let conn = rusqlite::Connection::open(&c.f.db).unwrap();
             let record = |conn: &rusqlite::Connection| -> Option<(String, Vec<u8>)> {
