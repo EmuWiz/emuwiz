@@ -6,7 +6,7 @@
 //! second database. The command is run with an isolated temporary config so
 //! detection cannot update the user's ScummVM configuration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read};
@@ -331,6 +331,56 @@ pub fn is_valid_scummvm_game_id(value: &str) -> bool {
     valid_id(engine) && valid_id(game) && !game.contains(':')
 }
 
+thread_local! {
+    /// Games ScummVM confirmed for the scan running on this thread, by
+    /// folder and the executable that was asked.
+    static SCAN_ANSWERS: std::cell::RefCell<HashMap<(PathBuf, PathBuf), ScummVmDetectedGame>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// While this is held, a folder ScummVM confirmed for this scan is not asked
+/// about again on this thread: saving a game's row checks the game's identity
+/// too, and would start ScummVM once more per game while the library is being
+/// written to. Only answers whose folder was just found unchanged are noted
+/// ([`ScanAnswers::note`]); everything is forgotten when the scan ends, so a
+/// launch or any later check asks ScummVM itself.
+pub(crate) struct ScanAnswers(());
+
+impl ScanAnswers {
+    pub(crate) fn begin() -> Self {
+        SCAN_ANSWERS.with(|answers| answers.borrow_mut().clear());
+        Self(())
+    }
+
+    /// Notes what the detector confirmed for the folders of one entry.
+    pub(crate) fn note(&self, entry: &DiscoveryCacheEntry, executable: &Path) {
+        SCAN_ANSWERS.with(|answers| {
+            let mut answers = answers.borrow_mut();
+            for (path, game) in &entry.confirmed {
+                answers.insert((path.clone(), executable.to_path_buf()), game.clone());
+            }
+        });
+    }
+}
+
+impl Drop for ScanAnswers {
+    fn drop(&mut self) {
+        SCAN_ANSWERS.with(|answers| answers.borrow_mut().clear());
+    }
+}
+
+fn answered_in_this_scan(path: &Path, executable: &Path) -> Option<ScummVmDetectedGame> {
+    SCAN_ANSWERS.with(|answers| {
+        let answers = answers.borrow();
+        if answers.is_empty() {
+            return None;
+        }
+        answers
+            .get(&(path.to_path_buf(), executable.to_path_buf()))
+            .cloned()
+    })
+}
+
 /// Testable form of [`detect_scummvm_directory`] which still uses the exact
 /// production argv and output parser. The executable is never invoked through
 /// a shell.
@@ -338,6 +388,9 @@ pub fn detect_scummvm_directory_with_executable(
     path: &Path,
     executable: &Path,
 ) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
+    if let Some(game) = answered_in_this_scan(path, executable) {
+        return Ok(game);
+    }
     let games = detect_candidates(path, executable)?;
     match games.len() {
         0 => Err(ScummVmDetectionError::NoMatch),

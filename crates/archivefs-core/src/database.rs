@@ -13083,6 +13083,7 @@ fn scan_and_persist_folders_transaction(
     let mut ingestion_recognised_sample: Vec<crate::ingestion::GameDiscovery> = Vec::new();
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
+    let scummvm_answers = crate::scummvm_detection::ScanAnswers::begin();
 
     // Files looked at in the folders read so far, for the progress line.
     let mut files_looked_at = 0_u64;
@@ -13657,6 +13658,7 @@ fn scan_and_persist_folders_transaction(
                         );
                         match entry {
                             Some(entry) => {
+                                scummvm_answers.note(&entry, &executable);
                                 cache.insert(cache_key, entry);
                             }
                             None => {
