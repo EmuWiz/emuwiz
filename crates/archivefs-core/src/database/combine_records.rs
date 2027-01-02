@@ -53,12 +53,20 @@ const COPIED_WHEN_TWIN_LACKS: [&str; 7] = [
 /// the move is proven: a game of the same name and size may be another dump,
 /// and must not show as verified on the word of the old one (owner,
 /// 2027-01-02). The rows stay in the receipt, so Undo restores them.
-const ABOUT_THE_CONTENTS: [&str; 4] = [
+const ABOUT_THE_CONTENTS: [&str; 5] = [
     "library_dat_identities",
     "library_dat_identity_history",
     "verified_identity_facts",
     "dat_set_audit_results",
+    "discovery_import_records",
 ];
+/// The system of a game is carried for such a pair only where the person
+/// chose it: one read from the old file's header or from a catalogue match
+/// counts as verified ([`super::PlatformProvenanceClass`]).
+const PERSONS_CHOICE: (&str, &str) = (
+    "platform_assignments",
+    " AND source='manual' AND is_current=1",
+);
 /// Membership is a union: each collection the old record is in that the twin
 /// is not in is added.
 const UNION: &str = "game_collection_items";
@@ -555,9 +563,14 @@ fn copy_rows(
     let inserted = tx
         .execute(
             &format!(
-                "INSERT OR IGNORE INTO {table} ({}) SELECT {} FROM {table} WHERE archive_id=?2{}",
+                "INSERT OR IGNORE INTO {table} ({}) SELECT {} FROM {table} WHERE archive_id=?2{}{}",
                 names.join(","),
                 values.join(","),
+                if !pair.basis.is_proof() && table == PERSONS_CHOICE.0 {
+                    PERSONS_CHOICE.1
+                } else {
+                    ""
+                },
                 if union {
                     // Only collections the twin is not already in.
                     " AND NOT EXISTS (SELECT 1 FROM game_collection_items g \

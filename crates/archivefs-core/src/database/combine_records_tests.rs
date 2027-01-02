@@ -281,11 +281,17 @@ fn undo_finds_the_copies_even_if_the_receipt_was_never_updated_after_the_commit(
 }
 
 /// Owner: "Filename and size matches alone must not be treated as
-/// independently verified identities". A catalogue result goes to the other
-/// record only when the move is proven; Undo restores it either way.
+/// independently verified identities". A catalogue result, and a system that
+/// counts as verified, go to the other record only when the move is proven;
+/// the person's own choice of system goes either way. Undo restores all.
 #[test]
 fn a_probable_match_never_passes_on_a_verified_result() {
-    for proven in [false, true] {
+    for (proven, source) in [
+        (false, "verified_dat"),
+        (false, "header_identity"),
+        (false, "manual"),
+        (true, "verified_dat"),
+    ] {
         let (_dir, mut db, mut pairs, _path) = moved_library();
         pairs.truncate(1);
         let pair = pairs[0];
@@ -307,6 +313,26 @@ fn a_probable_match_never_passes_on_a_verified_result() {
                 [pair.old],
             )
             .unwrap();
+        db.connection
+            .execute(
+                "DELETE FROM platform_assignments WHERE archive_id IN (?1, ?2)",
+                [pair.old, pair.twin],
+            )
+            .unwrap();
+        db.connection
+            .execute(
+                "INSERT INTO platform_assignments \
+                 (archive_id, platform, source, confidence, is_current, assigned_at) \
+                 VALUES (?1, 'Xbox', ?2, 'x', 1, 't')",
+                rusqlite::params![pair.old, source],
+            )
+            .unwrap();
+        let systems = |db: &Database, id: i64| {
+            count(
+                db,
+                &format!("SELECT count(*) FROM platform_assignments WHERE archive_id={id}"),
+            )
+        };
         let results = |db: &Database, id: i64| {
             count(
                 db,
@@ -319,12 +345,22 @@ fn a_probable_match_never_passes_on_a_verified_result() {
             .unwrap();
         assert_eq!(done.combined, 1, "proven: {proven}");
         assert_eq!(results(&db, pair.twin), i64::from(proven));
+        assert_eq!(
+            systems(&db, pair.twin),
+            i64::from(proven || source == "manual"),
+            "proven: {proven}, {source}"
+        );
         db.undo_combine_records(&done.receipt_path, &cancel)
             .unwrap();
         assert_eq!(
             (results(&db, pair.old), results(&db, pair.twin)),
             (1, 0),
             "proven: {proven}"
+        );
+        assert_eq!(
+            (systems(&db, pair.old), systems(&db, pair.twin)),
+            (1, 0),
+            "proven: {proven}, {source}"
         );
     }
 }
