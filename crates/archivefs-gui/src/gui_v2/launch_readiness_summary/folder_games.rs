@@ -41,6 +41,6 @@ pub(in crate::gui_v2) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
     }
     if let Some(id) = chosen {
         choose_game_in_folder(path, &id);
-        workflows.recheck_readiness_in_place(ui.ctx());
+        workflows.read_game_again(ui.ctx());
     }
 }

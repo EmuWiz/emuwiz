@@ -382,6 +382,15 @@ pub fn choose_game_in_folder(folder: &Path, game: &str) {
         .insert(folder.to_path_buf(), game.to_string());
 }
 
+/// The player's choice for `folder`, if one was made.
+pub fn chosen_game_in_folder(folder: &Path) -> Option<String> {
+    CHOSEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(folder)
+        .cloned()
+}
+
 /// The game to play from a folder, and every game in it where there are
 /// several. The player's choice counts only while ScummVM still finds it.
 pub(crate) fn detect_game_to_play(
@@ -398,16 +407,12 @@ pub(crate) fn detect_game_to_play(
     if games.len() < 2 {
         return (the_folders_game(folder, &games), Vec::new());
     }
-    let chosen = CHOSEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(folder)
-        .and_then(|wanted| {
-            games
-                .iter()
-                .find(|game| format!("{}:{}", game.engine_id, game.game_id) == *wanted)
-        })
-        .cloned();
+    let chosen = chosen_game_in_folder(folder).and_then(|wanted| {
+        games
+            .iter()
+            .find(|game| format!("{}:{}", game.engine_id, game.game_id) == wanted)
+            .cloned()
+    });
     let game = chosen.map_or_else(|| the_folders_game(folder, &games), Ok);
     (game, games)
 }
@@ -4203,7 +4208,11 @@ exit 0
                 (marked.clone(), "shield".to_string())
             ]
         );
-        assert_eq!(found.ambiguous, [two.clone()], "two known: not guessed");
+        assert_eq!(
+            found.ambiguous,
+            std::slice::from_ref(&two),
+            "two known: not guessed"
+        );
         assert_eq!(found.unknown_variants.len(), 1);
         assert_eq!(found.unknown_variants[0].path, only_guess);
         // Play asks the same way.

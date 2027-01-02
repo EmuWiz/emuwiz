@@ -102,8 +102,12 @@ impl Lab {
         let text = String::from_utf8_lossy(&output.stdout).into_owned();
         assert!(
             output.status.success(),
-            "scenario {scenario} failed:\n{text}\n{}",
+            "scenario {scenario} failed:\n{}\n{text}",
             String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
         );
         assert!(text.contains(&format!("journey {scenario}: ok")), "{text}");
         text
