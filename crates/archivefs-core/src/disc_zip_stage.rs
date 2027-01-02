@@ -167,7 +167,8 @@ pub fn stage_disc_for_play(
         DiscPlayMode::Mount => true,
         DiscPlayMode::Temporary | DiscPlayMode::Keep => false,
     };
-    if mount {
+    // A Ratarmount that can read this ZIP wrongly: unpacked instead.
+    if mount && crate::archive_mount_stage::faulty_reader(zip).is_none() {
         let mount = crate::archive_mount_stage::mount_briefly(zip, &before)?;
         let path = mount.root().join(&disc.member);
         let shown = std::fs::symlink_metadata(&path)

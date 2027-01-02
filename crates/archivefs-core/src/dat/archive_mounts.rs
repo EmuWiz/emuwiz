@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The `source` names archive-mounting programs give their FUSE mounts.
 const ARCHIVE_MOUNT_SOURCES: &[&str] = &["ratarmount", "fusemount", "archivemount", "fuse-zip"];
@@ -207,6 +207,45 @@ impl ArchiveMounts {
         found.sort();
         found.dedup();
         found
+    }
+
+    /// The mount point `path` is seen through, when it is an archive mount.
+    pub(crate) fn point_of(&self, path: &Path) -> Option<&Path> {
+        self.index_of(path)
+            .map(|index| self.mounts[index].point.as_path())
+    }
+
+    fn index_of(&self, path: &Path) -> Option<usize> {
+        self.mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, mount)| path.starts_with(&mount.point))
+            .max_by_key(|(_, mount)| mount.point.as_os_str().len())
+            .map(|(index, _)| index)
+    }
+
+    /// Every program that serves `path` now: of its mount and of the mounts
+    /// that one shows. Of two for one mount point, both: which of them answers
+    /// cannot be told. `None` when one of the mounts has none that is seen.
+    pub(crate) fn servers(&self, path: &Path) -> Option<Vec<Server>> {
+        let top = self.index_of(path)?;
+        let processes = running_processes();
+        let mut servers = Vec::new();
+        for index in std::iter::once(&top).chain(&self.mounts[top].through) {
+            let point = self.mounts[*index].point.as_path();
+            let before = servers.len();
+            for (pid, command) in &processes {
+                if command.last().is_some_and(|last| Path::new(last) == point)
+                    && program_at(command).is_some()
+                {
+                    servers.push(server(*pid, command.clone())?);
+                }
+            }
+            if servers.len() == before {
+                return None;
+            }
+        }
+        Some(servers)
     }
 
     /// The one archive that really holds the file seen at `path`, with its
@@ -495,26 +534,71 @@ impl ArchiveMounts {
 
 /// Command lines of the processes this user can read, as argument lists.
 fn running_command_lines() -> Vec<Vec<String>> {
+    running_processes()
+        .into_iter()
+        .map(|(_, command)| command)
+        .collect()
+}
+
+/// A program that serves an archive mount, as it runs now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Server {
+    pub(crate) pid: u32,
+    pub(crate) command: Vec<String>,
+    /// The program file it runs; `None` for a process of somebody else.
+    pub(crate) running: Option<PathBuf>,
+    /// When it began, in clock ticks since the computer started.
+    pub(crate) began: u64,
+    pub(crate) since: SystemTime,
+}
+
+/// The process `pid`, if it still is the one whose command line was seen.
+fn server(pid: u32, command: Vec<String>) -> Option<Server> {
+    let folder = PathBuf::from(format!("/proc/{pid}"));
+    let stat = std::fs::read_to_string(folder.join("stat")).ok()?;
+    // After the name, which may hold anything: the 20th field is the start.
+    let began: u64 = stat
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()?;
+    let started: u64 = std::fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse()
+        .ok()?;
+    // SAFETY: asks for a constant of the system.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) })
+        .ok()
+        .filter(|ticks| *ticks > 0)?;
+    Some(Server {
+        pid,
+        command,
+        running: std::fs::read_link(folder.join("exe")).ok(),
+        began,
+        since: SystemTime::UNIX_EPOCH + Duration::from_secs(started + began / ticks),
+    })
+}
+
+fn running_processes() -> Vec<(u32, Vec<String>)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-        })
-        .filter_map(|entry| std::fs::read(entry.path().join("cmdline")).ok())
-        .filter(|bytes| !bytes.is_empty())
-        .map(|bytes| {
-            bytes
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let bytes = std::fs::read(entry.path().join("cmdline")).ok()?;
+            let command: Vec<String> = bytes
                 .split(|b| *b == 0)
                 .filter(|part| !part.is_empty())
                 .map(|part| String::from_utf8_lossy(part).into_owned())
-                .collect()
+                .collect();
+            (!command.is_empty()).then_some((pid, command))
         })
         .collect()
 }
@@ -536,15 +620,45 @@ const TAKES_A_VALUE: [&str; 12] = [
     "--prefix",
 ];
 
-/// Where `ratarmount` stands in a command line that runs it: the program
-/// itself, its script, or a module of a Python with switches of its own
-/// (`python -I -m ratarmount`). What follows it are its own arguments.
+/// Where `ratarmount` stands in a command line that runs it: as the program
+/// itself, or as what a Python runs, its script or its module. That is told
+/// by how a Python reads its own command line, never by counting words.
 fn program_at(args: &[String]) -> Option<usize> {
-    let at = args
-        .iter()
-        .position(|arg| arg.rsplit('/').next() == Some("ratarmount"))?;
-    let only_switches = || args[1..at].iter().all(|arg| arg.starts_with('-'));
-    (at < 3 || only_switches()).then_some(at)
+    let name = |at: usize| args.get(at).and_then(|arg: &String| arg.rsplit('/').next());
+    let program = name(0)?;
+    if program == "ratarmount" {
+        return Some(0);
+    }
+    if !program.starts_with("python") && !program.starts_with("pypy") {
+        return None;
+    }
+    let mut at = 1;
+    while let Some(switch) = args.get(at).filter(|arg| arg.starts_with('-')) {
+        if switch == "--check-hash-based-pycs" {
+            at += 2;
+            continue;
+        }
+        at += 1;
+        let Some(letters) = switch.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+            continue;
+        };
+        // Letters may stand together ("-Im"). The first of these four takes
+        // the rest of the word, or the next word when nothing is left.
+        let Some(takes) = letters.find(['m', 'c', 'W', 'X']) else {
+            continue;
+        };
+        let rest = &letters[takes + 1..];
+        match letters.as_bytes()[takes] {
+            b'm' if rest.is_empty() => {
+                return (args.get(at)? == "ratarmount").then_some(at);
+            }
+            b'm' => return (rest == "ratarmount").then_some(at - 1),
+            b'c' => return None,
+            _ if rest.is_empty() => at += 1,
+            _ => {}
+        }
+    }
+    (name(at) == Some("ratarmount")).then_some(at)
 }
 
 /// The archives `point` serves, from the command line of the program that
@@ -667,6 +781,48 @@ mod tests {
         format!("77 36 0:50 / {point} rw - fuse FuseMount rw\n")
     }
 
+    /// The program behind a mount is found with what it runs and since when.
+    #[test]
+    fn the_program_that_serves_a_mount_is_found() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let point = dir.path().canonicalize().unwrap().join("view");
+        let info = format!("77 36 0:50 / {} rw - fuse FuseMount rw\n", point.display());
+        let mounts = ArchiveMounts::parse_with(&info, &[]);
+        assert_eq!(mounts.servers(&point.join("game.bin")), None, "none runs");
+        let asked = SystemTime::now();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg0("/nowhere/ratarmount")
+            .args(["-c", "read line"])
+            .arg(&point)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let servers = loop {
+            match mounts.servers(&point.join("game.bin")) {
+                Some(servers) => break servers,
+                None => assert!(std::time::Instant::now() < until, "not seen"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let [server] = servers.as_slice() else {
+            panic!("{servers:?}");
+        };
+        assert_eq!(server.pid, child.id());
+        assert_eq!(server.command[0], "/nowhere/ratarmount");
+        let shell = Path::new("/bin/sh").canonicalize().unwrap();
+        assert_eq!(server.running.as_deref(), Some(shell.as_path()));
+        let off = match server.since.duration_since(asked) {
+            Ok(later) => later,
+            Err(earlier) => earlier.duration(),
+        };
+        assert!(off < Duration::from_secs(20), "{off:?}");
+        assert_eq!(mounts.servers(dir.path()), None, "not in the mount");
+    }
+
     /// However its Python is started, the archives behind a mount are known;
     /// a command that only has the name among its arguments is none.
     #[test]
@@ -679,6 +835,10 @@ mod tests {
             "/usr/bin/python3 /usr/local/bin/ratarmount",
             "/opt/py/bin/python -I -m ratarmount",
             "/opt/py/bin/python -I -E -s -m ratarmount",
+            "/opt/py/bin/python -I /opt/py/bin/ratarmount",
+            "/opt/py/bin/python3.14 -X utf8 -W ignore -B -I -m ratarmount",
+            "/opt/py/bin/python -Xutf8 -Wignore -Im ratarmount",
+            "python3 -mratarmount",
         ] {
             let line = format!(
                 "{program} -o allow_other --index-folders /var/index /games/a.zip /games/b.zip {}",
@@ -690,8 +850,19 @@ mod tests {
                 "{program}"
             );
         }
-        let other = words("/bin/cp -v /games/a.zip /opt/x /opt/ratarmount /games/psx/mounted");
-        assert!(archives_served(point, &[other]).is_empty());
+        for other in [
+            "/bin/cp -v /games/a.zip /opt/x /opt/ratarmount /games/psx/mounted",
+            "/bin/cp /opt/ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 /opt/tool.py /opt/ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -m tool ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -W ratarmount /opt/tool.py /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -c pass ratarmount /games/a.zip /games/psx/mounted",
+        ] {
+            assert!(
+                archives_served(point, &[words(other)]).is_empty(),
+                "{other}"
+            );
+        }
     }
 
     /// The shape of a real collection: a folder of archives shown by one

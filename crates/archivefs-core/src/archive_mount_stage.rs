@@ -201,6 +201,9 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if !unpackable && !ratarmount_installed() {
         return Some(false);
     }
+    // Asked every time: another Ratarmount may be set up meanwhile, and a
+    // choice for one game ends.
+    let may_mount = || unpackable || may_be_mounted_with(path).is_none();
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return Some(false);
     };
@@ -214,7 +217,7 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if let Some((fits, at)) = cache.lock().ok().and_then(|map| map.get(&key).copied())
         && (fits || at.elapsed() < RECHECK)
     {
-        return Some(fits);
+        return Some(fits && may_mount());
     }
     let fits = mounted_member(path, platform_id).is_ok();
     if let Ok(mut map) = cache.lock() {
@@ -223,7 +226,7 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
         }
         map.insert(key, (fits, Instant::now()));
     }
-    Some(fits)
+    Some(fits && may_mount())
 }
 
 /// The largest game read to judge it before Play; Spectrum tapes and
@@ -297,6 +300,8 @@ pub enum MountRefusal {
     ToolMissing,
     /// A complete disc, with a track over [`MAX_ZIPPED_TRACK_BYTES`].
     TooLarge,
+    /// The Ratarmount in use can read this ZIP wrongly; why and what helps.
+    FaultyReader(String),
     /// A readable ZIP on a disc system this route does not serve.
     NotFromZip,
     /// What the archive itself holds stops it, in [`mounted_member`]'s words.
@@ -337,8 +342,58 @@ pub fn mount_refusal(path: &Path, platform_id: &str) -> Option<MountRefusal> {
     match mounted_member(path, platform_id) {
         Err(why) if why == TRACK_TOO_LARGE => Some(MountRefusal::TooLarge),
         Err(why) => Some(MountRefusal::Contents(why)),
-        Ok(_) => (!ratarmount_installed()).then_some(MountRefusal::ToolMissing),
+        Ok(_) if !ratarmount_installed() => Some(MountRefusal::ToolMissing),
+        Ok(_) => may_be_mounted_with(path).map(MountRefusal::FaultyReader),
     }
+}
+
+/// Why no Ratarmount that is set up may mount `path` (see
+/// [`crate::ratarmount_runtime`]).
+pub fn faulty_reader(path: &Path) -> Option<String> {
+    RatarmountBackend::new(ratarmount_program()).refusal(path)
+}
+
+/// [`faulty_reader`], unless the person chose to play it once anyway.
+fn may_be_mounted_with(path: &Path) -> Option<String> {
+    if chosen_once(path) {
+        return None;
+    }
+    faulty_reader(path)
+}
+
+/// One game, as its file was when it was chosen, and when that was.
+type Once = Option<(PathBuf, u64, Option<std::time::SystemTime>, Instant)>;
+static ONCE: Mutex<Once> = Mutex::new(None);
+/// A start takes seconds; a choice that led to none does not linger.
+const ONCE_LASTS: Duration = Duration::from_secs(120);
+
+/// "Play once anyway": the next start of this game may use a Ratarmount that
+/// can read its ZIP wrongly. Ends with that start, is never saved, and counts
+/// for no checksum and no identification.
+pub fn play_once_although_faulty(path: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if let Ok(mut once) = ONCE.lock() {
+        *once = Some((
+            path.to_path_buf(),
+            metadata.len(),
+            metadata.modified().ok(),
+            Instant::now(),
+        ));
+    }
+}
+
+fn chosen_once(path: &Path) -> bool {
+    let Ok(once) = ONCE.lock() else {
+        return false;
+    };
+    once.as_ref().is_some_and(|(chosen, len, modified, at)| {
+        chosen == path
+            && at.elapsed() < ONCE_LASTS
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|now| now.len() == *len && now.modified().ok() == *modified)
+    })
 }
 
 static RATARMOUNT: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
@@ -361,7 +416,7 @@ pub(crate) fn ratarmount_installed() -> bool {
     {
         return installed;
     }
-    let installed = crate::command_available(&ratarmount_program());
+    let installed = RatarmountBackend::new(ratarmount_program()).available();
     *answer = Some((installed, Instant::now()));
     installed
 }
@@ -507,13 +562,23 @@ pub fn stage_archive_mount_for_launch(
     {
         return stage_unpacked(archive, platform_id, accept);
     }
-    stage_with(
+    let backend = RatarmountBackend::new(ratarmount_program());
+    if !chosen_once(archive) {
+        return stage_with(archive, platform_id, accept, &backend, &mount_base());
+    }
+    let staged = stage_with(
         archive,
         platform_id,
         accept,
-        &RatarmountBackend::new(ratarmount_program()),
+        &backend.although_faulty(),
         &mount_base(),
-    )
+    );
+    if staged.is_ok()
+        && let Ok(mut once) = ONCE.lock()
+    {
+        *once = None;
+    }
+    staged
 }
 
 fn is_rar(path: &Path) -> bool {

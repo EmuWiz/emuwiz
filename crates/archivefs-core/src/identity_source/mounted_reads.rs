@@ -68,6 +68,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`reads_right`] says of a pretended mount.
+    static PRETENDED_RIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 type Stamp = (u64, Option<SystemTime>);
 
 /// What an archive's own index says.
@@ -168,6 +174,54 @@ pub(crate) struct Member {
     one_at_a_time: bool,
 }
 
+/// Whether the program behind a mount point reads right, and when that was
+/// last asked.
+static READS_RIGHT: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+/// What was found out about a running program, by its process and its start.
+/// It stays true for as long as that process runs.
+static FOUND_OUT: Mutex<BTreeMap<(u32, u64), bool>> = Mutex::new(BTreeMap::new());
+
+/// Whether every program that serves `path` was tried and reads a ZIP right,
+/// so that its games need not be read one at a time. Not known counts as no.
+/// May start a program once: never on the window's thread.
+fn reads_right(mounts: &ArchiveMounts, path: &Path) -> bool {
+    #[cfg(test)]
+    if PRETENDED.with_borrow(Option::is_some) {
+        return PRETENDED_RIGHT.get();
+    }
+    let Some(point) = mounts.point_of(path) else {
+        return false;
+    };
+    let asked = || READS_RIGHT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, right)) = asked().get(point)
+        && at.elapsed() < MOUNTS_KEPT
+    {
+        return *right;
+    }
+    let right = mounts.servers(path).is_some_and(|servers| {
+        servers.iter().all(|server| {
+            let found = || FOUND_OUT.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = (server.pid, server.began);
+            if let Some(right) = found().get(&key) {
+                return *right;
+            }
+            let answer = server.running.as_deref().and_then(|running| {
+                crate::ratarmount_runtime::running_one_reads_right(
+                    &server.command,
+                    running,
+                    server.since,
+                )
+            });
+            if let Some(right) = answer {
+                found().insert(key, right);
+            }
+            answer == Some(true)
+        })
+    });
+    asked().insert(point.to_path_buf(), (Instant::now(), right));
+    right
+}
+
 /// `path` as its archive knows it; `None` when it is not in an archive mount
 /// or it cannot be told which one archive it is from.
 pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Member> {
@@ -181,7 +235,8 @@ pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Memb
     let never = AtomicBool::new(false);
     let cancel = cancel.unwrap_or(&never);
     let mut found = None;
-    for origin in mounts_now().origins(path) {
+    let mounts = mounts_now();
+    for origin in mounts.origins(path) {
         let Some(name) = origin.member.as_deref().and_then(Path::to_str) else {
             continue;
         };
@@ -192,7 +247,7 @@ pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Memb
                 found = Some(Member {
                     file: path.to_path_buf(),
                     crc32: *crc32,
-                    one_at_a_time: index.uncompressed,
+                    one_at_a_time: index.uncompressed && !reads_right(&mounts, path),
                     archive: origin.file,
                 });
             }
@@ -500,11 +555,12 @@ impl Drop for Turn {
 }
 
 impl Member {
-    /// TEMPORARY, until the mount program is corrected: Python 3.12's ZIP
-    /// reader returns wrong bytes of an uncompressed file when another file
-    /// of the same ZIP is read in between. So of such a ZIP, and of no other
-    /// archive, EmuWiz reads one file at a time for a checksum. It cannot
-    /// hold back other programs; [`Self::agrees`] is what protects.
+    /// Some versions of Python's ZIP reader return wrong bytes of an
+    /// uncompressed file when another file of the same ZIP is read in
+    /// between. So of such a ZIP, and of no other archive, EmuWiz reads one
+    /// file at a time, unless the program that serves the mount was tried and
+    /// reads right ([`reads_right`]). It cannot hold back other programs;
+    /// [`Self::agrees`] is what protects.
     /// `None` when `cancel` was raised while waiting.
     pub(crate) fn wait_for_turn(&self, cancel: Option<&AtomicBool>) -> Option<Turn> {
         if !self.one_at_a_time {
@@ -847,6 +903,28 @@ mod tests {
             read([wrong, right], &dir.path().join("loose.hdf")),
             Ok(wrong)
         );
+    }
+
+    /// A mount whose program reads right is read by several at once; what is
+    /// read is compared all the same.
+    #[test]
+    fn a_mount_that_reads_right_makes_nobody_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        std::fs::create_dir(&point).unwrap();
+        stored_zip(&zip, &[("A.bin", &[7; 9000]), ("B.bin", b"b")]);
+        pretend(&point, &zip);
+        PRETENDED_RIGHT.set(true);
+        let (a, b) = (point.join("A.bin"), point.join("B.bin"));
+        let _first = member_at(&a, None).unwrap().wait_for_turn(None).unwrap();
+        assert!(member_at(&b, None).unwrap().wait_for_turn(None).is_some());
+        assert!(matches!(turn_for_a_short_read(&b), Ok(None)));
+        look_up(&b);
+        assert!(matches!(turn_now(&b), Now::Yes(None)));
+        std::fs::write(&b, b"x").unwrap();
+        let read = hash_file(&b, &TrustedRoots::none(), None);
+        assert!(read.unwrap_err().detail().contains("not reliable"));
+        PRETENDED_RIGHT.set(false);
     }
 
     /// A TAR keeps no checksums, and listing it would read all of it.
