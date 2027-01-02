@@ -149,6 +149,7 @@ mod museum_library;
 mod museum_own;
 mod museum_starts;
 mod page_reads;
+mod playlist_repair_card;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,

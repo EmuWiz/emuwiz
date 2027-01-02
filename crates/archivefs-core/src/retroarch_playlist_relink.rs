@@ -271,6 +271,23 @@ pub fn relink_text(
     text: &str,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<Option<(String, usize)>, String> {
+    relink_text_with(text, moves, true)
+}
+
+/// [`relink_text`] that never touches a label: only the game paths change.
+/// A playlist repair uses it, so every title stays as the person has it.
+pub fn relink_paths_only(
+    text: &str,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Option<(String, usize)>, String> {
+    relink_text_with(text, moves, false)
+}
+
+fn relink_text_with(
+    text: &str,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    follow_labels: bool,
+) -> Result<Option<(String, usize)>, String> {
     let mut value: Value = serde_json::from_str(text).map_err(|_| LEGACY_REASON.to_string())?;
     let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
         return Err("JSON without an items list".into());
@@ -294,7 +311,12 @@ pub fn relink_text(
         });
         if let Some(new) = moved {
             let mut new_path = new.to_string_lossy().into_owned();
-            if let Some(member) = member {
+            // A member names a file inside an archive: it stays only while the
+            // new file is an archive too (an archive re-pointed at the plain
+            // file it held has no member any more).
+            if let Some(member) = member
+                && !(is_archive_name(file) && !is_archive_name(&new.to_string_lossy()))
+            {
                 new_path.push('#');
                 new_path.push_str(member);
             }
@@ -302,7 +324,8 @@ pub fn relink_text(
             // The label follows the file name only while it is the title
             // RetroArch derived from the old name; a label the person edited
             // stays. The same rule runs backwards on Undo.
-            if let Some(game) = listed_game(file, |game| moves.contains_key(game))
+            if follow_labels
+                && let Some(game) = listed_game(file, |game| moves.contains_key(game))
                 && game == Path::new(file)
                 && let Some(new_file) = moves.get(game)
                 && let Some(label) = item.get("label").and_then(Value::as_str)
@@ -333,6 +356,14 @@ pub fn relink_text(
     let mut out = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
     out.push('\n');
     Ok(Some((out, changed)))
+}
+
+/// Whether a path names an archive RetroArch opens members of.
+pub(crate) fn is_archive_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".zip", ".7z", ".rar"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 /// The label RetroArch gives a game: its file name without the extension.

@@ -322,6 +322,18 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "Read-only: lists where the artwork and manuals of a rename in which games traded names lie, and where they belong; writes and fetches nothing.",
     ),
     brief(
+        "playlist-repair-preview",
+        "Read-only: lists, for each RetroArch playlist entry whose game file is gone, where the game went and how sure that is; changes no playlist and scans nothing.",
+    ),
+    brief(
+        "playlist-repair-apply",
+        "Re-points the ticked RetroArch playlist entries exactly as one preview showed (--fingerprint); keeps a copy of each list; refuses while RetroArch runs.",
+    ),
+    brief(
+        "playlist-repair-undo",
+        "Takes a playlist repair back: each list returns byte for byte from its copy.",
+    ),
+    brief(
         "rename-picture-repair",
         "Repairs those pictures and manuals exactly as one preview showed (--preview <fingerprint>), or takes it back (--undo); nothing is deleted.",
     ),
