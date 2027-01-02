@@ -924,3 +924,47 @@ fn a_folder_that_is_a_link_is_confirmed_once_and_only_for_where_it_leads() {
     assert!(!still_applies(&lib.store, &bee, C64));
     assert!(still_applies(&lib.store, &plain.join("Ant.d64"), C64));
 }
+
+/// A game whose system was saved from a folder's name, and which a catalogue
+/// of that system lists exactly: confirming the folder as another system
+/// leaves it, by the person or by name, and the page says why.
+#[test]
+fn a_folder_never_takes_a_game_from_the_system_its_catalogue_match_is_of() {
+    for source in ["folder_alias", "folder_name_auto", "confirmed_folder"] {
+        let mut lib = Lib::new();
+        lib.game("C64/Plain.tap", Some((C64, "folder_alias")));
+        let listed = lib.game("C64/Listed.tap", Some(("ZX Spectrum", source)));
+        let unlisted = lib.game("C64/Unlisted.tap", Some(("ZX Spectrum", source)));
+        rusqlite::Connection::open(lib.db.path())
+            .unwrap()
+            .execute(
+                "INSERT INTO library_dat_identities (archive_id, dat_source_id, \
+                 verification_state, completeness, audited_at, facts_json, created_at, \
+                 updated_at) VALUES (?1, 'a-list', 'verified_single_match', 'exhaustive', \
+                 'now', ?2, 'now', 'now')",
+                rusqlite::params![listed, b"{}".as_slice()],
+            )
+            .unwrap();
+        let folder = lib.root.join("C64");
+
+        assert!(
+            matches!(
+                lib.db.confirm_folder_platform(listed, C64, true).unwrap(),
+                ConfirmOutcome::Conflict { .. }
+            ),
+            "{source}"
+        );
+        let samples = review_samples(&lib.db, &folder, C64).unwrap();
+        let named = samples
+            .conflicts
+            .iter()
+            .find(|game| game.path.ends_with("Listed.tap"))
+            .expect("named");
+        assert_eq!(named.evidence, Evidence::VerifiedCatalogue, "{source}");
+
+        let done = confirm(&mut lib.db, &lib.store, &[(folder, C64.into())]).unwrap();
+        assert_eq!(done.conflicts.len(), 1, "{source}: {done:?}");
+        assert_eq!(lib.current(listed), pair("ZX Spectrum", source));
+        assert_eq!(lib.current(unlisted), pair(C64, "confirmed_folder"));
+    }
+}

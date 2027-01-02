@@ -1181,6 +1181,11 @@ pub fn review_samples(
             }
             continue;
         }
+        let source = if game.in_catalogue && source != crate::database::MANUAL_PLATFORM_SOURCE {
+            crate::database::VERIFIED_DAT_PLATFORM_SOURCE
+        } else {
+            source.as_str()
+        };
         let target = if crate::database::confirmed_folders::own_content_beats_folder(source) {
             &mut samples.conflicts
         } else {
@@ -1237,6 +1242,9 @@ pub(crate) fn fate(game: &FolderGame, rules: &[Rule], folder: &Path, platform: &
         return Fate::Change { guess: false };
     };
     if source == crate::database::MANUAL_PLATFORM_SOURCE {
+        return Fate::Kept;
+    }
+    if game.in_catalogue && current != platform {
         return Fate::Kept;
     }
     // A rule made from a folder's name never replaces what a person set.

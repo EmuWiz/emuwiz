@@ -29,6 +29,8 @@ pub struct FolderGame {
     pub direct: bool,
     /// The current system and where it came from.
     pub current: Option<(String, String)>,
+    /// A catalogue of the current system lists exactly this file.
+    pub in_catalogue: bool,
 }
 
 /// What confirming one game's system did.
@@ -146,7 +148,10 @@ impl Database {
 
     fn folder_games(&self, prefix: Option<&[u8]>, with_missing: bool) -> Result<Vec<FolderGame>> {
         let sql = "SELECT a.id, a.absolute_path_cached, s.path, a.archive_kind, p.platform, p.source, \
-             s.removed_from_config_at IS NULL \
+             s.removed_from_config_at IS NULL, \
+             a.id IN (SELECT archive_id FROM library_dat_identities \
+                      WHERE verification_state = 'verified_single_match' \
+                      AND revision_marked_stale = 0) \
              FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE (?2 OR a.last_verified_missing_at IS NULL) \
@@ -167,12 +172,13 @@ impl Database {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, bool>(6)?,
+                    row.get::<_, bool>(7)?,
                 ))
             })
             .map_err(|error| db_error("failed to look up games in a folder", error))?;
         let mut games = Vec::new();
         for row in rows {
-            let (archive_id, path, root, kind, platform, source, source_configured) =
+            let (archive_id, path, root, kind, platform, source, source_configured, in_catalogue) =
                 row.map_err(|error| db_error("failed to read a game in a folder", error))?;
             games.push(FolderGame {
                 archive_id,
@@ -181,6 +187,7 @@ impl Database {
                 source_configured,
                 direct: kind == "direct_game_image",
                 current: platform.zip(source),
+                in_catalogue,
             });
         }
         Ok(games)
@@ -383,6 +390,14 @@ impl Database {
             if source == MANUAL_PLATFORM_SOURCE {
                 return Ok(ConfirmOutcome::OwnChoice);
             }
+            // The system of an exact catalogue match stays, though the system
+            // itself was saved from a folder.
+            if current_platform != platform && self.is_in_a_catalogue(archive_id)? {
+                return Ok(ConfirmOutcome::Conflict {
+                    platform: current_platform.clone(),
+                    source: super::VERIFIED_DAT_PLATFORM_SOURCE.to_string(),
+                });
+            }
             // Another folder's confirmation is replaced: only the nearest
             // confirmed folder is applied to a game.
             // A confirmation from a folder's name only replaces what a name or
@@ -424,6 +439,19 @@ impl Database {
         };
         self.replace_current_platform(archive_id, platform, source)?;
         Ok(ConfirmOutcome::Confirmed)
+    }
+
+    /// Whether a catalogue of the game's system lists exactly this file.
+    fn is_in_a_catalogue(&self, archive_id: i64) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM library_dat_identities WHERE archive_id = ?1 \
+                 AND verification_state = 'verified_single_match' \
+                 AND revision_marked_stale = 0)",
+                params![archive_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("failed to look up a game's catalogue match", error))
     }
 
     /// Takes a folder confirmation back for one game: what it was before
