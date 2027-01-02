@@ -92,7 +92,7 @@ fn fixture() -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("amiga");
     fs::create_dir(&source).unwrap();
-    let game = source.join("StuntRacer_v1.hdf");
+    let game = source.join("StuntRacer_v1.lha");
     fs::write(&game, b"image").unwrap();
     let config = Config {
         source_folders: vec![source],
@@ -167,8 +167,8 @@ fn an_undone_title_stays_undone_also_after_a_rename_and_an_older_version() {
     fs::write(&file, serde_json::to_string(&older).unwrap()).unwrap();
 
     let facts = TitleFacts::beside(f.database.path());
-    let renamed = Path::new("/elsewhere/Another Name.hdf");
-    let moved = Path::new("/elsewhere/StuntRacer_v1.hdf");
+    let renamed = Path::new("/elsewhere/Another Name.lha");
+    let moved = Path::new("/elsewhere/StuntRacer_v1.lha");
     assert!(facts.was_undone(game, renamed, "Stunt Racer"), "renamed");
     assert!(facts.was_undone(game + 7, moved, "Stunt Racer"), "moved");
     assert!(!facts.was_undone(game, &f.game, "Another Title"));
