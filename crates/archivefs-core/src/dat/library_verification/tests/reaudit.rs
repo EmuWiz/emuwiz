@@ -5168,6 +5168,61 @@ mod first_matching {
             )
         }
 
+        /// Its list comes back under a number where none was in use and lacks
+        /// the game now: the result stands under an id of its own, once, and is
+        /// asked for. It ends with the answer, another list's match or "in
+        /// none".
+        #[test]
+        fn a_result_under_an_id_of_its_own_is_asked_again_and_ends_with_the_answer() {
+            use crate::dat::reaudit::carry_over_then_mark;
+            for found in [true, false] {
+                let mut c = c64_checked_against_one_list();
+                let before = counts_of(&c);
+                let (_, content) = c.dats[0].2.remove(0);
+                (c.dats[0].2).push(("Newly Listed".into(), tape("Newly Listed")));
+                c.dats[0].0 = "new-number".into();
+                let other = if found { content } else { tape("Nobody") };
+                add_list(&mut c, "c64-beside", "Arcade", ("Found Here", other));
+                let registry = c.registry();
+                let mut lists = crate::dat::configured_catalogues::configured_catalogues(
+                    inputs_for(&registry, &c.f),
+                );
+                lists.get_mut("new-number").unwrap().display_name =
+                    format!("TOSEC: {}", c.dats[0].1);
+                let (new, gone) = (["new-number".to_string()], ["c64-adventure".to_string()]);
+                let back = BTreeSet::from(new.clone());
+                carry_over_then_mark(&c.f.db, &lists, &Default::default(), &new, &gone, &back)
+                    .unwrap();
+                let rows = rows_of(&c, 1);
+                assert!(
+                    matches!(&rows[..], [(id, _)] if id.starts_with("kept-list:")),
+                    "{rows:?}"
+                );
+                // `counts_of` checks that every game is counted once.
+                let counts = counts_of(&c);
+                assert_eq!(counts.verified, before.verified, "{counts:?}");
+                assert!(is_planned(&c.plan(), 1), "it is asked again");
+
+                let stopped = AtomicBool::new(true);
+                c.run(&c.plan().plan, &stopped, &|_| {});
+                assert_eq!(rows_of(&c, 1), rows, "no answer yet");
+                c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                let rows = rows_of(&c, 1);
+                assert!(
+                    !rows.iter().any(|(id, _)| id.starts_with("kept-list:")),
+                    "{rows:?}"
+                );
+                let lost = usize::from(!found);
+                assert_eq!(counts_of(&c).verified, before.verified - lost, "{rows:?}");
+                assert_eq!(
+                    c.not_listed_rows().iter().any(|row| row.0 == 1),
+                    !found,
+                    "{rows:?}"
+                );
+                assert!(!is_planned(&c.plan(), 1), "answered");
+            }
+        }
+
         /// The new revision of its list still has the dump once, another list
         /// has it twice: whatever that settles, the game stays verified.
         #[test]
