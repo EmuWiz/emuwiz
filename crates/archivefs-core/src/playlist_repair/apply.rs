@@ -119,6 +119,9 @@ pub struct Applied {
     pub logs_moved: usize,
     /// (log, why) of the play-time logs left where they are.
     pub logs_left: Vec<(PathBuf, String)>,
+    /// Why the repair ended before it was done. What it had changed by then
+    /// is in its record, for Undo.
+    pub stopped: Option<String>,
 }
 
 pub const RUNNING: &str = "RetroArch is running and rewrites its playlists when it closes: close it and try again. Nothing was changed.";
@@ -227,23 +230,33 @@ fn keep_backup(list: &Path, stamp: u64, bytes: &[u8]) -> Result<PathBuf, String>
     Err("could not keep a backup: no free backup name".into())
 }
 
+/// One list to write: its text now and as it will be.
+struct Work {
+    plan: usize,
+    before: String,
+    after: String,
+    after_sha256: String,
+    entries: usize,
+}
+
 /// Writes what the plans say into their lists. `running` is whether the front
-/// end runs now (passed in so tests need no process).
+/// end runs now (passed in so tests need no process); `logs_of` names the
+/// play-time logs folder a list belongs to.
 pub fn apply(
     folder: &Path,
     operation: &str,
     plans: &[ListPlan],
     running: bool,
     now: u64,
-    logs_root: Option<&Path>,
+    logs_of: &dyn Fn(&Path) -> Option<PathBuf>,
 ) -> Result<Applied, String> {
-    apply_watching(folder, operation, plans, running, &|| false, now, logs_root)
+    apply_watching(folder, operation, plans, running, &|| false, now, logs_of)
 }
 
 /// [`apply`] that asks `opened_since` before each list is written, so a front
 /// end started after the repair began is not written under: that list and
 /// every later one stay exactly as they are, and what was written stays
-/// recorded for Undo.
+/// recorded for Undo. An `Err` means that nothing was changed.
 pub fn apply_watching(
     folder: &Path,
     operation: &str,
@@ -251,7 +264,7 @@ pub fn apply_watching(
     running: bool,
     opened_since: &dyn Fn() -> bool,
     now: u64,
-    logs_root: Option<&Path>,
+    logs_of: &dyn Fn(&Path) -> Option<PathBuf>,
 ) -> Result<Applied, String> {
     if running {
         return Err(RUNNING.into());
@@ -269,13 +282,6 @@ pub fn apply_watching(
     };
     // Look at every list first; only lists that are exactly what the preview
     // read and that really change are written.
-    struct Work {
-        plan: usize,
-        before: String,
-        after: String,
-        after_sha256: String,
-        entries: usize,
-    }
     let mut work: Vec<Work> = Vec::new();
     for (number, plan) in plans.iter().enumerate() {
         let skip = |applied: &mut Applied, why: String| {
@@ -344,62 +350,95 @@ pub fn apply_watching(
         logs: Vec::new(),
     };
     save(folder, &record)?;
+    if let Err(why) = write(
+        folder,
+        &mut record,
+        &work,
+        opened_since,
+        now,
+        logs_of,
+        &mut applied,
+    ) {
+        applied.stopped = Some(why);
+    }
+    Ok(applied)
+}
+
+/// Replaces the lists of `record` one by one, then lets the play-time logs
+/// follow. Ends at the first step that cannot be recorded.
+fn write(
+    folder: &Path,
+    record: &mut Record,
+    work: &[Work],
+    opened_since: &dyn Fn() -> bool,
+    now: u64,
+    logs_of: &dyn Fn(&Path) -> Option<PathBuf>,
+    applied: &mut Applied,
+) -> Result<(), String> {
     for (number, item) in work.iter().enumerate() {
-        let list = &plans[item.plan].playlist;
+        let list = record.lists[number].playlist.clone();
         if opened_since() {
             record.lists[number].state = State::Skipped;
             applied.skipped.push((
-                list.clone(),
+                list,
                 "RetroArch was opened while the repair ran; left exactly as it is".into(),
             ));
-            save(folder, &record)?;
+            save(folder, record)?;
             continue;
         }
-        let step = keep_backup(list, now, item.before.as_bytes()).and_then(|backup| {
+        let step = keep_backup(&list, now, item.before.as_bytes()).and_then(|backup| {
             record.lists[number].backup = backup;
             // The backup's name is on disk before the list is replaced.
-            save(folder, &record)?;
-            crate::atomic_write_text(list, &item.after)
+            save(folder, record)?;
+            crate::atomic_write_text(&list, &item.after)
                 .map_err(|error| format!("not rewritten: {error}"))
         });
         match step {
             Ok(()) => {
                 record.lists[number].state = State::Written;
-                applied.written.push(list.clone());
+                applied.written.push(list);
                 applied.entries += item.entries;
-                save(folder, &record)?;
             }
             Err(why) => {
                 record.lists[number].state = State::Skipped;
-                applied.skipped.push((list.clone(), why));
-                save(folder, &record)?;
+                applied.skipped.push((list, why));
             }
         }
+        save(folder, record)?;
     }
-    if let Some(root) = logs_root {
-        let written: Vec<&BTreeMap<PathBuf, PathBuf>> = record
-            .lists
-            .iter()
-            .filter(|item| item.state == State::Written)
-            .map(|item| &item.moves)
-            .collect();
-        let plan = logs::plan(root, &written);
-        applied.logs_left = plan.left;
+    // Each list with the logs of the RetroArch it belongs to.
+    let mut by_logs: BTreeMap<PathBuf, Vec<(&Path, &BTreeMap<PathBuf, PathBuf>)>> = BTreeMap::new();
+    for item in &record.lists {
+        if item.state == State::Written
+            && let Some(logs) = logs_of(&item.playlist)
+        {
+            by_logs
+                .entry(logs)
+                .or_default()
+                .push((&item.playlist, &item.moves));
+        }
+    }
+    let plans: Vec<logs::LogPlan> = by_logs
+        .iter()
+        .map(|(logs, lists)| logs::plan(logs, lists))
+        .collect();
+    for plan in plans {
+        applied.logs_left.extend(plan.left);
         for step in plan.moves {
             // The intention is on disk before the log is renamed.
             record.logs.push(step.clone());
-            save(folder, &record)?;
+            save(folder, record)?;
             match logs::rename_no_replace(&step.from, &step.to) {
                 Ok(()) => applied.logs_moved += 1,
                 Err(why) => {
                     record.logs.pop();
-                    save(folder, &record)?;
                     applied.logs_left.push((step.from, why));
+                    save(folder, record)?;
                 }
             }
         }
     }
-    Ok(applied)
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -427,6 +466,11 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
             continue;
         }
         let list = &item.playlist;
+        if item.state == State::Started && item.backup.as_os_str().is_empty() {
+            // Its copy is recorded before it is replaced: it never was.
+            record.lists[number].state = State::Skipped;
+            continue;
+        }
         if !std::fs::symlink_metadata(list).is_ok_and(|meta| meta.file_type().is_file()) {
             done.left
                 .push((list.clone(), "it is not a playlist file now".into()));
@@ -440,7 +484,11 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
         let now_sha = sha256_hex(&bytes);
         if now_sha == item.before_sha256 {
             // The replacement never happened, or it is already back.
-            record.lists[number].state = State::Undone;
+            record.lists[number].state = if item.state == State::Started {
+                State::Skipped
+            } else {
+                State::Undone
+            };
             continue;
         }
         if now_sha == item.after_sha256 {
@@ -510,9 +558,23 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
             Err(why) => done.left.push((list.clone(), why)),
         }
     }
-    // The play-time logs go back to the names they had, never over anything.
+    // The play-time logs go back to the names they had, never over anything,
+    // and only with their list: one that keeps the new paths needs them as
+    // they are. Those stay in the record for a later Undo.
+    let back = |list: &ListRecord| matches!(list.state, State::Undone | State::Skipped);
     let mut still_to_put_back = Vec::new();
     for step in record.logs.clone() {
+        let list_is_back = match &step.list {
+            Some(list) => record
+                .lists
+                .iter()
+                .all(|item| item.playlist != *list || back(item)),
+            None => record.lists.iter().all(back),
+        };
+        if !list_is_back {
+            still_to_put_back.push(step);
+            continue;
+        }
         if std::fs::symlink_metadata(&step.to).is_ok() {
             match logs::rename_no_replace(&step.to, &step.from) {
                 Ok(()) => done.logs_back += 1,
@@ -525,6 +587,9 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
         }
     }
     record.logs = still_to_put_back;
-    save(folder, &record)?;
+    if let Err(why) = save(folder, &record) {
+        // The lists are back all the same; Undo can be pressed again.
+        done.left.push((record_path(folder, operation)?, why));
+    }
     Ok(done)
 }
