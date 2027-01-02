@@ -47,7 +47,9 @@ pub(in crate::gui_v2) fn show(app: &mut App, ui: &mut egui::Ui, game: &Game) {
                 ui.data_mut(|data| data.remove::<String>(note));
                 workflows.read_game_again(ui.ctx());
             }
-            Err(why) => ui.data_mut(|data| data.insert_temp(note, why)),
+            Err(why) => {
+                ui.data_mut(|data| data.insert_temp(note, why));
+            }
         }
     }
     if let Some(why) = ui.data(|data| data.get_temp::<String>(note)) {
