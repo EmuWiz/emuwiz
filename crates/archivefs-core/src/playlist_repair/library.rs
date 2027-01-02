@@ -72,10 +72,11 @@ pub fn where_files_went(moves: &[(PathBuf, PathBuf)]) -> BTreeMap<PathBuf, PathB
 
 /// Reads the evidence. `journal_dir` is the rename journals' folder.
 pub fn evidence(database: &Path, journal_dir: &Path) -> Result<Evidence, String> {
-    let mut evidence = Evidence::default();
-    evidence.renamed = where_files_went(&crate::catalogue_supersession::applied_renames_in_order(
-        journal_dir,
-    ));
+    let moves = crate::catalogue_supersession::applied_renames_in_order(journal_dir);
+    let mut evidence = Evidence {
+        renamed: where_files_went(&moves),
+        ..Evidence::default()
+    };
 
     let connection = open_read_only_connection(database).map_err(|error| error.to_string())?;
     let mut ids: BTreeMap<i64, PathBuf> = BTreeMap::new();

@@ -53,14 +53,16 @@ fn kind_of<'a>(preview: &'a Preview, old: &str) -> &'a Kind {
 
 #[test]
 fn a_journal_says_where_a_renamed_file_went() {
-    let mut evidence = Evidence::default();
-    evidence.renamed = library::where_files_went(&[
-        ("/old/gb/A.gb".into(), "/new/gb/A (World).gb".into()),
-        (
-            "/new/gb/A (World).gb".into(),
-            "/new/gb/A (World) (Rev 1).gb".into(),
-        ),
-    ]);
+    let evidence = Evidence {
+        renamed: library::where_files_went(&[
+            ("/old/gb/A.gb".into(), "/new/gb/A (World).gb".into()),
+            (
+                "/new/gb/A (World).gb".into(),
+                "/new/gb/A (World) (Rev 1).gb".into(),
+            ),
+        ]),
+        ..Evidence::default()
+    };
     let lists = [list("gb.lpl", vec![entry("/old/gb/A.gb", None)])];
     let got = run(&lists, &evidence, &[("/new/gb/A (World) (Rev 1).gb", 10)]);
     assert_eq!(

@@ -230,6 +230,9 @@ fn keep_backup(list: &Path, stamp: u64, bytes: &[u8]) -> Result<PathBuf, String>
     Err("could not keep a backup: no free backup name".into())
 }
 
+/// A written list with its old-to-new game paths.
+type ListMoves<'a> = (&'a Path, &'a BTreeMap<PathBuf, PathBuf>);
+
 /// One list to write: its text now and as it will be.
 struct Work {
     plan: usize,
@@ -407,7 +410,7 @@ fn write(
         save(folder, record)?;
     }
     // Each list with the logs of the RetroArch it belongs to.
-    let mut by_logs: BTreeMap<PathBuf, Vec<(&Path, &BTreeMap<PathBuf, PathBuf>)>> = BTreeMap::new();
+    let mut by_logs: BTreeMap<PathBuf, Vec<ListMoves<'_>>> = BTreeMap::new();
     for item in &record.lists {
         if item.state == State::Written
             && let Some(logs) = logs_of(&item.playlist)
