@@ -53,7 +53,7 @@ impl Database {
         let read = || -> rusqlite::Result<(Vec<String>, bool)> {
             let collections = self
                 .connection
-                .prepare_cached(
+                .prepare(
                     "SELECT c.name FROM game_collection_items i \
                      JOIN game_collections c ON c.id = i.collection_id \
                      JOIN archives a ON a.id = i.archive_id AND a.created_at = i.archive_created_at \
@@ -63,7 +63,7 @@ impl Database {
                 .collect::<rusqlite::Result<_>>()?;
             let details = self
                 .connection
-                .prepare_cached("SELECT 1 FROM screenscraper_enrichments WHERE archive_id = ?1")?
+                .prepare("SELECT 1 FROM screenscraper_enrichments WHERE archive_id = ?1")?
                 .exists([id])?;
             Ok((collections, details))
         };
@@ -75,7 +75,7 @@ impl Database {
     pub(crate) fn checked_sha1_of(&self, id: i64, size: u64) -> Result<Option<String>> {
         let sha1 = "json_extract(facts_json, '$.audited_hashes.sha1')";
         self.connection
-            .prepare_cached(&format!(
+            .prepare(&format!(
                 "SELECT {sha1} FROM library_dat_identities WHERE archive_id = ?1 \
                  AND json_extract(facts_json, '$.audit_file.size_bytes') = ?2 \
                  AND {sha1} IS NOT NULL LIMIT 1"
