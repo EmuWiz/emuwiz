@@ -7,7 +7,7 @@
 use super::*;
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_support::{CatalogueSupport, arcade_machine};
-use archivefs_core::dat::collection_counts::{Buckets, WaitingFor};
+use archivefs_core::dat::collection_counts::{Buckets, REASON_FORMAT_NOT_COVERED, WaitingFor};
 use archivefs_core::dat::consulted_lists::{LeftOut, SystemLists};
 use std::collections::BTreeMap;
 
@@ -56,6 +56,8 @@ pub(super) struct SystemRow {
     /// Why games were never checked, and what "Other" is made of.
     pub(super) detail: String,
     pub(super) lists: SystemLists,
+    /// Files of a kind none of its lists names (Amiga hard-disk images, say).
+    pub(super) kind_not_listed: usize,
 }
 
 fn state_words(state: CatalogueSupport) -> &'static str {
@@ -116,6 +118,30 @@ fn add(into: &mut Buckets, more: &Buckets) {
     for (why, count) in &more.waiting {
         *into.waiting.entry(*why).or_default() += count;
     }
+    for (why, count) in &more.unsettled_reasons {
+        *into.unsettled_reasons.entry(why.clone()).or_default() += count;
+    }
+}
+
+fn kind_not_listed(parts: &Buckets) -> usize {
+    parts
+        .unsettled_reasons
+        .get(REASON_FORMAT_NOT_COVERED)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The next step for files no installed list can name.
+fn kind_not_listed_sentence(system: &str, files: usize) -> String {
+    let which = if files == 1 {
+        "1 file is of a kind".to_owned()
+    } else {
+        format!("{files} files are of a kind")
+    };
+    format!(
+        "{system}: {which} none of the installed lists covers. Checking again will not help; \
+         a list for that kind of file would."
+    )
 }
 
 /// One row for each system the library or the count knows, by name.
@@ -178,6 +204,7 @@ pub(super) fn rows(
             standing: by_system.map(|_| Standing::of(&parts)),
             detail: detail(&parts),
             lists: system.lists.clone(),
+            kind_not_listed: kind_not_listed(&parts),
         });
     }
     // Counted games the coverage has no system for are shown too, so the rows
@@ -196,6 +223,7 @@ pub(super) fn rows(
             standing: Some(Standing::of(parts)),
             detail: detail(parts),
             lists: SystemLists::default(),
+            kind_not_listed: kind_not_listed(parts),
         });
     }
     rows.sort_by_key(|row| row.name.to_lowercase());
@@ -213,7 +241,9 @@ pub(super) fn matches(row: &SystemRow, search: &str, filter: Filter) -> bool {
         && match filter {
             Filter::All => true,
             Filter::NeedsCatalogue => row.catalogue != "Installed" && row.catalogue != NOT_NEEDED,
-            Filter::HasUnidentified => standing.no_match + standing.never_checked > 0,
+            Filter::HasUnidentified => {
+                standing.no_match + standing.never_checked + row.kind_not_listed > 0
+            }
             Filter::NeedsChoice => standing.needs_choice > 0,
         }
 }
@@ -302,7 +332,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                             ui.strong(heading);
                         }
                         ui.end_row();
-                        for row in shown {
+                        for row in &shown {
                             ui.label(&row.name);
                             let catalogue = match row.link {
                                 Some(link) if row.catalogue != "Installed" => {
@@ -355,6 +385,14 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                         }
                     });
             });
+        for row in shown.iter().filter(|row| row.kind_not_listed > 0) {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(kind_not_listed_sentence(&row.name, row.kind_not_listed));
+                if ui.button("Show its lists").clicked() {
+                    ui_state.system_lists = Some(row.name.clone());
+                }
+            });
+        }
         if let Some(row) = rows
             .iter()
             .find(|row| ui_state.system_lists.as_ref() == Some(&row.name))
@@ -469,6 +507,25 @@ mod tests {
         );
         assert!(rows.iter().any(|r| r.name == "System not known yet"));
         assert!(rows.iter().any(|r| r.name == "PlayStation"));
+    }
+
+    #[test]
+    fn files_of_a_kind_no_list_covers_are_counted_and_lead_to_the_lists() {
+        // The words a check saves, through the shared reading of them.
+        let reason = archivefs_core::dat::collection_counts::plain_unsettled_reason(
+            "Format not represented by this catalogue or unsupported container",
+        );
+        let mut amiga = parts(0, 0, 0, 3);
+        amiga.unsettled_reasons = BTreeMap::from([(reason, 2), ("another".to_owned(), 1)]);
+        let counted = BTreeMap::from([("Amiga".to_owned(), amiga)]);
+        let rows = rows(&[covered("Amiga")], Some(&counted));
+        assert_eq!(rows[0].kind_not_listed, 2);
+        assert!(matches(&rows[0], "", Filter::HasUnidentified));
+        assert!(
+            kind_not_listed_sentence("Amiga", 2)
+                .starts_with("Amiga: 2 files are of a kind none of the installed lists covers.")
+        );
+        assert!(kind_not_listed_sentence("Amiga", 1).starts_with("Amiga: 1 file is of a kind"));
     }
 
     #[test]
