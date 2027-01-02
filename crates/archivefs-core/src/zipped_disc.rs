@@ -36,10 +36,7 @@ pub fn xbox_disc_of_size(bytes: u64) -> Option<XboxDisc> {
 /// ZIP could not be looked into, `Some(None)` when it holds no such image.
 #[must_use]
 pub fn xbox_disc_in_zip(path: &Path) -> Option<Option<XboxDisc>> {
-    let mut file =
-        crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none())
-            .ok()?
-            .into_file();
+    let mut file = crate::scan_links::open_scanned_row(path).ok()?.into_file();
     let members = zip_index(&mut file, MAX_ONE_DISC_ENTRIES)?;
     let mut discs = members.iter().filter(|(name, _)| {
         Path::new(name)

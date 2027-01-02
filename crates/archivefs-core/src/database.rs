@@ -8102,6 +8102,16 @@ impl Database {
         Ok(())
     }
 
+    fn has_inspection_retry_mark(&self, archive_id: i64) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT last_known_health = ?2 FROM archives WHERE id = ?1",
+                params![archive_id, crate::ArchiveHealth::RetryAvailable.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("failed to read an inspection retry mark", error))
+    }
+
     /// Retires the current platform assignment of `archive_id` when it is
     /// detector-owned ([`is_detector_owned_source`]), leaving the row in the
     /// history (`is_current = 0`) and inserting nothing, so the archive
@@ -9714,7 +9724,7 @@ impl Database {
             }
             seen_ids.push(*archive_id);
             seen_paths.insert(key);
-            assign_platform_for_scanned_archive(self, folder, archive, *archive_id, true)?;
+            assign_platform_for_scanned_archive(self, folder, archive, *archive_id, true, false)?;
             // Only an Xbox disc confirmed since the last full scan is read
             // here, after every row is reconciled; every other row stays
             // untouched.
@@ -14921,7 +14931,11 @@ fn persist_one_folder(
         }
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();
-        database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
+        // A ZIP's mark is decided by the look inside it, just below: without
+        // that look (a link not reached, a partial scan) it stays as it was.
+        if incomplete || archive.kind != ArchiveKind::Zip {
+            database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
+        }
         if !incomplete {
             database.persist_scan_fingerprint(folder.id, &folder.path, archive)?;
         }
@@ -14957,6 +14971,7 @@ fn persist_one_folder(
             archive,
             outcome.archive_id,
             complete,
+            outcome.change != ArchiveChangeKind::Unchanged,
         )?;
 
         // An inspection that did not finish writes no identity report: the
@@ -15145,7 +15160,7 @@ fn look_for_default_xbe(
     xbox.identity.platform = Some(crate::XBOX_PLATFORM.into());
     xbox.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
     database.persist_scan_fingerprint(folder.id, &folder.path, &xbox)?;
-    assign_platform_for_scanned_archive(database, folder, &xbox, archive_id, true)?;
+    assign_platform_for_scanned_archive(database, folder, &xbox, archive_id, true, false)?;
     record_disc_identity(
         database,
         folder,
@@ -15263,7 +15278,9 @@ fn assign_platform_for_scanned_archive(
     archive: &Archive,
     archive_id: i64,
     complete: bool,
+    changed: bool,
 ) -> Result<()> {
+    use crate::archive_platform_members::MemberPlatformObservation;
     // Required precedence: manual > header identity > source assignment
     // > folder alias > filename heuristic > unknown. `archive.identity.platform`/
     // `platform_provenance` already resolved the heuristic/built-in
@@ -15288,34 +15305,46 @@ fn assign_platform_for_scanned_archive(
         .as_deref()
         .filter(|platform| source_assignment_is_compatible(archive, platform));
     let member_observation = if complete && archive.kind == ArchiveKind::Zip {
-        Some(crate::archive_platform_members::observe_zip_platform(
-            &archive.path,
-        ))
+        // Most links lead to another drive or to remote storage: a file there
+        // is looked into when it is new, changed or marked, not at every scan.
+        let settled = !changed
+            && crate::scan_links::runs_through_link(&archive.path)
+            && !database.has_inspection_retry_mark(archive_id)?;
+        Some(if settled {
+            MemberPlatformObservation::NotReached("unchanged since it was looked at".into())
+        } else {
+            crate::archive_platform_members::observe_zip_platform(&archive.path)
+        })
     } else {
         None
     };
-    if member_observation.is_some() {
+    if !matches!(
+        member_observation,
+        None | Some(MemberPlatformObservation::NotReached(_))
+    ) {
         database.set_inspection_retry_mark(
             archive_id,
             !archive.identity.inspection_problems.is_empty()
                 || matches!(
                     member_observation,
-                    Some(crate::archive_platform_members::MemberPlatformObservation::Incomplete(_))
+                    Some(MemberPlatformObservation::Incomplete(_))
                 ),
         )?;
     }
     let member_platform = match &member_observation {
-        Some(crate::archive_platform_members::MemberPlatformObservation::Complete(platform)) => {
-            *platform
-        }
-        Some(crate::archive_platform_members::MemberPlatformObservation::Incomplete(problem)) => {
+        Some(MemberPlatformObservation::Complete(platform)) => *platform,
+        Some(MemberPlatformObservation::Incomplete(problem)) => {
             warn!(
                 "archive member platform inspection incomplete for {}: {problem}",
                 archive.path.display()
             );
             None
         }
-        Some(crate::archive_platform_members::MemberPlatformObservation::OverLimit(limit)) => {
+        Some(MemberPlatformObservation::NotReached(why)) => {
+            log::debug!("not looked inside {}: {why}", archive.path.display());
+            None
+        }
+        Some(MemberPlatformObservation::OverLimit(limit)) => {
             log::debug!(
                 "not looked inside {} for its platform: {limit}",
                 archive.path.display()
@@ -15348,13 +15377,13 @@ fn assign_platform_for_scanned_archive(
     let stronger_folder = folder_named && contradicting.is_none();
     if matches!(
         member_observation,
-        Some(crate::archive_platform_members::MemberPlatformObservation::Complete(_))
+        Some(MemberPlatformObservation::Complete(_))
     ) && member_platform.is_none()
     {
         database.invalidate_archive_member_evidence(archive_id)?;
     } else if matches!(
         member_observation,
-        Some(crate::archive_platform_members::MemberPlatformObservation::Complete(_))
+        Some(MemberPlatformObservation::Complete(_))
     ) && (header_identity
         || stronger_folder
         || compatible_source_platform.is_some()
@@ -27413,12 +27442,12 @@ echo "$out"
             .into_iter()
             .find(|archive| archive.path == x360)
             .unwrap();
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
         let from_folder = archive.identity.platform_provenance;
         archive.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         let (_, platform, from) = system(&database, "Made Up 360 Game.zip");
         assert_eq!(
@@ -27429,12 +27458,12 @@ echo "$out"
         // A withdrawn answer leaves no row behind: clearing the person's own
         // choice restores the newest automatic row, and must not find it.
         archive.identity.platform_provenance = from_folder;
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
         database.set_manual_platform(id, "Xbox").unwrap();
         zip64_with_one_disc(&x360, 7_825_162_240);
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         database.clear_manual_platform(id).unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");

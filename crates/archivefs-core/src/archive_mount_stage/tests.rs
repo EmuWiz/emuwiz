@@ -551,3 +551,43 @@ fn a_zip_the_ratarmount_in_use_can_read_wrongly_is_not_mounted() {
     write_zip(&other, &[("a.bin", b"x")]);
     assert_eq!(backend.refusal(&other), None);
 }
+
+/// The same disc ZIP kept elsewhere, with a link to it in the library.
+#[test]
+fn a_disc_zip_that_is_a_link_is_listed_and_mounted_like_the_file_it_leads_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for folder in ["library", "elsewhere", "mounts"] {
+        fs::create_dir(root.join(folder)).unwrap();
+    }
+    let (real, link) = (root.join("elsewhere/d.zip"), root.join("library/d.zip"));
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    write_zip(&real, &[("d.cue", cue), ("d.bin", &[7_u8; 2352 * 4])]);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        mounted_member(&link, "Saturn"),
+        mounted_member(&real, "Saturn")
+    );
+    assert!(mounted_member(&link, "Saturn").is_ok());
+    if tools_available() {
+        let staged = stage(&link, "Saturn", &root.join("mounts")).unwrap();
+        assert_eq!(fs::read(staged.path()).unwrap(), cue);
+    }
+    // What it leads to is gone: refused, and never called a disc.
+    fs::remove_file(&real).unwrap();
+    assert!(mounted_member(&link, "Saturn").is_err());
+}
+
+/// Folders no game is read from stay closed to a link at Play as well.
+#[test]
+fn a_link_into_a_hidden_home_folder_is_refused_at_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let hidden = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".made-up-discs");
+    fs::create_dir_all(&hidden).unwrap();
+    let (real, link) = (hidden.join("d.zip"), dir.path().join("d.zip"));
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    write_zip(&real, &[("d.cue", cue), ("d.bin", &[7_u8; 2352 * 4])]);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(mounted_member(&real, "Saturn").is_ok());
+    assert!(mounted_member(&link, "Saturn").is_err());
+}

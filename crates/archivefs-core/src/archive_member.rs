@@ -29,7 +29,7 @@ use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::rar::RarProvider;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::platform::platform_by_id;
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 
 /// The most members read from one archive.
 pub const MAX_LISTED_MEMBERS: usize = 50_000;
@@ -309,11 +309,7 @@ fn list_tar(path: &Path) -> Result<(Vec<MemberInfo>, bool), ListError> {
 }
 
 fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, bool), ListError> {
-    let parent = path
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .ok_or_else(|| ListError::Unreadable("the archive's folder cannot be read".into()))?;
-    let trusted = TrustedRoots::from_paths([parent]);
+    let trusted = library_link_roots(path);
     let source = SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), cancel)
         .map_err(sevenz_list_error)?;
     let mut members = Vec::new();
