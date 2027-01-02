@@ -2646,14 +2646,23 @@ enum PreviewPart {
     SaveOwners,
     Plan,
     Catalogue,
+    /// From the last of these to the end, which is soon when nothing refused.
+    Rest,
 }
 
 thread_local! {
-    static PREVIEW_NANOS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+    static PREVIEW_NANOS: std::cell::Cell<[u64; 7]> = const { std::cell::Cell::new([0; 7]) };
 }
 
-/// Times the parts of one preview, adding each to this thread's totals.
+/// Times the parts of one preview, adding each to this thread's totals. What
+/// is left when it ends is mostly what led to a refusal.
 struct PreviewLap(std::time::Instant);
+
+impl Drop for PreviewLap {
+    fn drop(&mut self) {
+        self.mark(PreviewPart::Rest);
+    }
+}
 
 impl PreviewLap {
     fn start() -> Self {
@@ -2673,11 +2682,12 @@ impl PreviewLap {
 }
 
 /// The seconds this thread's previews spent since the last call, as
-/// `(library lookups, sidecar scan, save search, save owners, plan, catalogue)`,
+/// `(library lookups, sidecar scan, save search, save owners, plan, catalogue,
+/// the rest: mostly what led to a refusal)`,
 /// and reset.
-pub(crate) fn take_preview_times() -> [f64; 6] {
+pub(crate) fn take_preview_times() -> [f64; 7] {
     PREVIEW_NANOS.with(|all| {
-        let now = all.replace([0; 6]);
+        let now = all.replace([0; 7]);
         now.map(|nanos| nanos as f64 / 1e9)
     })
 }
