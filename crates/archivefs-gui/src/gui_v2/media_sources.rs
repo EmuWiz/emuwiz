@@ -346,8 +346,9 @@ pub(super) fn late_beside_games(
 ) -> Late {
     use archivefs_core::metadata_aggregation::AssetKind;
     let mut late = Late::default();
-    let mut beside =
-        archivefs_core::metadata_engine::beside_games::BesideGames::open().stopped_by(stop.clone());
+    let mut beside = archivefs_core::metadata_engine::beside_games::BesideGames::open()
+        .stopped_by(stop.clone())
+        .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
     let mut since = Instant::now();
     for (position, game) in library.games.iter().enumerate() {
         if position % PACE_EVERY == 0 {
@@ -1137,7 +1138,8 @@ impl MediaIndex {
         // Only listings kept from before are used here: a folder that has to
         // be listed is left to [`late_beside_games`], after the index is shown.
         let mut beside_games =
-            archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only();
+            archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only()
+                .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
