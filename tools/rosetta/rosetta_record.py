@@ -15,7 +15,7 @@ ENGINE_VERSION = '2'   # 2: values are searched by comparing memory, without a m
 STATES = ('queued', 'waiting_for_resources', 'running', 'verifying', 'paused', 'done', 'stopped', 'failed')
 BUDGET_USED = 'stopped: budget used, nothing verified'
 # How a job ended, for the page, in five plain cases (and None while it runs or when the person stopped it):
-OUTCOMES = ('paused_for_game', 'budget_used', 'nothing_found', 'failed', 'found_proven', 'found_verified')
+OUTCOMES = ('paused_for_game', 'budget_used', 'nothing_found', 'inconclusive', 'failed', 'found_proven', 'found_verified')
 FAILURES = ('model', 'emulator', 'game_file', 'storage', 'other')
 EXPERIMENTAL, PROVEN, VERIFIED = 'experimental', 'proven_in_emulator', 'verified'
 METHOD = 'write_once_counting'   # stored with every promotion, so it can be told apart from the verified cheats EmuWiz came with
@@ -98,7 +98,7 @@ class Record:
         if lease is not None: s.doc['lease'] = lease
         ended = state in ('done', 'stopped', 'failed', 'paused')
         if ended: s.doc['ended_at'] = _now()
-        s.doc['can_retry'] = ended and outcome not in ('budget_used', 'nothing_found', 'found_proven', 'found_verified')
+        s.doc['can_retry'] = ended and outcome not in ('budget_used', 'nothing_found', 'inconclusive', 'found_proven', 'found_verified')
         s._write()
 
     def already_used(s, minutes):

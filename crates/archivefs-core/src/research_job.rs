@@ -249,6 +249,8 @@ pub enum Outcome {
     PausedForGame,
     BudgetUsed,
     NothingFound,
+    /// The check could not show it either way; it says nothing against the code.
+    Inconclusive,
     Failed,
     /// Proven in the emulator, not verified.
     FoundProven,
@@ -337,6 +339,7 @@ impl JobRecord {
             Some("paused_for_game") => return Some(Outcome::PausedForGame),
             Some("budget_used") => return Some(Outcome::BudgetUsed),
             Some("nothing_found") => return Some(Outcome::NothingFound),
+            Some("inconclusive") if !verified && !proven => return Some(Outcome::Inconclusive),
             Some("failed") => return Some(Outcome::Failed),
             // Only with a finding whose proof is believed; the word alone is not proof.
             Some("found_verified" | "found_proven") if verified => {
@@ -904,6 +907,15 @@ mod tests {
         assert!(rec("stopped", "stopped by you", None, "").retry_offered());
         assert!(!rec("done", "", Some("found_proven"), PROVEN_IN_EMULATOR).retry_offered());
         // "found_verified" with a finding that lacks the criteria is only proven.
+        // Inconclusive says nothing against a code, and never hides a proof that is there.
+        assert_eq!(
+            rec("done", "", Some("inconclusive"), "").end_state(),
+            Some(Outcome::Inconclusive)
+        );
+        assert_eq!(
+            rec("done", "", Some("inconclusive"), PROVEN_IN_EMULATOR).end_state(),
+            Some(Outcome::FoundProven)
+        );
         assert_eq!(
             rec("done", "", Some("found_verified"), "verified").end_state(),
             Some(Outcome::FoundProven)
