@@ -150,6 +150,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         index_job: None,
         artwork_built_from: None,
         catch_up_done: Default::default(),
+        artwork_fill: Default::default(),
         catch_up_context: context.clone(),
         browse_play: Default::default(),
         library_selection: Default::default(),

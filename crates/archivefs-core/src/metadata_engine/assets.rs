@@ -703,6 +703,13 @@ impl DownloadQueueState {
         });
     }
 
+    /// Forgets one game's failures from before `time`: a picture that was not
+    /// there then may have come since.
+    pub fn forget_failures_before(&mut self, key: &GameKey, time: u64) {
+        self.failed
+            .retain(|item| item.key != *key || item.at_unix_seconds > time);
+    }
+
     /// Forgets remembered failures for one game so they can be tried again.
     pub fn forget_failures(&mut self, key: &GameKey) -> usize {
         let before = self.failed.len();

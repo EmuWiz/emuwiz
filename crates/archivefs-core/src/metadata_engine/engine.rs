@@ -191,6 +191,10 @@ impl<'a> Scraper<'a> {
         *self.only.borrow_mut() = Some(providers);
     }
 
+    pub fn asks_only(&self) -> Option<Vec<Provider>> {
+        self.only.borrow().clone()
+    }
+
     /// Keeps rate-limit pauses in the engine folder: pauses saved by an
     /// earlier run are honoured, and pauses met in this run are saved, so a
     /// provider that asked EmuWiz to wait is not asked again by the next
@@ -361,6 +365,12 @@ impl<'a> Scraper<'a> {
             None => DownloadQueueState::default(),
         };
         let queue_before = queue_state.clone();
+        // What was not there is looked for again after the same time as a
+        // "not found".
+        let long_ago = now_unix_seconds.saturating_sub(self.policy.not_found_seconds());
+        if long_ago > 0 {
+            queue_state.forget_failures_before(&evidence.key, long_ago);
+        }
         let mut report = ScrapeReport {
             key: evidence.key.clone(),
             steps: Vec::new(),
@@ -457,10 +467,16 @@ impl<'a> Scraper<'a> {
                     .copied()
                     .filter(|kind| capabilities.assets.contains(kind)),
             );
-            let widens =
-                unasked && !refresh && stored_state.as_ref().is_some_and(RecordState::is_used);
+            // It left something out long ago, and may have it now.
+            let outdated = capabilities.offers_any(&missing_fields, &missing_assets)
+                && record.providers.get(&provider).is_some_and(|stored| {
+                    long_ago > 0 && stored.fetched_at_unix_seconds <= long_ago
+                });
+            let widens = (unasked || outdated)
+                && !refresh
+                && stored_state.as_ref().is_some_and(RecordState::is_used);
             let needs_lookup = match &stored_state {
-                Some(state) if state.is_used() => refresh || unasked,
+                Some(state) if state.is_used() => refresh || unasked || outdated,
                 Some(RecordState::Suggested { reason }) if held_is_outdated(reason, evidence) => {
                     true
                 }
@@ -549,6 +565,11 @@ impl<'a> Scraper<'a> {
                     }
                 };
                 if answered {
+                    // Also when it had nothing new: the next look is due only
+                    // after the same time again.
+                    if widens && let Some(stored) = record.providers.get_mut(&provider) {
+                        stored.fetched_at_unix_seconds = now_unix_seconds;
+                    }
                     before.note(
                         &mut record,
                         provider,

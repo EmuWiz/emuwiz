@@ -18,8 +18,7 @@ use archivefs_core::metadata_engine::{
     evidence::GameKey,
     limiter::{Priority, RequestLimiter},
     now_unix,
-    policy::{ProviderPolicy, load_policy},
-    provider_registry::{has_needed_key, is_free},
+    policy::load_policy,
     room_left,
     runner::{RunSettings, engine_root, with_engine},
     store::{MetadataStore, RecordState, add_candidates},
@@ -85,7 +84,7 @@ struct Wanted {
 }
 
 /// The key of a game's file, or of its place while its content is not known.
-fn key_of(game: &Game) -> String {
+pub(super) fn key_of(game: &Game) -> String {
     game.dat_exact_hashes
         .as_ref()
         .and_then(|hashes| hashes.sha1.as_deref())
@@ -126,12 +125,13 @@ struct Put {
 }
 
 /// Which games were asked about already and when, with which providers. A
-/// game is not asked about again unless the person allows other providers or
-/// the search itself changes.
+/// game is not asked about again before the time the person set, unless they
+/// allow other providers or the search itself changes.
 struct Kept {
     log: std::fs::File,
     waiting: PathBuf,
-    passed: HashSet<u64>,
+    /// With the time it was asked.
+    passed: HashMap<u64, u64>,
     /// Not answered for in full, with the day it was asked.
     again: HashMap<u64, u64>,
     put: Put,
@@ -149,7 +149,7 @@ impl Kept {
             version: SEARCH_VERSION,
         };
         let holds = head.is_some_and(|head| head == wanted);
-        let (mut passed, mut again) = (HashSet::new(), HashMap::new());
+        let (mut passed, mut again) = (HashMap::new(), HashMap::new());
         let mut put = Put::default();
         if holds {
             for line in lines {
@@ -166,7 +166,7 @@ impl Kept {
                 if partly {
                     again.insert(hash, at);
                 } else {
-                    passed.insert(hash);
+                    passed.insert(hash, at);
                 }
             }
             put = std::fs::read(&waiting)
@@ -193,9 +193,16 @@ impl Kept {
         })
     }
 
-    fn is_due(&self, game: &Wanted, now: u64) -> bool {
+    /// `interval` seconds after a game was asked about without a cover it is
+    /// due again. The days after that are shared out among the games, so that
+    /// they do not all come back at once.
+    fn is_due(&self, game: &Wanted, now: u64, interval: u64) -> bool {
         let hash = mark_game(game);
-        !self.passed.contains(&hash)
+        let interval = interval.max(86_400);
+        let later = interval + hash % (interval / 3);
+        self.passed
+            .get(&hash)
+            .is_none_or(|at| now >= at.saturating_add(later))
             && self
                 .again
                 .get(&hash)
@@ -211,7 +218,7 @@ impl Kept {
     fn note(&mut self, game: &Wanted, done: bool, now: u64) -> Result<(), String> {
         let hash = mark_game(game);
         let new = if done {
-            self.passed.insert(hash)
+            self.passed.insert(hash, now) != Some(now)
         } else {
             self.again.insert(hash, now) != Some(now)
         };
@@ -339,32 +346,78 @@ fn pass(
     Ok(Ended::Done)
 }
 
-/// Verified games with no cover from any source, not asked about yet.
-/// Left out: a game whose own folders are away, one that waits for RomM's
-/// list, and one whose automatic cover the person removed.
+/// What holds for every automatic look at a game's artwork, for the search for
+/// missing covers and for the catch-up alike. Which providers may be asked,
+/// and how often, is decided where the engine is started.
+pub(super) struct Rules {
+    pub settings: CatchUpSettings,
+    romm: Romm,
+    /// Games whose own picture folders could not be looked through.
+    away: HashSet<i64>,
+    /// A picture folder the person set up is not available.
+    folder_away: bool,
+    removed: HashSet<String>,
+}
+
+impl Rules {
+    pub(super) fn now(root: &Path, library: &Library, index: &MediaIndex) -> Result<Self, String> {
+        let mut settings = CatchUpSettings::load(root);
+        if index.romm_list == RommList::Read && settings.without_romm {
+            // It is back: the next time it cannot be read is a new question.
+            settings.without_romm = false;
+            settings.save(root)?;
+        }
+        let romm = Romm::now(root, index.romm_list, settings.without_romm, || {
+            covered_by_romm(library, index)
+        })?;
+        Ok(Self {
+            settings,
+            romm,
+            away: index
+                .late
+                .get()
+                .map(|late| late.not_looked.clone())
+                .unwrap_or_default(),
+            folder_away: index.folder_away,
+            removed: removed_keys(&read_added(root)),
+        })
+    }
+
+    /// Every picture on hand for this game has been looked through, so that a
+    /// provider is not asked for what is here already.
+    pub(super) fn looked_here(&self, game: &PersistedArchive) -> bool {
+        !self.folder_away && !self.away.contains(&game.id) && !self.romm.holds(&game.absolute_path)
+    }
+
+    /// The person removed an automatic cover of this game or of a copy.
+    pub(super) fn cover_removed(&self, window: &str, engine: &str) -> bool {
+        self.removed.contains(window) || self.removed.contains(engine)
+    }
+}
+
+/// Verified games with no cover from any source that are due.
 fn wanted(
     library: &Library,
     index: &MediaIndex,
     kept: &Kept,
-    added: &Added,
-    romm: &Romm,
+    rules: &Rules,
+    interval: u64,
 ) -> Vec<Wanted> {
-    let away = index.late.get().map(|late| &late.not_looked);
-    let removed = removed_keys(added);
     library
         .games
         .iter()
         .filter(|game| {
             game.dat_exact_hashes.is_some()
                 && index.source(game.archive.id, Kind::Cover).is_none()
-                && !away.is_some_and(|away| away.contains(&game.archive.id))
-                && !romm.holds(&game.archive.absolute_path)
+                && rules.looked_here(&game.archive)
         })
         .map(|game| Wanted {
             archive: game.archive.clone(),
             key: key_of(game),
         })
-        .filter(|game| !removed.contains(&game.key) && kept.is_due(game, now_unix()))
+        .filter(|game| {
+            !rules.removed.contains(&game.key) && kept.is_due(game, now_unix(), interval)
+        })
         .collect()
 }
 
@@ -847,23 +900,9 @@ pub(super) struct State {
     settings: Option<(Instant, CatchUpSettings)>,
     /// "Remove all" was pressed once.
     ask_remove: bool,
-}
-
-/// RomM answers from its copy on this computer, already in the index. One that
-/// may charge waits for the person's yes, and one without its key for that:
-/// it counts as another provider once it is there.
-fn askable(
-    policy: &ProviderPolicy,
-    settings: &CatchUpSettings,
-    has_key: &dyn Fn(Provider) -> bool,
-) -> Vec<Provider> {
-    let mut providers = policy.askable_order();
-    providers.retain(|provider| {
-        *provider != Provider::Romm
-            && has_key(*provider)
-            && (is_free(*provider) || settings.cost_agreed.contains(provider))
-    });
-    providers
+    /// Newly verified games the catch-up has still to look at, by id.
+    pub(super) newly_verified: HashSet<i64>,
+    pub(super) catching_up: Option<std::thread::JoinHandle<()>>,
 }
 
 /// When the last of the short pauses is over.
@@ -878,18 +917,10 @@ fn run(
     wake: &eframe::egui::Context,
 ) -> Result<Ended, String> {
     let root = engine_root()?;
-    let added = read_added(&root);
-    show_all(&added);
-    let mut settings = CatchUpSettings::load(&root);
-    if index.romm_list == RommList::Read && settings.without_romm {
-        // It is back: the next time it cannot be read is a new question.
-        settings.without_romm = false;
-        settings.save(&root)?;
-    }
-    let romm = Romm::now(&root, index.romm_list, settings.without_romm, || {
-        covered_by_romm(&library, &index)
-    })?;
-    let (without, held) = without_cover(&library, &index, &romm);
+    show_all(&read_added(&root));
+    let rules = Rules::now(&root, &library, &index)?;
+    let settings = &rules.settings;
+    let (without, held) = without_cover(&library, &index, &rules.romm);
     // The pace measured before still holds.
     let before = numbers().unwrap_or_default();
     *numbers() = Some(Numbers {
@@ -901,12 +932,11 @@ fn run(
     if !settings.may_run() {
         return Ok(Ended::Stopped);
     }
-    if index.folder_away {
+    if rules.folder_away {
         return Err("one of your picture folders is not available".into());
     }
     let policy = load_policy(&root)?;
-    let has_key = |provider| has_needed_key(&root, provider);
-    let asked_with = askable(&policy, &settings, &has_key);
+    let asked_with = settings.may_ask(&root, &policy);
     if asked_with.is_empty() {
         say("No provider may be asked for missing covers.".into());
         return Ok(Ended::Done);
@@ -917,8 +947,8 @@ fn run(
     if kept.put.not_before > started {
         return Ok(Ended::NotBefore(kept.put.not_before));
     }
-    let games = wanted(&library, &index, &kept, &added, &romm);
-    drop(added);
+    let games = wanted(&library, &index, &kept, &rules, policy.not_found_seconds());
+    drop(rules);
     // Not held on to for the hours this can take.
     drop((library, index));
     let total = games.len();
@@ -957,13 +987,12 @@ fn run(
         }
     };
     pass(&mut kept, games, &now_unix, &mut |group, tell| {
-        if !CatchUpSettings::load(&root).may_run() {
+        let settings = CatchUpSettings::load(&root);
+        if !settings.may_run() {
             return Ok(Went::Stopped);
         }
-        if let Some(total) = CatchUpSettings::load(&root).daily_total
-            && limiter.used_today_in_all() >= total
-        {
-            return Ok(Went::Until((now_unix() / 86_400 + 1) * 86_400));
+        if let Some(until) = settings.used_up_until(&limiter, now_unix()) {
+            return Ok(Went::Until(until));
         }
         if others_first() {
             say("Waiting: a game or work on your library comes first.".into());
@@ -983,12 +1012,7 @@ fn run(
             return Ok(Went::On(0));
         }
         // The person changed who may be asked: started again with those.
-        if askable(
-            &load_policy(&root)?,
-            &CatchUpSettings::load(&root),
-            &has_key,
-        ) != asked_with
-        {
+        if settings.may_ask(&root, &load_policy(&root)?) != asked_with {
             return Ok(Went::Stopped);
         }
         // Read each time: one can be removed while this goes on.
@@ -1004,10 +1028,6 @@ fn run(
             },
             &mut |_| {},
             |scraper, store, policy| {
-                // RomM's copy costs no request and may hold the picture.
-                let mut may_ask = asked_with.clone();
-                may_ask.push(Provider::Romm);
-                scraper.ask_only(may_ask);
                 for wanted in group {
                     let game = &wanted.archive;
                     archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, &never);
@@ -1026,7 +1046,7 @@ fn run(
                         numbers.daily_total = settings.daily_total;
                     }
                     used = used_now;
-                    if settings.daily_total.is_some_and(|total| used >= total) {
+                    if settings.used_up_until(&limiter, now_unix()).is_some() {
                         break;
                     }
                     let evidence = evidence_with(game, &mut catalogues);
@@ -1353,6 +1373,7 @@ mod tests {
     use super::*;
 
     const WITH: [Provider; 1] = [Provider::LibretroThumbnails];
+    const INTERVAL: u64 = 30 * 86_400;
 
     fn game(id: i64) -> Wanted {
         Wanted {
@@ -1399,7 +1420,7 @@ mod tests {
         let mut kept = Kept::open(root, &WITH).unwrap();
         let due = ids
             .map(game)
-            .filter(|game| kept.is_due(game, now))
+            .filter(|game| kept.is_due(game, now, INTERVAL))
             .collect();
         let mut asked = Vec::new();
         let ended = pass(&mut kept, due, &|| now, &mut |group, tell| {
@@ -1440,14 +1461,17 @@ mod tests {
             Answer::Finished
         });
         assert_eq!(asked, [120, 3]);
-        // Never again, however long it is, while nothing changed.
-        assert!(
-            one_pass_at(1000 + 1000 * PARTLY_AGAIN, root.path(), 0..121, |_| {
-                Answer::Finished
-            })
-            .0
-            .is_empty()
-        );
+        // Not before the time the person set; after it, not all on one day.
+        let again = |now| {
+            let kept = Kept::open(root.path(), &WITH).unwrap();
+            (0..121)
+                .filter(|id| kept.is_due(&game(*id), now, INTERVAL))
+                .count()
+        };
+        assert_eq!(again(999 + INTERVAL), 0);
+        let some = again(1000 + INTERVAL + INTERVAL / 6);
+        assert!((20..100).contains(&some), "{some}");
+        assert_eq!(again(1000 + PARTLY_AGAIN + INTERVAL + INTERVAL / 3), 121);
     }
 
     #[test]
@@ -1475,7 +1499,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         one_pass(root.path(), 0..3, |_| Answer::Finished);
         let due = |with: &[Provider], game: &Wanted| {
-            Kept::open(root.path(), with).unwrap().is_due(game, 1001)
+            Kept::open(root.path(), with)
+                .unwrap()
+                .is_due(game, 1001, INTERVAL)
         };
         // A new name or place is the same game.
         let mut moved = game(1);
@@ -1529,7 +1555,7 @@ mod tests {
         });
         assert_eq!(ended, Ok(Ended::NotBefore(86_400)));
         assert_eq!(kept.put, Put::default());
-        assert!(kept.is_due(&game(1), 1000));
+        assert!(kept.is_due(&game(1), 1000, INTERVAL));
     }
 
     /// A stored cover with its record, as the search leaves it.
@@ -1734,25 +1760,6 @@ mod tests {
         assert_eq!(undo(root, None), Ok(1));
         assert!(!entry.cover.unwrap().exists(), "the cover itself goes");
         assert_eq!(store.load(&key).unwrap().providers.len(), 1);
-    }
-
-    #[test]
-    fn a_provider_that_may_charge_is_asked_only_after_a_yes() {
-        let mut policy = ProviderPolicy::default();
-        policy.set_consent(Provider::SteamGridDb, true);
-        let mut settings = CatchUpSettings::default();
-        let asked = askable(&policy, &settings, &|_| true);
-        assert!(asked.contains(&Provider::LibretroThumbnails));
-        assert!(!asked.contains(&Provider::SteamGridDb));
-        assert!(!asked.contains(&Provider::TheGamesDb));
-        settings.cost_agreed.insert(Provider::SteamGridDb);
-        assert!(askable(&policy, &settings, &|_| true).contains(&Provider::SteamGridDb));
-        // Without its key it is not among those asked, so saving the key is a
-        // change and every game is asked about again.
-        let keyless = askable(&policy, &settings, &|provider| {
-            provider != Provider::SteamGridDb
-        });
-        assert!(!keyless.contains(&Provider::SteamGridDb));
     }
 
     #[test]

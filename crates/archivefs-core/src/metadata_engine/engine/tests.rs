@@ -909,6 +909,47 @@ fn no_cover_there_does_not_answer_for_the_logo() {
 }
 
 #[test]
+fn what_was_not_there_is_looked_for_again_after_the_set_time_and_not_before() {
+    let fixture = Fixture::new(&["igdb", "steamgriddb"]);
+    let day = 86_400;
+    let later = fixture.policy.not_found_seconds();
+    assert_eq!(later, 30 * day);
+    // One knows the game and has no logo, the other does not know it.
+    let knows = Fake::new(Provider::Igdb, &[], COVER_LOGO, |query| {
+        let mut found = with_cover(MatchBasis::Hash, "https://example.invalid/c.png".into());
+        found
+            .assets
+            .retain(|asset| query.want_assets.contains(&asset.kind));
+        ScrapeOutcome::Found(vec![found])
+    });
+    let unknown = Fake::new(Provider::SteamGridDb, &[], COVER_LOGO, |_| {
+        ScrapeOutcome::NotFound
+    });
+    let scraper = fixture.scraper(vec![&knows, &unknown]);
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER_LOGO.to_vec(),
+    };
+    let look = |now| {
+        scraper
+            .scrape_game(
+                &game("/games/smw.sfc"),
+                &KnownFacts::default(),
+                &request,
+                now,
+                None,
+            )
+            .unwrap();
+        (knows.calls(), unknown.calls())
+    };
+    let start = 100 * day;
+    assert_eq!(look(start), (1, 1));
+    assert_eq!(look(start + later - 1), (1, 1));
+    assert_eq!(look(start + later), (2, 2));
+    assert_eq!(look(start + later + day), (2, 2), "then the time runs anew");
+}
+
+#[test]
 fn only_the_named_providers_are_asked() {
     let fixture = Fixture::new(&["igdb", "steamgriddb"]);
     let first = Fake::new(Provider::Igdb, &[], COVER, |_| {

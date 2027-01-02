@@ -145,7 +145,7 @@ fn build_and_run<R, T: EngineTransport, H: HasheousTransport>(
     let automatic = super::catch_up::CatchUpSettings::load(root);
     let limiter = RequestLimiter::shared(root)
         .for_one_run()
-        .with_background_limits(automatic.daily_limits)
+        .with_background_limits(automatic.daily_limits.clone())
         .with_background_total(automatic.daily_total);
     super::providers::igdb::register_limits(&limiter);
     let limited = |provider: Provider| {
@@ -227,6 +227,12 @@ fn build_and_run<R, T: EngineTransport, H: HasheousTransport>(
             Some(&queue),
         )
         .with_saved_pauses(root)?;
+    // The one gate for everything nobody pressed a button for.
+    if settings.priority == Priority::Background {
+        let mut may_ask = automatic.may_ask(root, &policy);
+        may_ask.push(Provider::Romm);
+        scraper.ask_only(may_ask);
+    }
     let result = run(&scraper, &store, &policy);
     if hasheous.key_refused() {
         note(
@@ -315,5 +321,30 @@ mod tests {
         )
         .unwrap();
         assert!(!asked.contains(&Provider::Hasheous));
+    }
+
+    #[test]
+    fn every_background_run_goes_through_the_one_gate() {
+        let root = tempfile::tempdir().unwrap();
+        let only = |priority| {
+            with_engine_over(
+                RunSettings {
+                    engine_root: root.path(),
+                    priority,
+                    queue_artwork: true,
+                    screenscraper: None,
+                },
+                &mut |_| {},
+                &UreqEngineTransport::new,
+                HasheousUreq::default(),
+                |scraper, _, _| scraper.asks_only(),
+            )
+            .unwrap()
+        };
+        assert_eq!(only(Priority::Foreground), None, "a person decides alone");
+        let asked = only(Priority::Background).unwrap();
+        assert!(asked.contains(&Provider::LibretroThumbnails));
+        assert!(!asked.contains(&Provider::SteamGridDb));
+        assert!(!asked.contains(&Provider::TheGamesDb));
     }
 }

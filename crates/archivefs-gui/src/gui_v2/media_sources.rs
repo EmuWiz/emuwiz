@@ -213,7 +213,7 @@ pub(super) struct MediaIndex {
     pub(super) folder_away: bool,
     pub(super) romm_list: RommList,
     /// Covers found since, a link for each batch.
-    found: std::sync::OnceLock<Box<FoundCovers>>,
+    pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
 }
 
 /// Whether RomM's saved list on this computer could be used.
@@ -227,7 +227,7 @@ pub(super) enum RommList {
     Unreadable,
 }
 
-struct FoundCovers {
+pub(super) struct FoundCovers {
     covers: HashMap<i64, Source>,
     next: std::sync::OnceLock<Box<FoundCovers>>,
 }

@@ -3,7 +3,8 @@
 //! goes through the shared limiter. Nothing runs until the button is pressed,
 //! and the person's own choices are never replaced.
 
-use super::library::Game;
+use super::artwork_fill::{Rules, key_of};
+use super::library::{Game, Library};
 use super::media_sources::MediaIndex;
 use archivefs_core::PersistedArchive;
 use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
@@ -25,7 +26,7 @@ use eframe::egui;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
@@ -179,12 +180,18 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
 /// fetched. No name is sent that was not already allowed, and a game never
 /// asked about is left alone. Runs on the caller's thread, which must not be
 /// the window's. Returns how many games were worked on.
-// The window calls this when a library load brings newly verified games.
-pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usize, String> {
+// The window calls this once the library and its picture index are in: what is
+// on hand comes first.
+pub(super) fn catch_up(
+    library: Arc<Library>,
+    index: Arc<MediaIndex>,
+    newly_verified: &HashSet<i64>,
+) -> Result<usize, String> {
     let root = engine_root()?;
+    let rules = Rules::now(&root, &library, &index)?;
     // Off or paused: nothing is read or sent. What is due is found again at
     // the next start, from the records themselves.
-    if !CatchUpSettings::load(&root).may_run() {
+    if !rules.settings.may_run() {
         return Ok(0);
     }
     let store = MetadataStore::new(&root);
@@ -197,7 +204,14 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     let mut pending = saved.games;
     let mut loaded = Catalogues::new();
     let mut due = Vec::new();
-    for (archive, known) in games {
+    for game in &library.games {
+        let archive = &game.archive;
+        if game.dat_exact_hashes.is_none()
+            || !newly_verified.contains(&archive.id)
+            || !rules.looked_here(archive)
+        {
+            continue;
+        }
         let Ok(Some(record)) = store.find(None, &archive.absolute_path) else {
             continue;
         };
@@ -210,13 +224,20 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
         if !unfinished && !has_something_held(&record) {
             continue;
         }
-        let Ok(evidence) = evidence_with(&archive, &mut loaded) else {
+        let Ok(evidence) = evidence_with(archive, &mut loaded) else {
             continue;
         };
         if unfinished || needs_another_look(&record, &evidence) {
-            due.push((archive.absolute_path, evidence, known));
+            let mut known = held(Some(&index), game);
+            if rules.cover_removed(&key_of(game), evidence.key.as_str()) {
+                // The person took the automatic cover away: not wanted again.
+                known.assets.insert(AssetKind::CoverFront);
+            }
+            due.push((archive.absolute_path.clone(), evidence, known));
         }
     }
+    // Not held on to while the providers are asked.
+    drop((rules, library, index));
     if due.is_empty() {
         return Ok(0);
     }
@@ -234,6 +255,7 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     let mut stopped = false;
     let mut worked = 0;
     let mut by_person = false;
+    let mut used_up = None;
     let _progress = Progress::start(due.len());
     // A few at a time: "Get artwork" is not locked out until all are done.
     for group in due.chunks(5) {
@@ -250,8 +272,10 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
                 stopped = each_until(
                     group,
                     || {
-                        by_person = by_person || !CatchUpSettings::load(&root).may_run();
-                        by_person || refusals.any()
+                        let settings = CatchUpSettings::load(&root);
+                        by_person = by_person || !settings.may_run();
+                        used_up = settings.used_up_until(&limiter, now_unix());
+                        by_person || used_up.is_some() || refusals.any()
                     },
                     |(path, evidence, known)| {
                         let report = scraper.scrape_game(
@@ -278,6 +302,9 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     if state.games.is_empty() {
         state.failures = 0;
         state.not_before = 0;
+    } else if let Some(until) = used_up {
+        // Today's requests are used up: no failure, it goes on tomorrow.
+        state.not_before = until;
     } else if !by_person {
         // Stopping it is not a failure: no waiting when it is resumed.
         state.failures = state.failures.saturating_add(1);
@@ -597,7 +624,6 @@ mod tests {
     use super::*;
     use archivefs_core::metadata_engine::evidence::GameKey;
     use archivefs_core::metadata_engine::limiter::{SystemClock, outcome_for_status};
-    use std::sync::Arc;
 
     #[test]
     fn nobody_reachable_nobody_asked_and_nothing_new_read_differently() {

@@ -1564,7 +1564,7 @@ impl App {
             self.start_duplicate_scan();
         }
         // Games that have just become verified: held matches are looked at again, on a worker,
-        // using what the old index still says is held.
+        // once the pictures on hand have been gone through.
         self.catch_up_newly_verified(&was_exact);
         // An index built from other rows than these is made again when a
         // page next asks; one built from the same is kept as it is.
