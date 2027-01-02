@@ -723,6 +723,12 @@ fn storage_left_out(kind: StorageKind) -> Option<&'static str> {
 /// What the pages call the system of a game none is known for.
 const NO_SYSTEM: &str = "Unknown system";
 
+/// A saved system as the pages group it: under one name for all its aliases.
+fn system_as_shown(saved: Option<&str>) -> &str {
+    let saved = saved.unwrap_or(NO_SYSTEM);
+    archivefs_core::canonical_platform_for_alias(saved).unwrap_or(saved)
+}
+
 /// The Rename page's own preview, per system: how many games it would
 /// rename, leave as they are, and why it would not rename the rest.
 fn rename_eligibility(
@@ -742,11 +748,12 @@ fn rename_eligibility(
     let archives = archivefs_core::record_standing::load_current_archives(&db, database)?;
     let saves = game_rename::RetroArchSaveLocations::discover();
     for system in systems {
+        let shown = system_as_shown(Some(system));
         let mut left_out: BTreeMap<&'static str, usize> = BTreeMap::new();
         let games: Vec<name_sources::RuleGame> = archives
             .iter()
             .filter(|game| game.last_verified_missing_at.is_none())
-            .filter(|game| game.platform.as_deref().unwrap_or(NO_SYSTEM) == system)
+            .filter(|game| system_as_shown(game.platform.as_deref()) == shown)
             .filter(|game| {
                 if every_storage {
                     return true;
