@@ -162,6 +162,9 @@ pub struct AutoPassReport {
     pub catalogues_changed: bool,
     /// Titles read from inside files beside the pass (set by the caller).
     pub titles_read: u64,
+    /// Switch packages read beside the pass that state what they are (set by
+    /// the caller).
+    pub switch_contents_read: u64,
     /// The line logged when the pass ended: why, what it read and settled,
     /// and whether its plan was kept.
     pub end_line: String,
