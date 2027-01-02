@@ -10,8 +10,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::catalogue_selection::{
+    CatalogueInventoryInputs, CatalogueRef, CatalogueResolveError, InstalledCatalogueSummary,
+    resolve_catalogue, resolve_catalogue_for_platform,
+};
 use super::configured_catalogues::ConfiguredCatalogue;
-use super::model::DatGameEntry;
+use super::model::{DatEcosystem, DatGameEntry};
 use super::reaudit::ReauditCatalogues;
 use super::rename_policy::system_keeps_file_names;
 use super::rom_organisation::name_sources::{CandidateName, CandidateStatus, RuleRow};
@@ -117,8 +121,127 @@ type Kept = HashMap<
 /// How long "no usable list" is believed while the lists in use are the same.
 const NONE_KEPT_FOR: Duration = Duration::from_secs(60);
 
-/// The titles of an arcade system's list; none when it has no list in use, or
-/// several that fit it. An arcade list is large: it is read once and kept
+/// Why a system's sets have no full titles to show, as last found. Apart from
+/// what was read, so that a page never waits for a list being read.
+static WHY_NONE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// Why no full titles are known for this arcade system, for the person;
+/// `None` while its list gives them or was not asked yet.
+pub fn why_no_titles(platform: &str) -> Option<String> {
+    let why = WHY_NONE.lock().unwrap_or_else(|e| e.into_inner());
+    why.as_ref()?.get(platform).cloned()
+}
+
+fn note_why(platform: &str, why: Option<String>) {
+    let mut kept = WHY_NONE.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = kept.get_or_insert_with(Default::default);
+    match why {
+        Some(why) => kept.insert(platform.to_owned(), why),
+        None => kept.remove(platform),
+    };
+}
+
+/// The settings that say which lists are in use could not be read.
+pub fn lists_not_read<'a>(platforms: impl IntoIterator<Item = &'a String>) {
+    for platform in platforms {
+        let why = "EmuWiz could not read which catalogues are in use. Open DAT Catalogues to see \
+                   what is wrong.";
+        note_why(platform, Some(why.to_owned()));
+    }
+}
+
+/// Which of several lists for an arcade system names its sets: the list of
+/// the machines. Lists of one maker's discs fit the system too, but name
+/// discs. Of several machine lists the one the person set counts, then MAME's;
+/// two that are equally good are for the person to choose between.
+fn machine_list<'a>(
+    candidates: &[(&'a InstalledCatalogueSummary, Option<DatEcosystem>)],
+) -> Option<&'a CatalogueRef> {
+    let of = |wanted: &[DatEcosystem], mine: bool| -> Vec<&'a CatalogueRef> {
+        candidates
+            .iter()
+            .filter(|(_, from)| from.is_some_and(|from| wanted.contains(&from)))
+            .filter(|(list, _)| {
+                !mine || list.platform_origin == super::sources::PlatformProvenance::ChosenByPerson
+            })
+            .map(|(list, _)| &list.reference)
+            .collect()
+    };
+    let machines = [DatEcosystem::MAMEArcade, DatEcosystem::FBNeo];
+    [
+        of(&machines, false),
+        of(&machines, true),
+        of(&machines[..1], false),
+    ]
+    .into_iter()
+    .find_map(|lists| match lists.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    })
+}
+
+/// Whose list this is. A list the person added does not say so in its
+/// summary: its checked header does, or the list itself.
+fn ecosystem_of(
+    list: &InstalledCatalogueSummary,
+    lists: CatalogueInventoryInputs<'_>,
+) -> Option<DatEcosystem> {
+    let header = || {
+        let CatalogueRef::Local { source_id } = &list.reference else {
+            return None;
+        };
+        let entries = lists.local_registry.entries();
+        let entry = entries.iter().find(|entry| entry.id == *source_id)?;
+        entry.health.current_header()?.ecosystem
+    };
+    list.ecosystem
+        .confirmed()
+        .copied()
+        .or_else(header)
+        .or_else(|| Some(resolve_catalogue(&list.reference, lists).ok()?.ecosystem))
+}
+
+/// The titles of a system's one list, or why there are none.
+pub(super) fn read_titles(
+    platform: &str,
+    lists: CatalogueInventoryInputs<'_>,
+) -> Result<ArcadeTitles, String> {
+    let list = match resolve_catalogue_for_platform(platform, lists) {
+        Err(CatalogueResolveError::MultipleCandidates { candidates, .. }) => {
+            let known: Vec<_> = candidates
+                .iter()
+                .map(|list| (list, ecosystem_of(list, lists)))
+                .collect();
+            let Some(list) = machine_list(&known) else {
+                return Err(format!(
+                    "{} {platform} lists are in use and none of them is the one list of its \
+                     machines. Under DAT Catalogues, keep one MAME or FBNeo list for {platform}.",
+                    candidates.len()
+                ));
+            };
+            resolve_catalogue(list, lists)
+        }
+        other => other,
+    };
+    match list {
+        Ok(list) => Ok(ArcadeTitles::from_games(
+            &list.display_name,
+            &list.parsed.games,
+        )),
+        Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => Err(format!(
+            "no {platform} list is in use. Add a MAME or FBNeo list under DAT Catalogues."
+        )),
+        Err(error) => {
+            log::warn!("arcade titles: {platform}: {error}");
+            Err(format!(
+                "the {platform} list could not be read. Open DAT Catalogues to see what is wrong."
+            ))
+        }
+    }
+}
+
+/// The titles of an arcade system's list; none when it has no usable list,
+/// which [`why_no_titles`] then says. An arcade list is large: it is read once and kept
 /// until the lists in use change. Call it on a worker.
 pub fn titles_for(
     platform: &str,
@@ -138,15 +261,16 @@ pub fn titles_for(
     {
         return Arc::clone(titles);
     }
-    let (titles, none_since) = match catalogues.for_platform(platform) {
-        Ok(list) => (
-            Arc::new(ArcadeTitles::from_games(
-                &list.display_name,
-                &list.parsed.games,
-            )),
-            None,
-        ),
-        Err(_) => (Arc::default(), Some(Instant::now())),
+    let (titles, none_since) = match read_titles(platform, catalogues.inputs()) {
+        Ok(titles) => {
+            note_why(platform, None);
+            (Arc::new(titles), None)
+        }
+        Err(why) => {
+            log::info!("arcade titles: none for {platform}: {why}");
+            note_why(platform, Some(why));
+            (Arc::default(), Some(Instant::now()))
+        }
     };
     kept.insert(platform.to_owned(), (mark, Arc::clone(&titles), none_since));
     titles
@@ -189,6 +313,73 @@ pub fn name_rows<'a>(
 mod tests {
     use super::*;
     use crate::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW;
+
+    /// Lists of arcade discs beside the list of the machines never mean "no
+    /// titles": the machine list counts, and the person's own before others.
+    #[test]
+    fn of_several_arcade_lists_the_machine_list_names_the_sets() {
+        use crate::dat::catalogue_selection::{
+            CatalogueAvailability, CatalogueCapabilities, CatalogueProvenance, CatalogueStore,
+            EvidenceValue,
+        };
+        use crate::dat::sources::PlatformProvenance;
+        let list = |id: &str, from: DatEcosystem, mine: bool| InstalledCatalogueSummary {
+            reference: CatalogueRef::local(id.to_owned()),
+            store: CatalogueStore::LocalRegistry,
+            display_name: id.to_owned(),
+            platform: EvidenceValue::Assigned("Arcade".into()),
+            platform_origin: if mine {
+                PlatformProvenance::ChosenByPerson
+            } else {
+                PlatformProvenance::NotSet
+            },
+            ecosystem: EvidenceValue::Confirmed(from),
+            variant: EvidenceValue::Unknown,
+            revision: None,
+            imported_or_retrieved_at: None,
+            content_sha256: None,
+            provenance: CatalogueProvenance::UserRegistered,
+            availability: CatalogueAvailability::Ready,
+            enabled: true,
+            capabilities: CatalogueCapabilities::NONE,
+            technical_path: None,
+        };
+        let discs = || {
+            vec![
+                list("discs a", DatEcosystem::Redump, false),
+                list("discs b", DatEcosystem::Redump, true),
+            ]
+        };
+        let with = |more: Vec<InstalledCatalogueSummary>| {
+            let mut all = discs();
+            all.extend(more);
+            let known: Vec<_> = all
+                .iter()
+                .map(|list| (list, list.ecosystem.confirmed().copied()))
+                .collect();
+            machine_list(&known).cloned()
+        };
+        let mame = |id: &str, mine| list(id, DatEcosystem::MAMEArcade, mine);
+        let fbneo = |id: &str, mine| list(id, DatEcosystem::FBNeo, mine);
+        let is = |id: &str| Some(CatalogueRef::local(id.to_owned()));
+        assert_eq!(with(vec![mame("m", false)]), is("m"));
+        assert_eq!(with(vec![mame("m", false), fbneo("f", true)]), is("f"));
+        assert_eq!(with(vec![mame("m", false), fbneo("f", false)]), is("m"));
+        assert_eq!(with(vec![mame("m", false), mame("n", true)]), is("n"));
+        // Nothing tells these apart: the person is told, nothing is guessed.
+        assert_eq!(with(vec![mame("m", false), mame("n", false)]), None);
+        assert_eq!(with(Vec::new()), None);
+    }
+
+    #[test]
+    fn why_there_are_no_titles_is_kept_until_there_are() {
+        let system = "Made-up arcade system".to_owned();
+        assert_eq!(why_no_titles(&system), None);
+        lists_not_read([&system]);
+        assert!(why_no_titles(&system).is_some_and(|why| why.contains("DAT Catalogues")));
+        note_why(&system, None);
+        assert_eq!(why_no_titles(&system), None);
+    }
 
     fn list() -> ArcadeTitles {
         let game = |name: &str, title: Option<&str>| DatGameEntry {

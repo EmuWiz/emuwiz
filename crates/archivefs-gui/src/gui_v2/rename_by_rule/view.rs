@@ -431,6 +431,7 @@ pub(super) fn count_now(state: &RuleState, filter: RowFilter) -> usize {
             RowFilter::Suggested => !row.candidates.is_empty(),
             RowFilter::Guessed => state.suggestions.any(&row.source),
             RowFilter::Titles => state.title_ready(row),
+            RowFilter::BetterTitles => super::titles::better_title(state, row),
             RowFilter::TitlesToCheck => super::titles::open_offer(state, row).is_some(),
             part => unchanged_rows
                 .as_ref()
@@ -622,6 +623,12 @@ fn side_entry(ui: &mut egui::Ui, word: &str, number: usize, chosen: bool) -> boo
     .clicked()
 }
 
+/// Every game listed is an arcade set: no file can get a new name, so a "0"
+/// beside file names would only look like a failure.
+fn names_are_fixed(state: &RuleState) -> bool {
+    !state.rows.is_empty() && count(state, RowFilter::ArcadeSet) == state.rows.len()
+}
+
 fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
     let heading = |ui: &mut egui::Ui, text: &str| {
         ui.label(
@@ -632,7 +639,53 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
         );
     };
     page_kit::card_frame(ui, |ui| {
-        heading(ui, "Suggestions");
+        // Titles and file names apart, on every system: a title can change
+        // where no file name can.
+        heading(ui, "Titles EmuWiz shows");
+        let better = count(state, RowFilter::BetterTitles);
+        let set = state.memoised("titles set by itself".to_owned(), || {
+            let set = &state.titles.set_by_itself;
+            state
+                .rows
+                .iter()
+                .filter(|row| set.contains(&row.source))
+                .count()
+        });
+        for (filter, word, number) in [
+            (RowFilter::BetterTitles, "Better titles on offer", better),
+            (
+                RowFilter::TitlesToCheck,
+                "Titles to check",
+                count(state, RowFilter::TitlesToCheck),
+            ),
+        ] {
+            if (number > 0 || state.filter == filter)
+                && side_entry(ui, word, number, state.filter == filter)
+            {
+                set_filter(state, filter);
+            }
+        }
+        let said = super::titles::set_by_itself_words(set).or_else(|| {
+            (better == 0 && !state.rows.is_empty() && state.previewing.is_none())
+                .then(|| "No other title is on offer.".into())
+        });
+        if let Some(said) = said {
+            ui.label(
+                egui::RichText::new(said)
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
+        ui.add_space(page_kit::GAP);
+        heading(ui, "New file names");
+        let fixed = names_are_fixed(state);
+        if fixed {
+            ui.label(
+                egui::RichText::new("None: arcade sets keep their file names.")
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
         for (filter, word) in [
             (RowFilter::Catalogue, "Catalogue match"),
             (RowFilter::Yours, "Your rule or name"),
@@ -640,8 +693,12 @@ fn side_panel(ui: &mut egui::Ui, state: &mut RuleState) {
             (RowFilter::Guessed, "Suggested (not verified)"),
             (RowFilter::Review, review_word(state)),
         ] {
-            // Nothing to list yet: no empty group for a feature with no input.
-            if filter == RowFilter::Guessed && state.filter != filter && count(state, filter) == 0 {
+            // Nothing to list yet: no empty group for a feature with no input,
+            // and none about file names where every file keeps its name.
+            if (fixed || filter == RowFilter::Guessed)
+                && state.filter != filter
+                && count(state, filter) == 0
+            {
                 continue;
             }
             if side_entry(ui, word, count(state, filter), state.filter == filter) {
@@ -857,7 +914,24 @@ fn arcade_words(state: &RuleState) -> Option<String> {
                     && (state.title_ready(row) || super::titles::suggestion(row).is_some())
             })
             .count();
-        super::arcade_sets_words(sets, titles)
+        let titled = state
+            .rows
+            .iter()
+            .filter(|row| {
+                super::arcade_set(row)
+                    && row
+                        .agreed
+                        .as_ref()
+                        .is_some_and(|name| name.stem == row.title)
+            })
+            .count();
+        let why = state
+            .platforms
+            .values()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .find_map(|system| archivefs_core::dat::arcade_titles::why_no_titles(system));
+        super::arcade_sets_words(sets, titles, titled, why.as_deref())
     })
 }
 
@@ -2820,6 +2894,7 @@ mod empty_rule_and_bulk_names_tests {
             "the Rename button counts files only"
         );
         assert_eq!(count(&state, RowFilter::Titles), 1);
+        assert_eq!(count(&state, RowFilter::BetterTitles), 1);
         assert_eq!(
             chip_of(&state.rows[0], false, false, true),
             ("Title ready", Chip::Good)
@@ -2827,6 +2902,7 @@ mod empty_rule_and_bulk_names_tests {
         // Left out, it is no longer ready.
         state.excluded.insert(state.rows[0].source.clone());
         assert_eq!(count(&state, RowFilter::Titles), 0);
+        assert_eq!(count(&state, RowFilter::BetterTitles), 0);
     }
 
     #[test]

@@ -1070,6 +1070,67 @@ fn explicitly_imported_fbneo_is_listed_with_pinned_provenance_and_rechecks_its_b
     assert!(resolve_catalogue(&row.reference, inventory).is_err());
 }
 
+/// An FBNeo list beside the MAME list means two lists for Arcade: the sets
+/// keep their full titles, from the MAME list.
+#[test]
+fn arcade_sets_keep_their_titles_when_an_fbneo_list_is_added() {
+    use crate::dat::arcade_titles::read_titles;
+    use crate::dat::updates::{ManagedDatUpdateOptions, import_managed_fbneo_dat};
+    let temp = tempfile::tempdir().unwrap();
+    let mame = write_dat(
+        temp.path(),
+        "mame.xml",
+        r#"<mame build="0.1 (made up)"><machine name="madeup"><description>Made Up Machine (World)</description><rom name="a.bin" size="4" crc="abcd1234"/></machine></mame>"#,
+    );
+    let mine = registry(&[LocalEntrySpec {
+        id: "my-mame",
+        display_name: "My arcade list",
+        path: mame,
+        platform: Some("Arcade"),
+        enabled: true,
+        health_valid: true,
+        ..Default::default()
+    }]);
+    let managed_root = temp.path().join("managed");
+    let mut sources = ManagedDatSources::new();
+    let titles = |sources: &ManagedDatSources| {
+        let found = read_titles("Arcade", inputs(&mine, sources, &managed_root))?;
+        Ok::<_, String>((
+            found.list.clone(),
+            found.title_of("madeup").map(str::to_owned),
+        ))
+    };
+    let expected = Ok((
+        "My arcade list".to_owned(),
+        Some("Made Up Machine (World)".to_owned()),
+    ));
+    assert_eq!(titles(&sources), expected);
+
+    let dat = write_dat(
+        temp.path(),
+        "fbneo.dat",
+        &logiqx_dat("FBNeo - Arcade Games", "madeup"),
+    );
+    import_managed_fbneo_dat(
+        &ManagedDatSourceDescriptor::fbneo().unwrap(),
+        &ManagedDatUpdateOptions::new(managed_root.clone(), 123),
+        &dat,
+    )
+    .unwrap();
+    sources.add_fbneo(ManagedDatUpdatePolicy::Manual).unwrap();
+    // This is what gave every set no title at all.
+    assert!(matches!(
+        resolve_catalogue_for_platform("Arcade", inputs(&mine, &sources, &managed_root)),
+        Err(CatalogueResolveError::MultipleCandidates { .. })
+    ));
+    assert_eq!(titles(&sources), expected);
+
+    let nothing = registry(&[]);
+    let none = ManagedDatSources::new();
+    let why = read_titles("Arcade", inputs(&nothing, &none, &managed_root)).unwrap_err();
+    assert!(why.contains("no Arcade list is in use"), "{why}");
+}
+
 #[test]
 fn disabled_installed_managed_sources_stay_visible_but_cannot_resolve_or_make_setup_ready() {
     use crate::dat::updates::{ManagedDatUpdateOptions, import_managed_fbneo_dat};

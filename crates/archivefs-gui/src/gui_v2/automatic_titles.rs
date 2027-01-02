@@ -545,6 +545,7 @@ impl super::App {
         {
             self.automatic_titles.reload = false;
             self.quiet_reload = true;
+            self.rename_rule.titles.behind = true;
             return true;
         }
         false
