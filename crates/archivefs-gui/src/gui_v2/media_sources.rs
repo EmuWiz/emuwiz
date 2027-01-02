@@ -214,6 +214,8 @@ pub(super) struct MediaIndex {
     pub(super) romm_list: RommList,
     /// Games whose cover was matched by a file name or a title alone.
     pub(super) by_name: HashSet<i64>,
+    /// Games whose screenshot was found by name beside them.
+    pub(super) screenshots_by_name: HashSet<i64>,
     /// Games whose cover the person chose.
     pub(super) chosen: HashSet<i64>,
     /// Covers found since, a link for each batch.
@@ -793,8 +795,13 @@ impl MediaIndex {
         let late = self.late.get();
         let aside = late.and_then(|late| late.screenshots_set_aside.get(&game));
         match self.screenshots.get(&game).map(Vec::as_slice) {
-            // Found by name before the folder had been compared.
-            Some([Source::Local(shown)]) if Some(shown) == aside => &[],
+            // Found by name before the folder had been compared. One that
+            // the person chose stays.
+            Some([Source::Local(shown)])
+                if Some(shown) == aside && self.screenshots_by_name.contains(&game) =>
+            {
+                &[]
+            }
             Some(found) => found,
             None => late
                 .and_then(|late| late.screenshots.get(&game))
@@ -1733,7 +1740,10 @@ impl MediaIndex {
         for id in lend_then_fill(&stands_for, &mut index.covers, beside_covers) {
             index.by_name.remove(&id);
         }
-        lend_then_fill(&stands_for, &mut index.screenshots, beside_screenshots);
+        index.screenshots_by_name = beside_screenshots.keys().copied().collect();
+        for id in lend_then_fill(&stands_for, &mut index.screenshots, beside_screenshots) {
+            index.screenshots_by_name.remove(&id);
+        }
         lend_to_the_copy_that_stayed(&stands_for, &mut index.descriptions);
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
@@ -3121,13 +3131,16 @@ mod same_file_cover_tests {
         }
         index.by_name.insert(5);
         let shot = Source::Local("/screenshots/aside.png".into());
-        for game in [1, 2] {
+        for game in [1, 2, 3] {
             index.screenshots.insert(game, vec![shot.clone()]);
         }
+        index.screenshots_by_name.extend([1, 2]);
         for game in [1, 2, 3, 5, 6] {
             late.set_aside.insert(game, aside.clone());
         }
-        (late.screenshots_set_aside).insert(1, "/screenshots/aside.png".into());
+        for game in [1, 3] {
+            (late.screenshots_set_aside).insert(game, "/screenshots/aside.png".into());
+        }
         assert!(!late.is_empty());
         assert!(index.source(5, Kind::Cover).is_some());
         assert!(index.late.set(late).is_ok());
@@ -3138,6 +3151,7 @@ mod same_file_cover_tests {
         assert_eq!(index.cover_set_aside(6), None);
         assert!(index.source(1, Kind::Screenshot(0)).is_none());
         assert_eq!(index.screenshots_of(2).len(), 1);
+        assert_eq!(index.screenshots_of(3).len(), 1, "chosen");
         assert_eq!(index.cover_set_aside(1), Some((aside.as_path(), false)));
         assert_eq!(index.cover_set_aside(2), None);
         assert_eq!(index.cover_set_aside(3), Some((aside.as_path(), true)));

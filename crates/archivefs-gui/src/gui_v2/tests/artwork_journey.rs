@@ -143,7 +143,9 @@ fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
     let home = archivefs_core::test_environment::private_home_for_fixtures();
     let system = home.join("shared-cover/nes");
     let covers = system.join("covers");
+    let shots = system.join("screenshots");
     fs::create_dir_all(&covers).unwrap();
+    fs::create_dir_all(&shots).unwrap();
     let titles = ["Diveman", "Five Kids", "Gardman", "Wonder Rabbit"];
     let mut rows = Vec::new();
     for (id, title) in (1..).zip(titles) {
@@ -151,9 +153,11 @@ fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
         let mut row = archive(id, &name, Some("NES"));
         row.absolute_path = system.join(format!("{name}.nes"));
         fs::write(&row.absolute_path, title).unwrap();
-        image::RgbaImage::from_pixel(16, 12, image::Rgba([50, 20, 30, 255]))
-            .save(covers.join(format!("{name}.png")))
-            .unwrap();
+        for (folder, red) in [(&covers, 50), (&shots, 90)] {
+            image::RgbaImage::from_pixel(16, 12, image::Rgba([red, 20, 30, 255]))
+                .save(folder.join(format!("{name}.png")))
+                .unwrap();
+        }
         rows.push(row);
     }
     let chosen = covers.join("Gardman (Asia).png");
@@ -184,13 +188,15 @@ fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
             made_old += 1;
         }
     }
-    assert_eq!(made_old, 1);
-    // What "Use it anyway" stores.
+    assert_eq!(made_old, 2);
+    // What "Use it anyway" stores, and "metadata set-art" for a screenshot.
     let store = MetadataStore::new(&default_engine_root().unwrap());
     let key = GameKey::from_path(&game);
     store
         .update(&key, |record| {
             record.set_manual_asset(AssetKind::CoverFront, &chosen, 1);
+            let shot = shots.join("Gardman (Asia).png");
+            record.set_manual_asset(AssetKind::Screenshot, &shot, 1);
             Ok(())
         })
         .unwrap();
@@ -201,6 +207,8 @@ fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
         let (index, first, after) = build();
         assert_eq!(first, before);
         assert_eq!(after, [false, false, true, false]);
+        let screenshots = [1, 2, 3, 4].map(|id| index.screenshots_of(id).len());
+        assert_eq!(screenshots, [0, 0, 1, 0]);
         assert_eq!(
             index.cover_set_aside(3),
             Some((chosen.as_path(), true)),
