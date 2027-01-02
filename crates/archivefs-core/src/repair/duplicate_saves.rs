@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::dat::rom_organisation::game_rename::{
-    RetroArchSaveLocations, find_retroarch_saves_for_move,
+    RetroArchSaveLocations, files_by_name, find_retroarch_saves_for_move,
 };
 use crate::transform::plan::kept_by_folder_name;
 
@@ -342,7 +342,12 @@ fn of_group(
 ) -> Result<Vec<usize>, String> {
     let found = copies
         .iter()
-        .map(|copy| find_retroarch_saves_for_move(copy, &places.retroarch))
+        .map(|copy| {
+            let mut found = find_retroarch_saves_for_move(copy, &places.retroarch)?;
+            // Cheats and play time are found by a copy's name alone, too.
+            found.extend(files_by_name(copy, &places.retroarch));
+            Ok::<_, String>(found)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let near = copies
         .iter()
@@ -465,6 +470,42 @@ mod tests {
         put(".config/Mesen2/settings.json", "{}");
         let (_, unchecked) = kept_as_settings_say(home);
         assert_eq!(unchecked, ["Mesen", "melonDS"].map(str::to_owned).into());
+    }
+
+    #[test]
+    fn cheats_found_by_one_copys_name_keep_that_copy() {
+        use crate::dat::rom_organisation::game_rename::FilesByName;
+        let temp = tempfile::tempdir().unwrap();
+        let cheats = temp.path().join("cheats/Core");
+        for folder in ["a", "b", "c", "cheats/Core"] {
+            std::fs::create_dir_all(temp.path().join(folder)).unwrap();
+        }
+        let game = |name: &str| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, b"x").unwrap();
+            path
+        };
+        let (a, b, renamed) = (
+            game("a/Game.sfc"),
+            game("b/Game.sfc"),
+            game("c/Other Name.sfc"),
+        );
+        std::fs::write(cheats.join("Game.cht"), b"cheats = 0").unwrap();
+        let places = SavePlaces {
+            retroarch: RetroArchSaveLocations {
+                by_name: vec![FilesByName {
+                    folder: cheats,
+                    ending: "cht",
+                    plays: vec!["sfc".into()],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let groups = [vec![a.clone(), b], vec![a, renamed]];
+        let found = saves_only_one_copy_finds(&groups, &places);
+        assert_eq!(found[0], Ok(vec![0, 0]), "either copy finds them");
+        assert_eq!(found[1], Ok(vec![1, 0]), "only the copy of that name");
     }
 
     #[test]
