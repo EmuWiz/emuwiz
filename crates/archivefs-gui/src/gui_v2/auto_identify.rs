@@ -888,7 +888,7 @@ impl State {
         );
         // Found by EmuWiz itself: said beside the button, short enough for the
         // header. A stream on a busy computer is not called a game.
-        if let Some(game) = self.held_by_game() {
+        if let Some(game) = self.gaming.as_deref().filter(|_| !self.allowed_beside()) {
             let (text, why) = if archivefs_core::dat::gaming_guard::is_busy_stream(game) {
                 (
                     PAUSED_BUSY,
@@ -1491,7 +1491,7 @@ impl State {
             return NOTHING_SCANNED_SUMMARY.into();
         }
         if self.waiting_for_other_work {
-            if let Some(game) = self.held_by_game() {
+            if let Some(game) = self.gaming.as_deref().filter(|_| !self.allowed_beside()) {
                 return format!(
                     "Paused {}",
                     archivefs_core::dat::gaming_guard::paused_because(game)
