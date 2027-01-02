@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use archivefs_core::automatic_titles::{
-    self as rules, InsideOffer, Sorted, TitleDoubt, TitleFacts, Untitled,
+    self as rules, InsideOffer, Listed, Sorted, TitleDoubt, TitleFacts, Untitled,
 };
 use archivefs_core::dat::arcade_titles::ArcadeTitles;
 use archivefs_core::dat::rename_policy::system_keeps_file_names;
@@ -49,6 +49,8 @@ pub(super) struct Done {
     /// Titles set, by system.
     pub set: BTreeMap<String, usize>,
     pub for_review: usize,
+    /// Old titles saved for an Undo that was cut off; the pass ends there.
+    pub put_back: usize,
 }
 
 /// Why a pass saved nothing, or nothing more.
@@ -140,9 +142,16 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         // EmuWiz was closed in the middle: History lists the change, with its
         // Undo, if it reached the library.
         give_way()?;
-        archivefs_core::Database::open_existing(around.database)
+        let put_back = archivefs_core::Database::open_existing(around.database)
             .map_err(failed)?
             .settle_title_changes(around.receipts);
+        if put_back > 0 {
+            // `library` still shows the other titles: it is read again first.
+            return Ok(Done {
+                put_back,
+                ..Done::default()
+            });
+        }
         facts = TitleFacts::read(around.receipts);
     }
     if facts.unread() {
@@ -158,6 +167,27 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     let inside: Vec<(&Game, &str)> = open
         .iter()
         .filter_map(|game| Some((*game, game.title_from_inside()?)))
+        .collect();
+    // What a check proved, by the whole contents of the file. An arcade set's
+    // listed name is its file name, so its title comes from the list below.
+    // A checksum saved without its date names a game the same way, unproved.
+    let listed: Vec<(&Game, Vec<String>, TitleOrigin)> = open
+        .iter()
+        .filter(|game| !system_keeps_file_names(Some(&game.platform)))
+        .filter_map(|game| {
+            if let Some((title, list)) = game.title_from_saved_checksum() {
+                let from = format!("a saved checksum in {list}");
+                let from = TitleOrigin::SuggestedCatalogue(from);
+                return Some((*game, vec![title.to_owned()], from));
+            }
+            let list = game.dat_exact.filter(|_| !game.dat_proof_invalidated)?;
+            let names = game.verified_content.as_ref()?.names.clone();
+            let from = format!(
+                "its verified match in {}",
+                list.unwrap_or("the lists in use")
+            );
+            Some((*game, names, TitleOrigin::VerifiedCatalogue(from)))
+        })
         .collect();
     let mut arcade: Vec<&Game> = open
         .iter()
@@ -175,10 +205,11 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     {
         arcade.clear();
     }
-    if inside.is_empty() && arcade.is_empty() {
+    if inside.is_empty() && listed.is_empty() && arcade.is_empty() {
         return Ok(Done::default());
     }
     let paths: HashSet<PathBuf> = (inside.iter().map(|(game, _)| *game))
+        .chain(listed.iter().map(|(game, _, _)| *game))
         .chain(arcade.iter().copied())
         .map(|game| game.archive.absolute_path.clone())
         .collect();
@@ -199,6 +230,18 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         });
         let decided = decided.contains(&game.archive.absolute_path);
         sorted.take(untitled(game), offer, game.title_doubt, &facts, decided);
+    }
+    for (game, names, from) in listed {
+        let path = &game.archive.absolute_path;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (title, doubt) = match rules::listed_title(&stem, &names) {
+            Listed::Same => continue,
+            Listed::Set(title) => (title, None),
+            Listed::Review(title, doubt) => (title, Some(doubt)),
+        };
+        let offer = clean_new_title(title).ok().map(|title| (title, from));
+        let decided = decided.contains(path);
+        sorted.take(untitled(game), offer, doubt, &facts, decided);
     }
     if !arcade.is_empty() {
         let systems = arcade.iter().map(|game| game.platform.clone()).collect();
@@ -292,15 +335,28 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
 
 /// The one sentence after titles were set.
 pub(super) fn said(done: &Done) -> Option<String> {
+    if done.put_back > 0 {
+        return Some(format!(
+            "An Undo that was interrupted is now finished. Old titles put back: {}.",
+            thousands(done.put_back)
+        ));
+    }
     let total: usize = done.set.values().sum();
     if total == 0 {
         return None;
     }
-    let systems: Vec<String> = done
-        .set
+    // The largest first; many systems are not all named.
+    let mut by_size: Vec<(&String, usize)> = done.set.iter().map(|(s, n)| (s, *n)).collect();
+    by_size.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let named = if by_size.len() > 4 { 3 } else { by_size.len() };
+    let mut systems: Vec<String> = by_size[..named]
         .iter()
         .map(|(system, count)| format!("{} {system}", thousands(*count)))
         .collect();
+    if let rest @ [_, ..] = &by_size[named..] {
+        let count: usize = rest.iter().map(|(_, count)| count).sum();
+        systems.push(format!("{} other", thousands(count)));
+    }
     let systems = match systems.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => systems.join(""),

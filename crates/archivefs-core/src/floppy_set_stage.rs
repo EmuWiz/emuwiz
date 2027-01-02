@@ -15,7 +15,7 @@ use crate::dat::archive::ArchiveMemberSourceError;
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::sevenz::SevenZArchiveSource;
 use crate::game_identity::MAX_LOOSE_ROM_BYTES;
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 use crate::zip_floppy_set::{
     MAX_FLOPPY_DISK_BYTES, MAX_FLOPPY_DISKS, MAX_FLOPPY_SET_BYTES, boot_order,
 };
@@ -59,12 +59,9 @@ pub(crate) fn sevenz_fits(path: &Path, platform_id: &str) -> Option<bool> {
     if !crate::archive_mount_stage::ratarmount_installed() {
         return Some(false);
     }
-    let Some(parent) = path.parent().and_then(|parent| parent.canonicalize().ok()) else {
-        return Some(false);
-    };
     match SevenZArchiveSource::open(
         path,
-        &TrustedRoots::from_paths([parent]),
+        &library_link_roots(path),
         ArchiveLimits::default(),
         &AtomicBool::new(false),
     ) {
@@ -251,6 +248,29 @@ pub(crate) fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The archive kept elsewhere, with a link to it in the library.
+    #[test]
+    fn a_7z_floppy_game_that_is_a_link_fits_like_the_file_it_leads_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for folder in ["library", "elsewhere"] {
+            std::fs::create_dir(root.join(folder)).unwrap();
+        }
+        let (real, link) = (root.join("elsewhere/g.7z"), root.join("library/g.7z"));
+        let disk = vec![0_u8; 1_261_568];
+        crate::archive_mount_stage::tests::write_7z(
+            &real,
+            &[("Game (Disk 1).xdf", &disk), ("Game (Disk 2).xdf", &disk)],
+        );
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(sevenz_fits(&link, X68000), sevenz_fits(&real, X68000));
+        if crate::archive_mount_stage::ratarmount_installed() {
+            assert_eq!(sevenz_fits(&link, X68000), Some(true));
+        } else {
+            eprintln!("only compared: Ratarmount is not installed here");
+        }
+    }
 
     fn pick<'a>(names: &[&'a str]) -> Result<Vec<&'a str>, String> {
         let entries: Vec<(&str, u64)> = names.iter().map(|n| (*n, 1_261_568)).collect();

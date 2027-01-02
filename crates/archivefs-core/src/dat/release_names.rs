@@ -73,15 +73,45 @@ pub fn plain_name(names: &[&str]) -> Option<usize> {
 
 /// How authoritative a list's names are: 0 for the primary providers
 /// (No-Intro, Redump), 1 for the others, 2 added when the list is a variant
-/// (Flux, Bitstream, ...). The lower one names the game. A MAME software list
-/// only supports: it never goes before a catalogue that names games.
+/// (Flux, Bitstream, ...), 4 added for a list of unofficial releases
+/// ([`lists_unofficial_releases`]): it never goes before an official list, a
+/// variant included. The lower one names the game. A MAME software list only
+/// supports: it never goes before a catalogue that names games.
 pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
     use super::model::DatEcosystem as E;
     if ecosystem == E::MAMESoftwareList {
         return u8::MAX;
     }
     let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
-    base + 2 * u8::from(list.contains('('))
+    base + 2 * u8::from(list.contains('(')) + UNOFFICIAL * u8::from(lists_unofficial_releases(list))
+}
+
+/// What [`naming_rank`] adds for a list of unofficial releases; more than any
+/// official list can have.
+const UNOFFICIAL: u8 = 4;
+
+/// Whether `rank`, from [`naming_rank`], is that of a list of unofficial
+/// releases. A MAME software list is none.
+pub fn ranks_as_unofficial(rank: u8) -> bool {
+    (UNOFFICIAL..u8::MAX).contains(&rank)
+}
+
+/// Whether a list, by its own name, holds aftermarket, homebrew, translated or
+/// otherwise unofficial releases, or discs collected outside Redump
+/// ("Non-Redump"; No-Intro publishes those, so nothing else tells them apart).
+pub fn lists_unofficial_releases(list: &str) -> bool {
+    let list = list.to_ascii_lowercase();
+    [
+        "aftermarket",
+        "homebrew",
+        "translat",
+        "unofficial",
+        "unlicensed",
+        "hacks",
+        "non-redump",
+    ]
+    .iter()
+    .any(|word| list.contains(word))
 }
 
 /// A name under which one catalogue verified a file.

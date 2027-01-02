@@ -29,6 +29,18 @@ fn hdf_contents_browser_navigates_pages_and_directories_without_writes() {
     assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
+/// Draws on until the look at the file, on its worker, found the change.
+fn until_found_changed(panel: &mut Panel) {
+    for _ in 0..1000 {
+        panel.recheck();
+        if panel.browser.is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the change was not found");
+}
+
 #[test]
 fn hdf_contents_old_selection_worker_cannot_populate_new_selection() {
     let (_dir, path) = disk();
@@ -56,7 +68,7 @@ fn hdf_contents_changed_media_requires_explicit_reinspection() {
     panel.select((1, path.clone()));
     panel.browser = Some(inspect(Action::Open(path.clone())).unwrap());
     std::fs::write(path, b"changed").unwrap();
-    panel.recheck();
+    until_found_changed(&mut panel);
     assert!(panel.browser.is_none());
     assert!(panel.error.as_deref().unwrap().contains("Inspect again"));
     assert!(panel.job.is_none());
@@ -361,8 +373,7 @@ fn amiga_contents_cross_format_selection_replacement_and_late_workers_are_isolat
         let replaced = path.with_extension("replacement");
         std::fs::write(&replaced, fixture::flat(1, 1)).unwrap();
         std::fs::rename(&replaced, &path).unwrap();
-        panel.checked = None;
-        panel.recheck();
+        until_found_changed(&mut panel);
         assert!(panel.browser.is_none());
         assert!(panel.error.as_deref().unwrap().contains("Inspect again"));
     }

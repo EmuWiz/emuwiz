@@ -672,8 +672,10 @@ pub fn zipped_mesen_nes_preview(
     profile: &MesenProfile,
     library_verified: bool,
 ) -> Result<(), String> {
-    let file =
-        crate::game_identity::open_read_only_regular(zip, &crate::safe_read::TrustedRoots::none())?;
+    let file = crate::game_identity::open_read_only_regular(
+        zip,
+        &crate::scan_links::library_link_roots(zip),
+    )?;
     let mut archive =
         crate::zip_open::open_zip(file).map_err(|error| format!("invalid ZIP: {error}"))?;
     let member = crate::zip_cartridge_select::select_zip_cartridge_member(

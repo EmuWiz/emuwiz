@@ -47,6 +47,7 @@ pub struct AnsweredLookup<'a> {
     /// By system, and whether for its packages. `None`: no usable list.
     systems: std::cell::RefCell<HashMap<(&'static str, bool), KnownLists>>,
     before_dim: std::cell::OnceCell<std::collections::HashSet<(i64, String, String)>>,
+    rules: RuleDates,
 }
 
 impl<'a> AnsweredLookup<'a> {
@@ -64,6 +65,7 @@ impl<'a> AnsweredLookup<'a> {
             notes,
             systems: Default::default(),
             before_dim: Default::default(),
+            rules: RuleDates::read(database.path()),
         })
     }
 
@@ -96,6 +98,7 @@ impl<'a> AnsweredLookup<'a> {
             .into_iter()
             .flatten()
             .filter(|note| note.path == game.absolute_path)
+            .filter(|note| !self.rules.outdated_note(platform, note))
             .collect();
         if saved.is_empty() && of_the_set.is_none() && notes.is_empty() {
             return Ok(None);
@@ -132,6 +135,13 @@ impl<'a> AnsweredLookup<'a> {
                     platform,
                     &choice.sha256,
                     false,
+                ) && !self.rules.outdated(
+                    &Earlier {
+                        platform,
+                        path: &game.absolute_path,
+                        answer: Answer::InNoList,
+                    },
+                    &record.checked_at,
                 )
             }) {
                 return Ok(Some(answer(&record.checked_at, None)));

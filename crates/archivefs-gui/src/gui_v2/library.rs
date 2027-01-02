@@ -603,6 +603,14 @@ impl Game {
             .map(|known| known.title.as_str())
     }
 
+    /// The title a saved checksum finds in a list, while it counts, and the
+    /// list. No check has verified it.
+    pub(super) fn title_from_saved_checksum(&self) -> Option<(&str, &str)> {
+        self.counted_title()
+            .filter(|known| !known.stands_beside_no_match())
+            .map(|known| (known.title.as_str(), known.list.as_str()))
+    }
+
     pub(super) fn titled_by_its_file(&self) -> bool {
         let path = &self.archive.absolute_path;
         [path.file_stem(), path.file_name()]
@@ -647,7 +655,8 @@ impl Game {
     }
 
     /// Whether it is counted as a game: not a Switch or Wii U update or DLC (by the
-    /// title ID in its file name), which is listed but in no number of games.
+    /// title ID in its file name or, for a Switch package, in its own contents),
+    /// which is listed but in no number of games.
     pub(super) fn counts_as_a_game(&self) -> bool {
         !matches!(self.platform.as_str(), "Switch" | "WiiU")
             || switch_kind::counts_as_a_game(&self.archive.absolute_path, Some(&self.platform))

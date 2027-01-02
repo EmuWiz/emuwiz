@@ -9,7 +9,7 @@
 //! as verified by it. What was undone is remembered by the receipt itself,
 //! in its state, which earlier versions write too: nothing else is kept.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,10 @@ pub enum TitleDoubt {
     Undone,
     /// What was undone earlier cannot be read.
     Unread,
+    /// The lists that have this very game call it different things.
+    Several,
+    /// The file name says something the listed name leaves out.
+    More,
 }
 
 impl TitleDoubt {
@@ -54,6 +58,10 @@ impl TitleDoubt {
             Self::Written => "The title inside is not written as a normal title.",
             Self::OtherSet => "The last check found this file to be another arcade set.",
             Self::Undone => "You put the old title back.",
+            Self::Several => "The lists that have this game give it different names.",
+            Self::More => {
+                "The file name says more than the list, such as a version, a disk or a subtitle."
+            }
             Self::Unread => "A record of earlier title changes could not be read.",
         }
     }
@@ -233,6 +241,174 @@ fn inside_title_doubt(name: &str, title: &str) -> Option<TitleDoubt> {
     (file.numbers != inside.numbers).then_some(TitleDoubt::Numbers)
 }
 
+/// What a name says beside its title: its disk or side, version or revision,
+/// and whether it is a translation or a hack.
+fn marks_of(name: &str) -> BTreeSet<String> {
+    let lower = name.to_lowercase();
+    let mut marks = BTreeSet::new();
+    if ["[t-", "[t+", "[t ", "[tr ", "translat"]
+        .iter()
+        .any(|mark| lower.contains(mark))
+    {
+        marks.insert("translation".to_owned());
+    }
+    if lower.contains("[h") || lower.contains("hack") {
+        marks.insert("hack".to_owned());
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '.'))
+        .map(|word| word.trim_matches('.'))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let plain = |number: &str| number.trim_start_matches('0').to_owned();
+    for (at, word) in words.iter().enumerate() {
+        let next = words.get(at + 1).copied().unwrap_or_default();
+        if let Some(number) = version_of(word) {
+            marks.insert(format!("version {number}"));
+        }
+        // "Disk 2", "Side B", "Rev 1", and the same in one word.
+        for (kind, same) in [
+            ("disk", "disk"),
+            ("disc", "disk"),
+            ("cd", "disk"),
+            ("side", "side"),
+            ("tape", "tape"),
+            ("part", "part"),
+            ("rev", "revision"),
+            ("revision", "revision"),
+        ] {
+            let Some(rest) = word.strip_prefix(kind) else {
+                continue;
+            };
+            let which = if rest.is_empty() { next } else { rest };
+            let number = !which.is_empty() && which.bytes().all(|b| b.is_ascii_digit());
+            let letter = rest.is_empty() && which.len() == 1;
+            if number || letter {
+                marks.insert(format!("{same} {}", plain(which)));
+            }
+        }
+    }
+    marks
+}
+
+/// The number of a version, when the word is one: "v1.02", "v21".
+fn version_of(word: &str) -> Option<&str> {
+    word.strip_prefix('v')
+        .map(|number| number.trim_start_matches('.'))
+        .filter(|number| number.starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The letters and digits of a name's title: without what stands in brackets,
+/// versions and revisions.
+fn read_as(name: &str) -> String {
+    let mut open = 0_usize;
+    let mut outside = String::new();
+    for c in name.to_lowercase().chars() {
+        match c {
+            '(' | '[' => open += 1,
+            ')' | ']' => {
+                open = open.saturating_sub(1);
+                outside.push(' ');
+            }
+            _ if open == 0 => outside.push(c),
+            _ => {}
+        }
+    }
+    let words: Vec<&str> = outside.split_whitespace().collect();
+    let mut title = String::new();
+    let mut skip = false;
+    for (at, word) in words.iter().enumerate() {
+        if std::mem::take(&mut skip) || version_of(word).is_some() {
+            continue;
+        }
+        if at > 0
+            && matches!(*word, "rev" | "revision")
+            && words
+                .get(at + 1)
+                .is_some_and(|next| next.len() == 1 || next.bytes().all(|b| b.is_ascii_digit()))
+        {
+            skip = true;
+            continue;
+        }
+        title.extend(word.chars().filter(|c| c.is_alphanumeric()));
+    }
+    title
+}
+
+/// What a game whose title is its file's name is to do with the names the
+/// lists give it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listed<'a> {
+    /// Nothing: it reads the same already, or the list has only a short code.
+    Same,
+    Set(&'a str),
+    Review(&'a str, TitleDoubt),
+}
+
+/// Only a title that reads differently is worth a change: "Name (EU)" and
+/// "Name (Europe) (En,Fr)" are both shown as "Name", and a file name that
+/// says more than the list is never replaced by less.
+pub fn listed_title<'a>(file: &str, names: &'a [String]) -> Listed<'a> {
+    let own = read_as(file);
+    let Some(first) = names.first() else {
+        return Listed::Same;
+    };
+    if names
+        .iter()
+        .any(|name| name == file || read_as(name) == own || read_as(without_number(name)) == own)
+    {
+        return Listed::Same;
+    }
+    let Some(title) = one_listed_title(names) else {
+        return Listed::Review(first, TitleDoubt::Several);
+    };
+    let code = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let listed = read_as(title);
+    if title.chars().all(code) || listed.is_empty() {
+        return Listed::Same;
+    }
+    // "1_Name": a number put before the name, which is none of the title.
+    let unnumbered = match file.split_once('_') {
+        Some((number, rest)) if number.len() <= 2 && number.bytes().all(|b| b.is_ascii_digit()) => {
+            read_as(rest)
+        }
+        _ => own,
+    };
+    let less = unnumbered != listed && unnumbered.contains(&listed);
+    if less || !marks_of(file).is_subset(&marks_of(title)) {
+        return Listed::Review(title, TitleDoubt::More);
+    }
+    Listed::Set(title)
+}
+
+/// A listed name without the release number before it ("0123 - Name").
+fn without_number(name: &str) -> &str {
+    match name.split_once(" - ") {
+        Some((number, rest))
+            if number.len() == 4
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && !rest.trim().is_empty() =>
+        {
+            rest
+        }
+        _ => name,
+    }
+}
+
+/// The one title the lists give a verified game of these names, `None` when
+/// they do not agree. A list that numbers its releases ("0123 - Name") agrees
+/// with one that does not, and the name without the number is the title.
+fn one_listed_title(names: &[String]) -> Option<&str> {
+    let first = names.first()?;
+    if names.iter().all(|name| name == first) {
+        return Some(first);
+    }
+    let title = without_number(first);
+    let agreed = names.iter().all(|name| without_number(name) == title)
+        && names.iter().any(|name| name == title);
+    agreed.then_some(title)
+}
+
 /// A title read from inside a file, to be judged.
 #[derive(Clone, Debug)]
 pub struct InsideOffer<'a> {
@@ -316,7 +492,7 @@ impl TitleFacts {
         for receipt in receipts.into_iter().rev() {
             facts.ever_automatic |=
                 receipt.automatic.is_some() && receipt.state != TitleState::Applying;
-            facts.unsettled |= receipt.state == TitleState::Applying;
+            facts.unsettled |= receipt.state == TitleState::Applying || receipt.unfinished;
             for change in receipt.changes {
                 let title = hashed(change.new_title.as_str());
                 let name = hashed(stem_of(&change.path).as_str());
@@ -528,9 +704,10 @@ pub fn note_asked(receipts: &Path, key: &str) {
 
 impl Database {
     /// Looks up in the library whether a change that was cut off is there:
-    /// one that is gets its Undo in History, one that is not is forgotten.
-    pub fn settle_title_changes(&self, dir: &Path) {
-        self.settle_applying_title_receipts(dir);
+    /// one that is gets its Undo in History, one that is not is forgotten. An
+    /// Undo that was cut off is finished; how many titles that put back.
+    pub fn settle_title_changes(&mut self, dir: &Path) -> usize {
+        self.settle_title_receipts(dir)
     }
 
     /// [`Self::apply_title_changes`] for titles nobody asked for: the same

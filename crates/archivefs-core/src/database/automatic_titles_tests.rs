@@ -63,6 +63,77 @@ fn a_title_that_agrees_with_the_file_name_is_used_and_a_different_one_is_not() {
 }
 
 #[test]
+fn lists_agree_on_a_title_when_only_a_release_number_differs() {
+    let of = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        one_listed_title(&names).map(str::to_owned)
+    };
+    let title = Some("Stunt Racer (Europe)".to_owned());
+    assert_eq!(of(&["Stunt Racer (Europe)"]), title);
+    assert_eq!(of(&["Stunt Racer (Europe)", "Stunt Racer (Europe)"]), title);
+    assert_eq!(
+        of(&["0894 - Stunt Racer (Europe)", "Stunt Racer (Europe)"]),
+        title
+    );
+    assert_eq!(of(&["Stunt Racer (Europe)", "Stunt Racer (USA)"]), None);
+    assert_eq!(of(&["Stunt Racer", "Puzzle Titans"]), None);
+    // A number that is the game's own, and two releases of one name.
+    assert_eq!(of(&["1942 - The Game"]), Some("1942 - The Game".into()));
+    assert_eq!(of(&["0001 - Stunt Racer", "0002 - Stunt Racer"]), None);
+    assert_eq!(of(&[]), None);
+}
+
+/// An ordinary game gets its listed title. One that reads the same is left,
+/// and one whose file name says more goes to review.
+#[test]
+fn a_file_name_that_says_more_than_the_list_is_not_replaced() {
+    let of = |file: &str, name: &str| {
+        let names = [name.to_owned()];
+        match listed_title(file, &names) {
+            Listed::Same => "same".to_owned(),
+            Listed::Set(title) => format!("set {title}"),
+            Listed::Review(_, why) => format!("{why:?}"),
+        }
+    };
+    for (file, name) in [
+        ("1_Racer (1992)(Maker)[cr Us]", "Racer (1992)(Maker)[cr Us]"),
+        ("StntRcr", "Stunt Racer (1989)(Maker)"),
+        (
+            "Stunt Rcr (Disk 2 of 3)",
+            "Stunt Racer (1989)(Disk 02 of 03)",
+        ),
+        ("Stunt Rcr (v1.1)", "Stunt Racer v1.1 (1989)(Maker)"),
+        ("Stunt Rcr Rev 1 (JP)", "Stunt Racer (Japan) (Rev 1)"),
+    ] {
+        assert_eq!(of(file, name), format!("set {name}"), "{file}");
+    }
+    for (file, name) in [
+        ("Stunt Racer (EU)", "Stunt Racer (Europe) (En,Fr)"),
+        (
+            "Stunt Racer (World) (v1.1)",
+            "Stunt Racer v1.1 (2021)(Maker)",
+        ),
+        ("Stunt Racer (Disk 2)", "Stunt Racer"),
+        ("Stunt - Racer [FD] [Set 1]", "Stunt Racer"),
+        ("Stunt Racer (1990)(Maker)", "stuntrcr"),
+        ("007 - Stunt Racer (EU)", "007 - Stunt Racer (Europe)"),
+    ] {
+        assert_eq!(of(file, name), "same", "{file}");
+    }
+    for (file, name) in [
+        ("Stunt Rcr [T-En by Us]", "Stunt Racer (Japan)"),
+        ("Stunt Rcr (v1.2)", "Stunt Racer (Japan)"),
+        ("Stunt Rcr (Rev A)", "Stunt Racer (Japan) (Rev B)"),
+        ("Stunt Rcr (Disk 2)", "Stunt Racer"),
+        ("Stunt Rcr Side B", "Stunt Racer"),
+        ("Stunt Rcr [h Us]", "Stunt Racer"),
+        ("Stunt Racer - The Long Way Home", "Stunt Racer (Europe)"),
+    ] {
+        assert_eq!(of(file, name), "More", "{file}");
+    }
+}
+
+#[test]
 fn of_files_that_claim_one_title_only_the_one_named_so_keeps_it() {
     let paths = [
         "/g/StuntRacer_v1.hdf",
@@ -261,6 +332,7 @@ fn a_person_s_title_an_answer_and_an_undone_title_are_never_replaced() {
         created_at_unix: at,
         state,
         automatic: None,
+        unfinished: false,
         changes,
     };
     // Newest first, as they are read.

@@ -414,6 +414,84 @@ fn updates_and_dlc_are_listed_and_said_beside_the_number_of_games() {
     }
 }
 
+/// A made-up Switch package with nothing but a ticket, which is named after
+/// the title ID.
+fn switch_package(title_id: &str) -> Vec<u8> {
+    let name = format!("{title_id}0000000000000010.tik\0");
+    let mut bytes = b"PFS0".to_vec();
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend((name.len() as u32).to_le_bytes());
+    bytes.extend([0; 4 + 24]);
+    bytes.extend(name.as_bytes());
+    bytes
+}
+
+/// A Switch update whose name does not say so is one by its own contents: it
+/// stays listed, marked, and is in no number of games. Where the name and the
+/// contents disagree, the game's page shows both and nothing is decided.
+#[test]
+fn a_switch_update_is_known_by_its_own_contents() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let here = root.join("here");
+    let folder = here.join("switch");
+    fs::create_dir_all(&folder).unwrap();
+    for (name, title_id) in [
+        ("Made Up Game v1.4.nsp", "0100aaaaaaaa8800"),
+        ("Two Answers [0100BBBBBBBB8000].nsp", "0100bbbbbbbb8800"),
+    ] {
+        fs::write(folder.join(name), switch_package(title_id)).unwrap();
+    }
+    fs::write(folder.join("Broken.nsp"), b"PFS0\xff\xff\xff\xff").unwrap();
+    let path = root.join("library.sqlite3");
+    let mut db = Database::open_or_create(&path).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![here],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "test").unwrap();
+    drop(db);
+    let library = super::backend::load_library_with_catalogues(&path, &Default::default()).unwrap();
+    let all = super::library::Filter::default();
+    assert_eq!(library.filter(&all).len(), 3, "all are listed");
+    assert_eq!(library.total(), 2);
+    assert_eq!(library.updates_and_dlc(None, false), 1);
+    app.library = Arc::new(library);
+    let mut page = |title: &str| {
+        let library = app.library.clone();
+        let game = (library.games.iter())
+            .find(|game| game.title.starts_with(title))
+            .unwrap();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.updates_and_dlc_panel(ui, game));
+        });
+        let said: Vec<_> = (output.shapes.iter())
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        (game.list_title(), said.join("\n"))
+    };
+    let (title, said) = page("Made Up Game");
+    assert!(title.ends_with("\u{b7} Update"), "{title}");
+    assert!(
+        said.contains("Update (from the file's own contents)"),
+        "{said}"
+    );
+    assert!(said.contains("not a game of its own"), "{said}");
+    let (title, said) = page("Two Answers");
+    assert!(!title.contains('\u{b7}'), "{title}");
+    assert!(said.contains("Base game [0100BBBBBBBB8000]"), "{said}");
+    assert!(said.contains("Update [0100BBBBBBBB8800]"), "{said}");
+    assert_eq!(page("Broken").1, "");
+}
+
 /// While the catalogue results are being read, and when they cannot be, no
 /// page says that none is verified. A 0 that was read is said.
 #[test]
