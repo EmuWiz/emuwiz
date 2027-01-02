@@ -121,6 +121,12 @@ pub fn note_before_moving(
 /// quarantine have handed theirs over, copies put back have them again.
 /// Returns how many copies changed hands.
 pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usize, String> {
+    // One at a time: the catch-up at start runs beside a move or an Undo, and
+    // the later of two would find the rows gone and write that down.
+    static SETTLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = SETTLING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(path) = record_path(journal_dir, &transaction.transaction_id) else {
         return Ok(0);
     };
