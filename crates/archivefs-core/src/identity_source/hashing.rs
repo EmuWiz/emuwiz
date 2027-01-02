@@ -760,6 +760,8 @@ fn read_hashes(
             .map_err(|error| HashRefusal::ReadFailed {
                 detail: error.kind().to_string(),
             })?;
+        #[cfg(test)]
+        let read = if total >= ENDS_AFTER.get() { 0 } else { read };
         if read == 0 {
             break;
         }
@@ -784,6 +786,17 @@ fn read_hashes(
     let after = FileFingerprint::observe(path).ok_or(HashRefusal::ChangedWhileReading)?;
     if after != before {
         return Err(HashRefusal::ChangedWhileReading);
+    }
+    // Storage that gives out may end a file early without an error. What was
+    // read is then not the file, and its checksum would speak against it.
+    if total < before.size_bytes {
+        return Err(HashRefusal::ReadFailed {
+            detail: format!(
+                "its storage ended it after {total} of {} bytes; nothing was saved, and it is \
+                 read again later",
+                before.size_bytes
+            ),
+        });
     }
 
     let out_of_turn = member.is_some() && turn.is_none();
@@ -836,6 +849,12 @@ thread_local! {
     /// Every file read to its end for its checksums on this thread, in order.
     pub(crate) static FILES_HASHED: std::cell::RefCell<Vec<PathBuf>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Storage that reports the end of a file once this many bytes were read.
+    static ENDS_AFTER: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 #[cfg(test)]
