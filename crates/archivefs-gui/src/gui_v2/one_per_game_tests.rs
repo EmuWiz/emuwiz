@@ -1083,7 +1083,10 @@ fn game_details_name_the_same_verified_title_on_another_system() {
     };
     let shown = panel(&mut app, Some("Group as one game"));
     assert!(shown.contains("Also in your library on"), "{shown}");
-    assert!(shown.contains("Zed (Brazil) (Rev 1)"), "{shown}");
+    assert!(
+        shown.contains("Sega Mega Drive / Genesis · Zed (Brazil) (Rev 1)"),
+        "the system's full name: {shown}"
+    );
     assert!(shown.contains(EUROPE), "this one's name too: {shown}");
     assert!(shown.contains("Not the same game"), "{shown}");
     settle(&mut app);
