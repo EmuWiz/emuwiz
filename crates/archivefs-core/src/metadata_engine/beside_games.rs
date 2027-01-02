@@ -89,6 +89,8 @@ pub struct BesideGames {
     /// The cover named after the game last asked about that was not offered,
     /// because the same picture is there for games with unrelated titles.
     pub set_aside: Option<PathBuf>,
+    /// The same for that game's screenshot.
+    screenshot_set_aside: bool,
 }
 
 fn stem_of(game: &Path) -> Option<&str> {
@@ -782,6 +784,7 @@ impl BesideGames {
             reused: 0,
             truncated: false,
             set_aside: None,
+            screenshot_set_aside: false,
         }
     }
 
@@ -875,6 +878,9 @@ impl BesideGames {
             // Looked through for covers only: they decide whether a game still
             // needs one, and every file looked at costs a read.
             let covers = kind == AssetKind::CoverFront;
+            // What is guessed wrong comes with its screenshot, which is shown
+            // large behind the game's title.
+            let compared = covers || kind == AssetKind::Screenshot;
             let changed = changed_at(&media);
             let kept = match (&self.store, changed) {
                 (Some(store), Some(changed)) => {
@@ -897,7 +903,7 @@ impl BesideGames {
                     );
                 let was_looked = kept.looked;
                 kept.looked |= looked_now;
-                let compared_now = covers && kept.of_other_games.is_none() && self.list_now;
+                let compared_now = compared && kept.of_other_games.is_none() && self.list_now;
                 if compared_now {
                     kept.of_other_games =
                         pictures_of_other_games(&media, &kept.names, self.stop.as_deref());
@@ -925,6 +931,8 @@ impl BesideGames {
                         .unwrap_or_default();
                     truncated |=
                         !leave_out_no_pictures(&media, &mut names, &pictures, self.stop.as_deref());
+                }
+                if compared {
                     of_other_games = pictures_of_other_games(&media, &names, self.stop.as_deref());
                     truncated |= of_other_games.is_none();
                 }
@@ -1019,6 +1027,7 @@ impl BesideGames {
     /// system folder above, under the game's or its folder's name.
     pub fn for_game(&mut self, game: &Path) -> Vec<BesidePicture> {
         self.set_aside = None;
+        self.screenshot_set_aside = false;
         let (Some(parent), Some(stem)) = (game.parent(), stem_of(game)) else {
             return Vec::new();
         };
@@ -1051,17 +1060,25 @@ impl BesideGames {
     fn find_in(&mut self, system: &Path, stems: &[&str]) -> Vec<BesidePicture> {
         let mut found: Vec<BesidePicture> = Vec::new();
         let mut set_aside = self.set_aside.take();
+        let mut screenshot_set_aside = self.screenshot_set_aside;
         for listing in self.system(system) {
             if found.iter().any(|picture| picture.kind == listing.kind) {
                 continue;
             }
             // The other picture folders were filled by the same guessing:
             // what they have for this game is no better.
-            if listing.kind == AssetKind::CoverFront && set_aside.is_some() {
+            let screenshot = listing.kind == AssetKind::Screenshot;
+            if listing.kind == AssetKind::CoverFront && set_aside.is_some()
+                || screenshot && screenshot_set_aside
+            {
                 continue;
             }
             if let Some(name) = (stems.iter()).find_map(|stem| listing.of_other_games.get(*stem)) {
-                set_aside = Some(listing.folder.join(name));
+                if screenshot {
+                    screenshot_set_aside = true;
+                } else {
+                    set_aside = Some(listing.folder.join(name));
+                }
                 continue;
             }
             let Some(name) = stems.iter().find_map(|stem| listing.files.get(*stem)) else {
@@ -1080,6 +1097,7 @@ impl BesideGames {
             });
         }
         self.set_aside = set_aside;
+        self.screenshot_set_aside = screenshot_set_aside;
         found
     }
 }
@@ -1234,6 +1252,40 @@ mod tests {
         check(true);
         let kept = read_kept(&store, &covers, changed, &[]).unwrap();
         assert_eq!(kept.of_other_games.unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_screenshot_under_unrelated_titles_is_shown_for_none_of_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("nes");
+        let save = |place: &str, bytes: &[u8]| {
+            touch(&system.join(place));
+            std::fs::write(system.join(place), bytes).unwrap();
+        };
+        let games = ["Diveman", "Five Kids", "Wonder Rabbit", "Monster Brother"];
+        for game in games {
+            save(&format!("screenshots/{game} (Asia).jpg"), b"same");
+            save(&format!("covers/{game} (Asia).png"), game.as_bytes());
+        }
+        // Another folder has one too, which is as likely to be a guess.
+        save("media/screenshots/Five Kids (Asia).jpg", b"other");
+        save("screenshots/Felix Cat (World).jpg", b"cats");
+        let store = folder.path().join("store");
+        // The second time from the kept listing.
+        for _ in 0..2 {
+            let mut beside = BesideGames::with_store(Some(store.clone()));
+            let mut kinds = |game: &str| -> Vec<AssetKind> {
+                let found = beside.for_game(&system.join(format!("{game}.nes")));
+                found.iter().map(|picture| picture.kind).collect()
+            };
+            for game in games {
+                let found = kinds(&format!("{game} (Asia)"));
+                assert_eq!(found, [AssetKind::CoverFront], "{game}");
+            }
+            assert_eq!(kinds("Felix Cat (World)"), [AssetKind::Screenshot]);
+            // Only a cover is offered for choosing.
+            assert_eq!(beside.set_aside, None);
+        }
     }
 
     #[test]
