@@ -325,7 +325,7 @@ fn verified_results_of_a_replaced_list_carry_their_entry_and_move_with_history()
     );
     let list = installed(NEW, OTHER);
     let report = database
-        .relink_results_by_entry(&[(result.id, result.archive_id, &list, None)])
+        .relink_results_by_entry(&[(result, &list, None)])
         .unwrap();
     assert_eq!(report.relinked, 1);
     assert_eq!(
@@ -357,4 +357,53 @@ fn verified_results_of_a_replaced_list_carry_their_entry_and_move_with_history()
     assert_eq!(kept, 1);
     // The no-match result stays with the list it came from.
     assert_eq!(source_of(&database, ids[1]).0, OLD.to_string());
+}
+
+/// A check saves a game's result anew between the reading and the move: that
+/// answer stays as it was saved, under its own list, and is counted as left.
+#[test]
+fn a_result_saved_anew_meanwhile_is_never_given_another_list() {
+    let (mut database, ids) = library();
+    save_matched(&database, ids[0], OLD, "verified_single_match", "Alpha");
+    save_matched(&database, ids[1], OLD, "verified_single_match", "Beta");
+    let known: HashSet<&str> = [NEW].into_iter().collect();
+    let gone = database.verified_results_of_gone_lists(&known).unwrap();
+    assert_eq!(gone.len(), 2);
+    database
+        .connection
+        .execute(
+            "UPDATE library_dat_identities SET updated_at = 'now' WHERE archive_id = ?1",
+            params![ids[0]],
+        )
+        .unwrap();
+    // Within the same second, with another dump.
+    database
+        .connection
+        .execute(
+            "UPDATE library_dat_identities SET facts_json = CAST(json_set( \
+               CAST(facts_json AS TEXT), '$.hash_evidence.matched_value', 'FEDCBA') AS BLOB) \
+             WHERE archive_id = ?1",
+            params![ids[1]],
+        )
+        .unwrap();
+    let list = installed(NEW, OTHER);
+    let moves: Vec<_> = gone.iter().map(|result| (result, &list, None)).collect();
+    let report = database.relink_results_by_entry(&moves).unwrap();
+    assert_eq!((report.relinked, report.changed_meanwhile), (0, 2));
+    let here = installed(OLD, OTHER);
+    let keeps: Vec<_> = gone.iter().map(|result| (result, &here, None)).collect();
+    let report = database.keep_results_in_updated_lists(&keeps).unwrap();
+    assert_eq!((report.relinked, report.changed_meanwhile), (0, 2));
+    for id in [ids[0], ids[1]] {
+        assert_eq!(source_of(&database, id).0, OLD);
+    }
+    let history: i64 = database
+        .connection
+        .query_row(
+            "SELECT COUNT(*) FROM library_dat_identity_history",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(history, 0);
 }

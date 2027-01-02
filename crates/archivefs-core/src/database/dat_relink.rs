@@ -33,6 +33,8 @@ pub struct RelinkReport {
     pub no_digest: usize,
     /// Results left because the game already has a result from the new id.
     pub already_there: usize,
+    /// Results a check saved anew between the reading and the move: left.
+    pub changed_meanwhile: usize,
     /// Re-check notes moved with them.
     pub notes_moved: usize,
 }
@@ -40,20 +42,25 @@ pub struct RelinkReport {
 impl RelinkReport {
     /// Results left as they were, for any reason.
     pub fn left(&self) -> usize {
-        self.ambiguous + self.no_equal_list + self.no_digest + self.already_there
+        self.ambiguous
+            + self.no_equal_list
+            + self.no_digest
+            + self.already_there
+            + self.changed_meanwhile
     }
 
     /// One line for a log: what moved and why the rest did not.
     pub fn line(&self) -> String {
         format!(
             "kept {}; left {}: no digest {}, list content changed or not installed {}, \
-             several equal lists {}, already present {}",
+             several equal lists {}, already present {}, saved anew meanwhile {}",
             self.relinked,
             self.left(),
             self.no_digest,
             self.no_equal_list,
             self.ambiguous,
-            self.already_there
+            self.already_there,
+            self.changed_meanwhile
         )
     }
 }
@@ -147,7 +154,9 @@ impl Database {
                 report.already_there += 1;
                 continue;
             }
-            transaction
+            // Only the result that was read: a check may have saved another
+            // one in its place since. From here on nobody else writes.
+            let kept = transaction
                 .execute(
                     "INSERT INTO library_dat_identity_history \
                      (archive_id, archive_path, dat_source_id, verification_state, completeness, \
@@ -158,10 +167,16 @@ impl Database {
                             d.dat_source_id, d.verification_state, d.completeness, d.audited_at, \
                             d.revision_marked_stale, d.facts_json, d.created_at, d.updated_at, \
                             ?2, 'relinked' \
-                     FROM library_dat_identities d WHERE d.id = ?1",
-                    params![id, now],
+                     FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3 \
+                       AND json_extract(CAST(d.facts_json AS TEXT), \
+                             '$.source.catalogue_sha256') = ?4",
+                    params![id, now, old_id, digest],
                 )
                 .map_err(|error| db_error("failed to keep a result before a relink", error))?;
+            if kept == 0 {
+                report.changed_meanwhile += 1;
+                continue;
+            }
             transaction
                 .execute(
                     "UPDATE library_dat_identities SET dat_source_id = ?2, updated_at = ?3, \
@@ -341,8 +356,8 @@ impl Database {
                    json_extract(f, '$.audited_hashes.size_bytes'), \
                    json_extract(f, '$.hash_evidence.matched_algorithm'), \
                    json_extract(f, '$.hash_evidence.matched_value'), \
-                   json_array_length(f, '$.matched_entries') \
-                 FROM (SELECT id, archive_id, CAST(facts_json AS TEXT) AS f \
+                   json_array_length(f, '$.matched_entries'), updated_at \
+                 FROM (SELECT id, archive_id, updated_at, CAST(facts_json AS TEXT) AS f \
                        FROM library_dat_identities \
                        WHERE dat_source_id = ?1 \
                          AND verification_state = 'verified_single_match' {only})"
@@ -366,6 +381,7 @@ impl Database {
                     row.get::<_, Option<String>>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, String>(10)?,
                 ))
             })
             .map_err(|error| {
@@ -375,8 +391,19 @@ impl Database {
                 )
             })?;
         for row in rows {
-            let (id, archive_id, ecosystem, list, game, rom, size, algorithm, value, entries) =
-                row.map_err(|error| db_error("failed to read a result", error))?;
+            let (
+                id,
+                archive_id,
+                ecosystem,
+                list,
+                game,
+                rom,
+                size,
+                algorithm,
+                value,
+                entries,
+                updated_at,
+            ) = row.map_err(|error| db_error("failed to read a result", error))?;
             // Exactly one matched entry, with everything that names it.
             let (
                 Some(ecosystem),
@@ -395,6 +422,7 @@ impl Database {
                 id,
                 archive_id,
                 old_id: old_id.to_string(),
+                updated_at,
                 ecosystem,
                 list,
                 entry: ListedEntry {
@@ -416,7 +444,7 @@ impl Database {
     /// matched entry is in the new content unchanged.
     pub fn keep_results_in_updated_lists(
         &mut self,
-        keeps: &[(i64, &InstalledList, Option<String>)],
+        keeps: &[(&GoneResult, &InstalledList, Option<String>)],
     ) -> Result<RelinkReport> {
         let mut report = RelinkReport::default();
         if keeps.is_empty() {
@@ -426,8 +454,9 @@ impl Database {
         let transaction = self.connection.transaction().map_err(|error| {
             db_error("failed to start keeping results of an updated list", error)
         })?;
-        for (id, list, revision) in keeps {
-            transaction
+        for (result, list, revision) in keeps {
+            let id = result.id;
+            let kept = transaction
                 .execute(
                     "INSERT INTO library_dat_identity_history \
                      (archive_id, archive_path, dat_source_id, verification_state, completeness, \
@@ -438,10 +467,24 @@ impl Database {
                             d.dat_source_id, d.verification_state, d.completeness, d.audited_at, \
                             d.revision_marked_stale, d.facts_json, d.created_at, d.updated_at, \
                             ?2, 'relinked_by_entry' \
-                     FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3",
-                    params![id, now, list.source_id],
+                     FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3 \
+                       AND d.verification_state = 'verified_single_match' \
+                       AND d.updated_at = ?4 \
+                       AND lower(json_extract(CAST(d.facts_json AS TEXT), \
+                             '$.hash_evidence.matched_value')) = ?5",
+                    params![
+                        id,
+                        now,
+                        list.source_id,
+                        result.updated_at,
+                        result.entry.value
+                    ],
                 )
                 .map_err(|error| db_error("failed to keep a result before an update", error))?;
+            if kept == 0 {
+                report.changed_meanwhile += 1;
+                continue;
+            }
             report.relinked += transaction
                 .execute(
                     "UPDATE library_dat_identities SET updated_at = ?3, revision_marked_stale = 0, \
@@ -464,6 +507,39 @@ impl Database {
         Ok(report)
     }
 
+    /// Marks for another check the results of these lists that were found in
+    /// other content than the list has now; all of a list without a known
+    /// content. What was carried over names the new content and stays as it is.
+    pub fn mark_results_of_other_content(
+        &mut self,
+        lists: &[(String, Option<String>)],
+    ) -> Result<usize> {
+        let failed = |error| db_error("failed to mark results for another check", error);
+        let now = now_utc_string();
+        let transaction = self.connection.transaction().map_err(failed)?;
+        let mut marked = 0;
+        for (source_id, sha256) in lists {
+            marked += transaction
+                .execute(
+                    "UPDATE library_dat_identities SET revision_marked_stale = 1, updated_at = ?2 \
+                     WHERE dat_source_id = ?1 AND revision_marked_stale = 0 \
+                       AND (?3 IS NULL OR json_extract(CAST(facts_json AS TEXT), \
+                             '$.source.catalogue_sha256') IS NOT ?3)",
+                    params![source_id, now, sha256],
+                )
+                .map_err(failed)?;
+            transaction
+                .execute(
+                    "UPDATE dat_set_audit_results SET stale = 1 \
+                     WHERE source_id = ?1 AND stale = 0",
+                    params![source_id],
+                )
+                .map_err(failed)?;
+        }
+        transaction.commit().map_err(failed)?;
+        Ok(marked)
+    }
+
     /// Moves each result in `moves` to its list, in one transaction, keeping
     /// the replaced row in the history (`replaced_by_state =
     /// 'relinked_by_entry'`). The result's facts then name the new list and
@@ -472,7 +548,7 @@ impl Database {
     /// from the new list keeps that one.
     pub fn relink_results_by_entry(
         &mut self,
-        moves: &[(i64, i64, &InstalledList, Option<String>)],
+        moves: &[(&GoneResult, &InstalledList, Option<String>)],
     ) -> Result<RelinkReport> {
         let mut report = RelinkReport::default();
         if moves.is_empty() {
@@ -489,7 +565,8 @@ impl Database {
             let before = waiting.len();
             let mut blocked = Vec::new();
             for one in waiting {
-                let (id, archive_id, list, revision) = one;
+                let (result, list, revision) = one;
+                let (id, archive_id) = (result.id, result.archive_id);
                 let taken: bool = transaction
                     .query_row(
                         "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
@@ -502,7 +579,7 @@ impl Database {
                     blocked.push(one);
                     continue;
                 }
-                transaction
+                let kept = transaction
                     .execute(
                         "INSERT INTO library_dat_identity_history \
                      (archive_id, archive_path, dat_source_id, verification_state, completeness, \
@@ -513,10 +590,24 @@ impl Database {
                             d.dat_source_id, d.verification_state, d.completeness, d.audited_at, \
                             d.revision_marked_stale, d.facts_json, d.created_at, d.updated_at, \
                             ?2, 'relinked_by_entry' \
-                     FROM library_dat_identities d WHERE d.id = ?1",
-                        params![id, now],
+                     FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3 \
+                       AND d.verification_state = 'verified_single_match' \
+                       AND d.updated_at = ?4 \
+                       AND lower(json_extract(CAST(d.facts_json AS TEXT), \
+                             '$.hash_evidence.matched_value')) = ?5",
+                        params![
+                            id,
+                            now,
+                            result.old_id,
+                            result.updated_at,
+                            result.entry.value
+                        ],
                     )
                     .map_err(|error| db_error("failed to keep a result before a relink", error))?;
+                if kept == 0 {
+                    report.changed_meanwhile += 1;
+                    continue;
+                }
                 transaction
                     .execute(
                         "UPDATE library_dat_identities SET dat_source_id = ?2, updated_at = ?3, \
@@ -572,6 +663,8 @@ pub struct GoneResult {
     pub id: i64,
     pub archive_id: i64,
     pub old_id: String,
+    /// When it was saved: one saved anew since is another result.
+    pub updated_at: String,
     pub ecosystem: String,
     /// The list's own name (its header), e.g. "Nintendo - Game Boy Advance".
     pub list: String,

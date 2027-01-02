@@ -842,9 +842,7 @@ impl super::App {
         });
     }
 
-    /// Takes the pack check's answer: refreshed lists are adopted (into the
-    /// open DAT page, or the saved file when the page is not open), offers
-    /// are announced. Nothing is ticked or added, no result is touched.
+    /// Looks, on a worker, whether something waits for the page of catalogues.
     pub(super) fn look_for_lists_to_take_in(
         &mut self,
         look: impl FnOnce() -> bool + Send + 'static,
@@ -883,6 +881,9 @@ impl super::App {
         }
     }
 
+    /// Takes the pack check's answer: refreshed lists are adopted (into the
+    /// open DAT page, or the saved file when the page is not open), offers
+    /// are announced. Nothing is ticked or added, no result is touched.
     fn poll_pack_check(&mut self) {
         let Some(receiver) = &self.dat_auto_update.packs else {
             return;

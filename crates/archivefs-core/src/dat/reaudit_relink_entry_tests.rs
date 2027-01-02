@@ -427,3 +427,51 @@ fn a_list_that_only_moved_keeps_its_results_current() {
     relink_saved_results(&run.db, &moved, &HashMap::new()).unwrap();
     assert!(stale(0) && stale(1), "the list is where it was");
 }
+
+/// Lists that were just saved: what still holds is carried over, only the rest
+/// is marked, and doing it again after EmuWiz was closed changes nothing.
+#[test]
+fn only_what_cannot_be_carried_over_is_marked_and_nothing_is_moved_twice() {
+    let run = run(dat(BETA_NOW));
+    let path = run._root.path().join("next.dat");
+    let text = dat(BETA_NOW).replace("2026-12-29", "2026-12-30");
+    fs::write(&path, &text).unwrap();
+    let sha256 = crate::save_continuity::sha256_hex(text.as_bytes());
+    let list = ConfiguredCatalogue {
+        reference: CatalogueRef::local("tosec-pack-new"),
+        source_id: "tosec-pack-new".into(),
+        display_name: NAME.into(),
+        path,
+        kind: DatSourceKind::File,
+        sha256: Some(sha256.clone()),
+        revision: None,
+        needs_system: false,
+        older_part: false,
+        naming: Default::default(),
+    };
+    let lists: HashMap<_, _> = [("tosec-pack-new".to_string(), list)].into();
+    let changed = ["tosec-pack-new".to_string(), "tosec-pack-old".to_string()];
+    let history = || -> i64 {
+        rusqlite::Connection::open(&run.db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM library_dat_identity_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let mut kept = None;
+    for _ in 0..2 {
+        carry_over_then_mark(&run.db, &lists, &HashMap::new(), &changed).unwrap();
+        assert_eq!(
+            list_digest_of(&run.db, run.ids[0]),
+            (sha256.clone(), false),
+            "Alpha stays verified"
+        );
+        for waits in [1, 2] {
+            assert!(list_digest_of(&run.db, run.ids[waits]).1);
+        }
+        assert_eq!(*kept.get_or_insert_with(history), history());
+    }
+}
