@@ -504,7 +504,7 @@ pub(super) struct Reconciled {
 }
 
 impl Reconciled {
-    fn notice(&self) -> Option<String> {
+    pub(super) fn notice(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.switched_on > 0 {
             parts.push(match self.switched_on {

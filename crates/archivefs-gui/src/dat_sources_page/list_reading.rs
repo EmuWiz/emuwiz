@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::sources::{
     DatSourceRegistry, DatSourcesRevision, load_dat_sources_config_with_revision,
+    save_dat_sources_config_if_unchanged,
 };
 
 use super::{DatSaveState, DatSourcesPageState};
