@@ -23,9 +23,11 @@ struct SourceStamp {
     identity: (u64, u64, i64, i64),
 }
 impl SourceStamp {
+    /// Of the library entry itself, asked on every frame: a game kept as a
+    /// link is stamped as the link, so no other drive is waited on here.
     fn capture(path: &Path) -> Option<Self> {
         let metadata = fs::symlink_metadata(path).ok()?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
+        if !metadata.is_file() && !metadata.is_symlink() {
             return None;
         }
         #[cfg(unix)]
@@ -76,6 +78,18 @@ impl Panel {
     }
 }
 
+/// The header of the game's own file. A game reached through a library link is
+/// read at the real file the shared link gate resolves it to, as for Play; a
+/// link the gate refuses (broken, looping, a place not read) stays refused.
+/// On the worker.
+fn inspect_game(path: &Path) -> Result {
+    match archivefs_core::launch::linked_content::linked_real_file(path) {
+        Some(Ok(real)) => nkit::inspect(&real),
+        Some(Err(why)) => Err(NkitInspectionError::UnsafeOrUnreadable(why)),
+        None => nkit::inspect(path),
+    }
+}
+
 fn start(
     shared: SharedPanel,
     context: egui::Context,
@@ -99,7 +113,7 @@ fn start(
     if let Err(error) = std::thread::Builder::new()
         .name("nkit-header-inspection".into())
         .spawn_worker_thread(move || {
-            let result = nkit::inspect(&path);
+            let result = inspect_game(&path);
             let after = SourceStamp::capture(&path);
             worker
                 .lock()
@@ -215,6 +229,31 @@ pub(super) fn show(ui: &mut egui::Ui, game: &Game, launch_page: bool) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_disc_kept_as_a_link_is_inspected_and_a_broken_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().canonicalize().unwrap();
+        let file = real.join("the disc itself.iso");
+        fs::write(&file, vec![0u8; 0x2440]).unwrap();
+        let games = real.join("games");
+        fs::create_dir(&games).unwrap();
+        let link = games.join("disc.iso");
+        symlink(&file, &link).unwrap();
+        assert!(SourceStamp::capture(&link).is_some());
+        assert_eq!(inspect_game(&link), inspect_game(&file));
+        assert!(matches!(
+            inspect_game(&link),
+            Err(NkitInspectionError::NotNkit)
+        ));
+        fs::remove_file(&file).unwrap();
+        assert!(matches!(
+            inspect_game(&link),
+            Err(NkitInspectionError::UnsafeOrUnreadable(_))
+        ));
+    }
 
     #[test]
     fn stale_generation_or_source_replacement_cannot_publish_header_facts() {
