@@ -50,6 +50,9 @@ pub(super) struct Coordinator {
     pub(super) import_changed: bool,
     /// Counts which of the imported lists identification asks.
     pub(super) import_use: Option<Receiver<archivefs_core::dat::catalogue_import::Use>>,
+    /// The folder whose No-Intro lists are not settled yet. It stays on until
+    /// they are, so that closing the program does not lose the question.
+    pub(super) pack_folder: Option<PathBuf>,
     /// Registered folders that wait until the No-Intro question is answered.
     pub(super) folders_waiting: Vec<PathBuf>,
     /// Registered folders whose lists were asked for since the start.

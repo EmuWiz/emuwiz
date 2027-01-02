@@ -195,6 +195,7 @@ impl DatSourcesPageState {
         );
         if matches!(verdict, PackVerdict::Leave(_)) {
             self.report_no_intro_lists(&verdict);
+            self.settle_pack_folder();
         }
         match verdict {
             PackVerdict::Use => {

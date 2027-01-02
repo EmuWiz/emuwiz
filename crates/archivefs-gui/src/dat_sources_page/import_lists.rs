@@ -117,7 +117,9 @@ impl DatSourcesPageState {
             self.action_error = Some(format!("There is no catalogue in {from}."));
             return;
         }
-        let whole_folder = catalogue_import::folder_taken_in(&mut self.saved.clone(), &path) > 0;
+        // With No-Intro lists it is done only when those are settled too.
+        let whole_folder = read.no_intro == 0
+            && catalogue_import::folder_taken_in(&mut self.saved.clone(), &path) > 0;
         let mut ids: BTreeSet<String> = read.there.iter().cloned().collect();
         if !read.lists.is_empty() || whole_folder {
             match self.enter_lists(&path, &read) {
@@ -141,6 +143,7 @@ impl DatSourcesPageState {
                 .no_intro_selected_pack
                 .take()
                 .filter(|offered| *offered != path);
+            self.update_all.pack_folder = Some(path.clone());
             self.apply(DatSourcesPageAction::ChooseNoIntroPack { path });
             self.use_chosen_no_intro_pack();
             if self.tosec_job.is_some() {
@@ -166,7 +169,9 @@ impl DatSourcesPageState {
             now.as_secs(),
             path,
         )?;
-        catalogue_import::folder_taken_in(&mut next, path);
+        if read.no_intro == 0 {
+            catalogue_import::folder_taken_in(&mut next, path);
+        }
         if !self.save_registry(next.clone(), &[]) {
             let why = match &self.save_state {
                 DatSaveState::Failed(why) => why.clone(),
@@ -265,6 +270,18 @@ impl DatSourcesPageState {
             // Nothing is left to check: the games are looked at again now,
             // once for the whole import.
             self.signal_identification_since(signalled);
+        }
+    }
+
+    /// The No-Intro lists of a folder are settled without being used: it is not
+    /// taken in again at the next start.
+    pub(super) fn settle_pack_folder(&mut self) {
+        let Some(path) = self.update_all.pack_folder.take() else {
+            return;
+        };
+        let clean = !self.is_dirty();
+        if catalogue_import::folder_taken_in(&mut self.draft, &path) > 0 && clean {
+            self.save_registry(self.draft.clone(), &[]);
         }
     }
 

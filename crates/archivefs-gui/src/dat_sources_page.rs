@@ -5591,6 +5591,7 @@ impl DatSourcesPageState {
                 self.no_intro_question = None;
                 self.no_intro_staged = None;
                 self.no_intro_staged_comparison = None;
+                self.settle_pack_folder();
             }
             DatSourcesPageAction::ActivateNoIntroPack => self.activate_no_intro_pack(),
             DatSourcesPageAction::RollbackNoIntroPack => self.rollback_no_intro_pack(),
@@ -6598,6 +6599,10 @@ impl DatSourcesPageState {
         match result {
             Ok((report, owned)) => {
                 self.report_no_intro_lists(&add_any::PackVerdict::Use);
+                // Saved together with the lists.
+                if let Some(path) = self.update_all.pack_folder.take() {
+                    archivefs_core::dat::catalogue_import::folder_taken_in(&mut self.draft, &path);
+                }
                 self.no_intro_import_status = Some(report.import.status);
                 self.no_intro_replaced = self.no_intro_installed.is_some();
                 self.no_intro_staged = None;

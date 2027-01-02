@@ -12239,8 +12239,16 @@ fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
         question.contains("more has No-Intro catalogues too"),
         "{question}"
     );
-    assert_eq!(page.update_all.folders_waiting, [second]);
-    page.no_intro_question = None;
+    assert_eq!(page.update_all.folders_waiting, [second.clone()]);
+
+    // Until the answer it stays on, for the next start; then it is off.
+    let on = |page: &DatSourcesPageState| page.saved.get("more").unwrap().enabled;
+    assert!(on(&page));
+    page.update_all.pack_folder = Some(second);
+    page.apply(DatSourcesPageAction::KeepNoIntroPack);
+    assert!(!on(&page));
+    page.draft.get_mut("more").unwrap().enabled = true;
+    page.apply(DatSourcesPageAction::Save);
     page.poll();
     assert!(page.update_all.folders_waiting.is_empty());
     assert!(page.is_busy());
