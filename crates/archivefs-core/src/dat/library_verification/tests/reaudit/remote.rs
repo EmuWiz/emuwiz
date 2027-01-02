@@ -887,26 +887,34 @@ fn a_real_ratarmount_collection_of_a_local_archive_is_checked() {
     assert_eq!(std::fs::read(&archive).unwrap(), before);
 }
 
-/// A game link into remote storage is never followed there by a check of
-/// many games, even with remote storage included, and names its target.
+/// A game link into remote storage is treated like a game file kept there
+/// (owner, 2027-01-02: links to authorised game storage are followed): a check
+/// of many games leaves it alone, and it is read where the person asked.
 #[test]
-fn a_link_into_remote_storage_is_not_read_and_names_its_target() {
+fn a_link_into_remote_storage_is_read_only_when_asked_for() {
     let w = World::new(false).unwrap();
-    let target = w.remote.join("other.tap");
-    std::fs::write(&target, body(7)).unwrap();
+    let target = w.remote.join("g0001.tap");
     let link = w.f.root.join("link.tap");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
+    std::os::unix::fs::symlink("remote/other.tap", &link).unwrap();
+    std::fs::copy(&target, w.remote.join("other.tap")).unwrap();
     w.f.add(4, "link.tap", None, Some("ZX Spectrum"));
-    let preview = w.preview_scoped(true, true);
-    let excluded = preview
-        .exclusions
-        .iter()
-        .find(|e| e.path == link)
-        .expect("the link is listed");
-    assert!(
-        excluded.reason.contains(&target.display().to_string()),
-        "{}",
-        excluded.reason
+
+    let by_itself = w.preview_scoped(false, true);
+    let excluded = by_itself.exclusions.iter().find(|e| e.path == link);
+    assert_eq!(
+        excluded.expect("the link is listed").reason,
+        REMOTE_NOT_READ
     );
-    assert!(!preview.eligible_paths().any(|p| p == link));
+    assert!(!by_itself.eligible_paths().any(|p| p == link));
+    assert_eq!(by_itself.remote_skipped.games, 3);
+
+    let asked = w.preview_scoped(true, true);
+    assert!(asked.eligible_paths().any(|p| p == link));
+    assert_eq!(asked.remote_included.games, 3);
+
+    // A link to nothing stays unread, with its reason.
+    std::fs::remove_file(w.remote.join("other.tap")).unwrap();
+    let gone = w.preview_scoped(true, true);
+    assert!(gone.exclusions.iter().any(|e| e.path == link));
+    assert!(!gone.eligible_paths().any(|p| p == link));
 }
