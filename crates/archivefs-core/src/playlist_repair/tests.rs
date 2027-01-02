@@ -677,7 +677,7 @@ mod apply_tests {
         let mut plans = vec![s.plan.clone(), s.plan.clone()];
         plans[1].playlist = second.clone();
         // The record cannot be written any more once the first list is done:
-        // its folder is taken away for the second list's steps.
+        // a file lies where its folder was for the second list's steps.
         let aside = s.folder.with_file_name("aside");
         let asked = std::cell::Cell::new(0);
         let done = apply::apply_watching(
@@ -689,6 +689,7 @@ mod apply_tests {
                 asked.set(asked.get() + 1);
                 if asked.get() == 2 {
                     std::fs::rename(&s.folder, &aside).unwrap();
+                    std::fs::write(&s.folder, "in the way").unwrap();
                 }
                 false
             },
@@ -699,6 +700,7 @@ mod apply_tests {
         assert!(done.stopped.is_some());
         assert_eq!(done.written, vec![s.list.clone()]);
         assert_eq!(std::fs::read_to_string(&second).unwrap(), LIST);
+        std::fs::remove_file(&s.folder).unwrap();
         std::fs::rename(&aside, &s.folder).unwrap();
         let record = apply::load(&s.folder, "pr-1").unwrap();
         assert_eq!(
