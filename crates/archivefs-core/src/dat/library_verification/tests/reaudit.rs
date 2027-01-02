@@ -5658,6 +5658,91 @@ mod first_matching {
             assert_eq!(next.plan.games() + next.already_checked, 6);
         }
 
+        /// The other side of the two tests above (owner, 2027-01-02: "Normal
+        /// Stop ... must preserve all successfully completed results"): with
+        /// time to finish its games a stopped check ends as one that was never
+        /// stopped. "In no list" is recorded for the game every list was
+        /// asked about, and for no other.
+        #[test]
+        fn a_stop_that_lets_the_games_finish_records_what_every_list_answered() {
+            let undisturbed = c64();
+            undisturbed.run(&undisturbed.plan().plan, &AtomicBool::new(false), &|_| {});
+            let not_listed = undisturbed.not_listed_rows();
+            assert_eq!(
+                not_listed.iter().map(|row| row.0).collect::<Vec<_>>(),
+                vec![5]
+            );
+            for stop_at in [1, 2, 4] {
+                let c = c64();
+                let plan = c.plan().plan;
+                let lists = plan.groups[0].pool.len();
+                assert_eq!(not_listed[0].2, lists as i64, "every list was asked");
+                let asked = std::cell::RefCell::new(BTreeSet::new());
+                let cancel = AtomicBool::new(false);
+                let report = c.run(&plan, &cancel, &|p| {
+                    if let ReauditProgress::CatalogueOfSet { index, .. } = p {
+                        asked.borrow_mut().insert(index);
+                        if index == stop_at {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                assert!(cancel.load(Ordering::Relaxed));
+                assert_eq!(asked.borrow().len(), lists, "stopped at list {stop_at}");
+                assert_eq!(report.no_match, 1, "{report:#?}");
+                assert_eq!(c.not_listed_rows(), not_listed);
+                assert_eq!(c.identity_rows(), undisturbed.identity_rows());
+                assert_eq!(c.plan().plan.games(), undisturbed.plan().plan.games());
+            }
+        }
+
+        /// A save that fails in the middle: the game it was for is not "in no
+        /// list" and has no result; it is checked again. What every list
+        /// answered about the others stands.
+        #[test]
+        fn a_game_whose_save_failed_is_never_not_listed_and_is_checked_again() {
+            let c = c64();
+            c.f.add(7, "arcade.tap", Some(&tape("Arcade Only")), Some(C64));
+            let sql = |text: &str| {
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .execute_batch(text)
+                    .unwrap();
+            };
+            sql(
+                "CREATE TRIGGER no_arcade BEFORE INSERT ON library_dat_identities \
+                 WHEN NEW.dat_source_id = 'c64-arcade' \
+                 BEGIN SELECT RAISE(ABORT, 'synthetic: the save fails'); END;",
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let about_seven = |c: &C64Library| {
+                c.identity_rows().iter().any(|row| row.0 == 7)
+                    || c.not_listed_rows().iter().any(|row| row.0 == 7)
+            };
+            assert!(!about_seven(&c), "{:#?}", c.identity_rows());
+            assert!(c.not_listed_rows().iter().all(|row| row.0 == 5));
+            assert!(
+                c.identity_rows().iter().any(|row| row.0 == 1),
+                "the other lists' results are kept"
+            );
+            sql("DROP TRIGGER no_arcade;");
+            let again = c.plan().plan;
+            assert!(
+                again
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.items)
+                    .any(|item| item.archive_id == 7),
+                "it is planned again"
+            );
+            c.run(&again, &AtomicBool::new(false), &|_| {});
+            assert!(
+                c.identity_rows()
+                    .iter()
+                    .any(|row| row.0 == 7 && row.1 == "c64-arcade")
+            );
+        }
+
         #[test]
         fn a_limit_and_a_restart_work_across_a_catalogue_set() {
             let c = c64();
