@@ -29,6 +29,7 @@ const CORE: &str = "blueMSX";
 const OPTION: &str = "bluemsx_msxtype";
 const OPTION_PREFIX: &str = "bluemsx_";
 const MACHINE: &str = "MSXturboR";
+const SYSTEM: &str = "system_directory";
 /// Real builds are under 2 MB.
 pub(crate) const MAX_CORE_BYTES: usize = 32 * 1024 * 1024;
 
@@ -73,10 +74,17 @@ pub(super) fn start_as_turbo_r(
     wanted: &ProfileRef,
     arguments: &[OsString],
 ) -> Result<(), String> {
-    set_up(&Settings::of(wanted)?, started, arguments)
+    let (settings, elsewhere) = Settings::and_other_system_folders(wanted)?;
+    set_up(&settings, started, arguments, &elsewhere)
 }
 
-fn set_up(settings: &Settings, started: &Path, arguments: &[OsString]) -> Result<(), String> {
+/// `elsewhere` is the system folders of the person's other RetroArchs.
+fn set_up(
+    settings: &Settings,
+    started: &Path,
+    arguments: &[OsString],
+    elsewhere: &[PathBuf],
+) -> Result<(), String> {
     let library = arguments
         .iter()
         .position(|argument| argument == "-L")
@@ -92,24 +100,9 @@ fn set_up(settings: &Settings, started: &Path, arguments: &[OsString]) -> Result
             library.display()
         ));
     }
-    let system = settings.path_of("system_directory").ok_or(
-        "RetroArch's settings do not name its system folder, so EmuWiz cannot tell whether the \
-         MSX turbo R's system files are there. Set it in RetroArch (Settings > Directory > \
-         System/BIOS)",
-    )?;
-    let missing: Vec<&str> = SYSTEM_FILES
-        .iter()
-        .copied()
-        .filter(|file| !system.join(file).is_file())
-        .collect();
-    if !missing.is_empty() {
-        return Err(format!(
-            "the MSX turbo R's own system files are not all there. Missing in {}: {}. They come \
-             with the full blueMSX package (its Machines folder). EmuWiz cannot supply them",
-            system.display(),
-            missing.join(", ")
-        ));
-    }
+    let copy = copy_folder(started).ok_or("this is not a game EmuWiz keeps a copy of")?;
+    let folder = settings.core_folder(CORE)?;
+    system_files(settings, started, copy, &folder, elsewhere)?;
     if !settings.on("game_specific_options", true) {
         return Err(
             "this game would start as an MSX2: RetroArch is set not to load options for one \
@@ -118,8 +111,6 @@ fn set_up(settings: &Settings, started: &Path, arguments: &[OsString]) -> Result
                 .into(),
         );
     }
-    let copy = copy_folder(started).ok_or("this is not a game EmuWiz keeps a copy of")?;
-    let folder = settings.core_folder(CORE)?;
     let is_turbo_r = |text: &str| value(text, OPTION).is_some_and(|set| set.starts_with(MACHINE));
     let refuse = |file: &Path| {
         format!(
@@ -155,6 +146,85 @@ fn set_up(settings: &Settings, started: &Path, arguments: &[OsString]) -> Result
         .map_err(|error| error.to_string())
         .and_then(|()| create_whole(&target, kept.as_bytes()).map_err(|error| error.to_string()))
         .map_err(|error| format!("the MSX turbo R could not be chosen for this game: {error}"))
+}
+
+/// Makes sure RetroArch finds the turbo R's system files for this game. When
+/// its own system folder lacks some and another RetroArch's has them all, they
+/// are used where they are, for this private copy only: RetroArch reads a
+/// settings file named after the copy's folder and puts its own system folder
+/// back afterwards (seen with settings saved on exit). Nothing is copied.
+fn system_files(
+    settings: &Settings,
+    started: &Path,
+    copy: &str,
+    folder: &Path,
+    elsewhere: &[PathBuf],
+) -> Result<(), String> {
+    let own = settings.path_of(SYSTEM).ok_or(
+        "RetroArch's settings do not name its system folder, so EmuWiz cannot tell whether the \
+         MSX turbo R's system files are there. Set it in RetroArch (Settings > Directory > \
+         System/BIOS)",
+    )?;
+    let overrides = settings.on("auto_overrides_enable", true);
+    // The last of RetroArch's settings files for this game that names one.
+    let mut set_by = None;
+    if overrides {
+        for (path, text) in super::retroarch_overrides::override_layers(folder, CORE, started)? {
+            if let Some(system) = text.as_deref().and_then(|text| value(text, SYSTEM)) {
+                set_by = Some((path, PathBuf::from(system)));
+            }
+        }
+    }
+    let system = set_by.as_ref().map_or(&own, |(_, system)| system);
+    let missing = missing_in(system);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let found = elsewhere.iter().find(|other| missing_in(other).is_empty());
+    let place = match &set_by {
+        Some((path, _)) => format!("{} (named in {})", system.display(), path.display()),
+        None => system.display().to_string(),
+    };
+    let lacking = format!(
+        "the MSX turbo R's own system files are not all there. Missing in {place}: {}",
+        missing.join(", ")
+    );
+    let Some(found) = found else {
+        return Err(format!(
+            "{lacking}. They come with the full blueMSX package (its Machines folder). EmuWiz \
+             cannot supply them"
+        ));
+    };
+    let target = folder.join(format!("{copy}.cfg"));
+    let named = found
+        .to_str()
+        .filter(|name| !name.contains(['"', '\n', '\r']));
+    let (Some(named), true, None, false) = (
+        named,
+        overrides,
+        &set_by,
+        std::fs::symlink_metadata(&target).is_ok(),
+    ) else {
+        return Err(format!(
+            "{lacking}. They are all in {}. Copy them from there, keeping their folders",
+            found.display()
+        ));
+    };
+    std::fs::create_dir_all(folder)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            create_whole(&target, format!("{SYSTEM} = \"{named}\"\n").as_bytes())
+                .map_err(|error| error.to_string())
+        })
+        .map_err(|error| format!("{lacking}. Those in {named} could not be used: {error}"))
+}
+
+fn missing_in(system: &Path) -> Vec<&'static str> {
+    SYSTEM_FILES
+        .iter()
+        .copied()
+        .filter(|file| !system.join(file).is_file())
+        .collect()
 }
 
 #[cfg(test)]

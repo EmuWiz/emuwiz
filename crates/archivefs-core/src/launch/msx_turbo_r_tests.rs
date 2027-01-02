@@ -43,7 +43,8 @@ impl Machine {
         let started = format!("/data/game-working/{COPY}/F-Nano 2.dsk");
         let core = self.path("bluemsx_libretro.so");
         let arguments = ["-L".into(), core.into_os_string(), started.clone().into()];
-        set_up(&settings, Path::new(&started), &arguments)
+        let other = [self.path("none"), self.path("other")];
+        set_up(&settings, Path::new(&started), &arguments, &other)
     }
 }
 
@@ -110,5 +111,51 @@ fn a_game_that_would_start_as_an_msx2_is_not_started() {
         let refusal = machine.start().unwrap_err();
         assert!(refusal.contains(&file), "{refusal}");
         assert_eq!(machine.text(&name).as_deref(), Some(text));
+    }
+}
+
+/// The real core in one RetroArch and the turbo R's files in another: they are
+/// used where they are, for this game only.
+#[test]
+fn system_files_of_another_retroarch_are_used_where_they_are() {
+    let machine = Machine::new("");
+    fs::rename(machine.path("system"), machine.path("other")).unwrap();
+    fs::create_dir(machine.path("system")).unwrap();
+    let before = machine.text("retroarch.cfg");
+    let named = format!("config/blueMSX/{COPY}.cfg");
+    let made = format!(
+        "system_directory = \"{}\"\n",
+        machine.path("other").display()
+    );
+    for _ in 0..2 {
+        machine.start().unwrap();
+        assert_eq!(machine.text(&named).as_deref(), Some(made.as_str()));
+    }
+    assert_eq!(machine.text("retroarch.cfg"), before);
+    assert_eq!(fs::read_dir(machine.path("system")).unwrap().count(), 0);
+
+    // They went away since: said, and the settings file is named.
+    fs::rename(machine.path("other"), machine.path("gone")).unwrap();
+    let refusal = machine.start().unwrap_err();
+    assert!(refusal.contains(&named), "{refusal}");
+}
+
+#[test]
+fn a_settings_file_of_the_persons_own_is_left_and_the_files_place_is_said() {
+    let own = "video_smooth = \"true\"\n";
+    for settings in ["", "auto_overrides_enable = \"false\"\n"] {
+        let machine = Machine::new(settings);
+        fs::rename(machine.path("system"), machine.path("other")).unwrap();
+        let named = format!("config/blueMSX/{COPY}.cfg");
+        if settings.is_empty() {
+            machine.write(&named, own);
+        }
+        let refusal = machine.start().unwrap_err();
+        assert!(refusal.contains("They are all in"), "{refusal}");
+        assert!(refusal.contains(machine.path("other").to_str().unwrap()));
+        assert_eq!(
+            machine.text(&named).as_deref(),
+            settings.is_empty().then_some(own)
+        );
     }
 }

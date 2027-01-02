@@ -64,6 +64,13 @@ pub(super) struct Settings {
 
 impl Settings {
     pub(super) fn of(wanted: &ProfileRef) -> Result<Self, String> {
+        Self::and_other_system_folders(wanted).map(|(settings, _)| settings)
+    }
+
+    /// With the system folders the other RetroArchs on this computer name.
+    pub(super) fn and_other_system_folders(
+        wanted: &ProfileRef,
+    ) -> Result<(Self, Vec<PathBuf>), String> {
         let environment = DiscoveryEnvironment::from_process_environment();
         let report = discover_retroarch_environment(&HostReadOnlyFilesystem, &environment)
             .map_err(|error| format!("RetroArch could not be inspected: {error}"))?;
@@ -75,7 +82,20 @@ impl Settings {
             })
             .ok_or("the selected RetroArch settings could not be found")?;
         let home = environment.home.as_ref().map(PathBuf::from);
-        Self::at(Path::new(&profile.config_file.path.display), home)
+        let others = report
+            .profiles
+            .iter()
+            .filter(|other| {
+                other.profile_kind != wanted.profile_kind || other.scope != wanted.scope
+            })
+            .filter_map(|other| {
+                Self::at(Path::new(&other.config_file.path.display), home.clone())
+                    .ok()?
+                    .path_of("system_directory")
+            })
+            .collect();
+        let settings = Self::at(Path::new(&profile.config_file.path.display), home)?;
+        Ok((settings, others))
     }
 
     pub(super) fn at(config: &Path, home: Option<PathBuf>) -> Result<Self, String> {
