@@ -1313,7 +1313,10 @@ impl App {
         game: &super::library::Game,
     ) {
         let system = research_system_of(game);
-        let supported = system.is_some_and(|s| self.rosetta.system_ready(s));
+        // Before the tools have been asked nothing is known about a system they
+        // may well take, so it is not called unsupported.
+        let supported =
+            system.is_some_and(|s| self.rosetta.systems.is_empty() || self.rosetta.system_ready(s));
         if kit::secondary_button(ui, "Investigate with ROSETTA").clicked() {
             self.rosetta.preselect(game.archive.id, system);
             self.go(super::routes::Route::Tool(
