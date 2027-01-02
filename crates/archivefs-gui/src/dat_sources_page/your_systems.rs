@@ -359,23 +359,23 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             .iter()
             .find(|row| ui_state.system_lists.as_ref() == Some(&row.name))
         {
-            show_lists(ui, row);
+            ui.separator();
+            ui.strong(format!("Lists for {}", row.name));
+            show_lists(ui, &row.name, &row.lists);
         }
     });
     ui.add_space(8.0);
 }
 
 /// The lists a system's games are checked against, and the others by reason.
-fn show_lists(ui: &mut egui::Ui, row: &SystemRow) {
-    ui.separator();
-    ui.strong(format!("Lists for {}", row.name));
+pub(super) fn show_lists(ui: &mut egui::Ui, system: &str, lists: &SystemLists) {
     egui::ScrollArea::vertical()
         .id_salt("your-systems-lists")
         .max_height(260.0)
         .show(ui, |ui| {
             let names = |ui: &mut egui::Ui, heading: String, names: Vec<String>| {
                 egui::CollapsingHeader::new(heading)
-                    .id_salt((&row.name, names.first()))
+                    .id_salt((system, names.first()))
                     .default_open(names.len() <= 8)
                     .show(ui, |ui| {
                         for name in names {
@@ -383,10 +383,10 @@ fn show_lists(ui: &mut egui::Ui, row: &SystemRow) {
                         }
                     });
             };
-            if row.lists.asked.is_empty() {
+            if lists.asked.is_empty() {
                 ui.label("No list is used for these games.");
             } else {
-                let asked = row.lists.asked.iter().map(|list| {
+                let asked = lists.asked.iter().map(|list| {
                     if list.extras {
                         format!("{} (extras)", list.name)
                     } else {
@@ -395,19 +395,19 @@ fn show_lists(ui: &mut egui::Ui, row: &SystemRow) {
                 });
                 names(
                     ui,
-                    format!("Used when games are checked ({})", row.lists.asked.len()),
+                    format!("Used when games are checked ({})", lists.asked.len()),
                     asked.collect(),
                 );
             }
             let mut by_reason: BTreeMap<&LeftOut, Vec<String>> = BTreeMap::new();
-            for (why, name) in &row.lists.left_out {
+            for (why, name) in &lists.left_out {
                 by_reason.entry(why).or_default().push(name.clone());
             }
-            for (why, lists) in by_reason {
+            for (why, left) in by_reason {
                 names(
                     ui,
-                    format!("Not used ({}): {}", lists.len(), why.words()),
-                    lists,
+                    format!("Not used ({}): {}", left.len(), why.words()),
+                    left,
                 );
             }
         });
@@ -511,7 +511,8 @@ mod tests {
         let rows = rows(&[row], None);
         let context = egui::Context::default();
         let output = context.run(egui::RawInput::default(), |context| {
-            egui::CentralPanel::default().show(context, |ui| show_lists(ui, &rows[0]));
+            egui::CentralPanel::default()
+                .show(context, |ui| show_lists(ui, &rows[0].name, &rows[0].lists));
         });
         let drawn = format!("{:?}", output.shapes);
         for wanted in ["Main list", "Other list", "Turned off"] {

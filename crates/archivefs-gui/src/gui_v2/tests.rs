@@ -11278,6 +11278,24 @@ fn problems_for_one_game_puts_the_game_first_and_does_not_show_the_library_inbox
 }
 
 #[test]
+fn a_games_details_lead_to_the_lists_it_is_checked_against_and_back() {
+    let context = egui::Context::default();
+    let mut app = review_app(&context, vec![(1, "Game", "SNES")]);
+    app.router.current = Route::Game(1);
+    let size = [1280.0, 4000.0];
+    let strings = text(&frame(&context, &mut app, size));
+    assert!(
+        shows(&strings, super::pages::LISTS_FOR_A_GAME),
+        "{strings:?}"
+    );
+    click_label(&context, &mut app, size, super::pages::LISTS_FOR_A_GAME);
+    assert_eq!(app.router.current, Route::Section(Section::Dat));
+    assert_eq!(app.review.dat_context, Some((0, "SNES".into())));
+    click_label(&context, &mut app, size, "Back to the game");
+    assert_eq!(app.router.current, Route::Game(1));
+}
+
+#[test]
 fn setting_up_identification_data_carries_the_game_and_system_and_offers_the_way_back() {
     let context = egui::Context::default();
     let mut app = review_app(&context, vec![(1, "Game", "SNES")]);
