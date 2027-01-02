@@ -41,20 +41,23 @@ pub fn current_dat_identities(
     configured_sources: &HashMap<String, ConfiguredCatalogue>,
 ) -> crate::Result<Vec<CurrentDatIdentity>> {
     let mut out = Vec::new();
-    for persisted in database.library_dat_identities_for_item(archive_id)? {
+    let revision_of = |persisted: &PersistedLibraryDatIdentity| {
+        configured_sources
+            .get(&persisted.source.source_id)
+            .map(|source| source.revision.clone())
+    };
+    let rows = database.library_dat_identities_and_summaries(archive_id, &|persisted| {
+        let unchanged = persisted.file_state_for_path(absolute_path) == DiscFileState::Unchanged;
+        let revision = revision_of(persisted);
+        (
+            unchanged.then(|| persisted.audited_hashes.clone()),
+            revision.clone().flatten(),
+            revision.is_some(),
+        )
+    })?;
+    for (persisted, mut summary) in rows {
         let file_state = persisted.file_state_for_path(absolute_path);
-        let current_hashes =
-            (file_state == DiscFileState::Unchanged).then(|| persisted.audited_hashes.clone());
         let configured_source = configured_sources.get(&persisted.source.source_id);
-        let current_source_revision =
-            configured_source.and_then(|source| source.revision.as_deref());
-        let mut summary = database.library_dat_identity_summary_for_item(
-            archive_id,
-            &persisted.source.source_id,
-            current_hashes.as_ref(),
-            current_source_revision,
-            configured_source.is_some(),
-        )?;
         if let Some(summary) = summary.as_mut() {
             if matches!(
                 file_state,
