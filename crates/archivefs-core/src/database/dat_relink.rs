@@ -201,6 +201,50 @@ impl Database {
         Ok(report)
     }
 
+    /// A list whose file moved (a pack taken in again is kept in a new place)
+    /// had its results marked stale with the save. Where it has the very same
+    /// content they are as good as before: the mark goes, and they name the new
+    /// place. A mark made for another reason, such as another system for the
+    /// list, finds the list where the result has it and stays.
+    pub fn clear_marks_of_moved_lists(&mut self, installed: &[InstalledList]) -> Result<usize> {
+        let failed = |error| db_error("failed to keep results of a moved list", error);
+        let marked: HashSet<String> = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT dat_source_id FROM library_dat_identities \
+                 WHERE revision_marked_stale = 1",
+            )
+            .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+            .map_err(failed)?;
+        let now = now_utc_string();
+        let transaction = self.connection.transaction().map_err(failed)?;
+        let mut cleared = 0;
+        for list in installed
+            .iter()
+            .filter(|list| marked.contains(&list.source_id))
+        {
+            cleared += transaction
+                .execute(
+                    "UPDATE library_dat_identities SET revision_marked_stale = 0, updated_at = ?4, \
+                       facts_json = CAST(json_set(CAST(facts_json AS TEXT), \
+                         '$.source.dat_path', ?3) AS BLOB) \
+                     WHERE dat_source_id = ?1 AND revision_marked_stale = 1 \
+                       AND json_extract(CAST(facts_json AS TEXT), \
+                             '$.source.catalogue_sha256') = ?2 \
+                       AND json_extract(CAST(facts_json AS TEXT), '$.source.dat_path') <> ?3",
+                    params![
+                        list.source_id,
+                        list.sha256,
+                        list.path.to_string_lossy(),
+                        now
+                    ],
+                )
+                .map_err(failed)?;
+        }
+        transaction.commit().map_err(failed)?;
+        Ok(cleared)
+    }
+
     /// Verified results whose list id is not among `known`: the entry each
     /// matched, as its facts recorded it. Nothing is read from a game.
     pub fn verified_results_of_gone_lists(&self, known: &HashSet<&str>) -> Result<Vec<GoneResult>> {

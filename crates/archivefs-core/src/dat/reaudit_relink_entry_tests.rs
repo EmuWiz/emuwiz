@@ -363,3 +363,48 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
     is(0, "1", &first);
     is(1, "1", &first);
 }
+
+/// A pack taken in again keeps its lists in a new place, and the save marks
+/// their results stale. With the same content they stay verified; a mark made
+/// while the list stays where it is was meant, and stays.
+#[test]
+fn a_list_that_only_moved_keeps_its_results_current() {
+    let run = run_installed_as(dat(BETA_THEN), "pack-1");
+    let root = run.db.parent().unwrap();
+    let place = |folder: &str| {
+        let folder = root.join(folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("list.dat");
+        fs::write(&path, dat(BETA_THEN)).unwrap();
+        path
+    };
+    let installed = |path: &Path| -> HashMap<String, ConfiguredCatalogue> {
+        let list = ConfiguredCatalogue {
+            reference: CatalogueRef::local("pack-1"),
+            source_id: "pack-1".into(),
+            display_name: NAME.into(),
+            path: path.into(),
+            kind: DatSourceKind::File,
+            sha256: Some(crate::save_continuity::sha256_hex(&fs::read(path).unwrap())),
+            revision: Some("2026-12-29".into()),
+            needs_system: false,
+            naming: Default::default(),
+        };
+        [("pack-1".to_string(), list)].into()
+    };
+    let mark = || {
+        let mut db = Database::open_or_create(&run.db).unwrap();
+        let marked = db.mark_library_dat_identities_stale_for_source("pack-1");
+        assert_eq!(marked.unwrap(), 2);
+    };
+    let stale = |game: usize| list_digest_of(&run.db, run.ids[game]).1;
+    let moved = installed(&place("new"));
+    mark();
+    assert!(stale(0) && stale(1));
+    relink_saved_results(&run.db, &moved).unwrap();
+    assert!(!stale(0) && !stale(1));
+
+    mark();
+    relink_saved_results(&run.db, &moved).unwrap();
+    assert!(stale(0) && stale(1), "the list is where it was");
+}

@@ -1672,6 +1672,10 @@ pub fn relink_saved_results(
     let mut report = database
         .relink_results_to_unchanged_lists(&installed)
         .map_err(|e| e.to_string())?;
+    match database.clear_marks_of_moved_lists(&installed) {
+        Ok(cleared) => report.relinked += cleared,
+        Err(error) => log::warn!("results of moved lists were not kept: {error}"),
+    }
     // A list with new content (a newer release of the same list): a
     // verified result is kept when the entry it matched is in the new list
     // unchanged. Results without a match are not carried: the new list may
