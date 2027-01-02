@@ -153,8 +153,10 @@ fn a_ps3_game_is_led_to_rpcs3s_own_patches_and_picking_a_game_opens_its_changes(
         Some("PS3"),
     )]));
     app.go(Route::Tool(ToolPage::ModsPatches));
-    app.tools.mods_patches.type_for_test("context");
     let size = [1400.0, 4000.0];
+    // Opened first, as a person does: the first look forgets what was typed.
+    let _ = frame(&context, &mut app, size);
+    app.tools.mods_patches.type_for_test("context");
     let label = text(&frame(&context, &mut app, size))
         .into_iter()
         .find(|s| s.starts_with("Context Fixture") && s.contains('·'))
