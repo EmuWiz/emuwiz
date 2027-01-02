@@ -1396,8 +1396,22 @@ impl App {
     /// The games matching the current search and system. Recomputed only when
     /// the filter or the library changes.
     /// A Wii U game's updates and DLC, each one click away; on the page of an
-    /// update or DLC, its game, or that it is not in the library.
+    /// update or DLC, its game, or that it is not in the library. For a Switch
+    /// package, what its own contents say that its name does not.
     pub(super) fn updates_and_dlc_panel(&mut self, ui: &mut egui::Ui, game: &super::library::Game) {
+        if game.platform == "Switch"
+            && let Some(words) =
+                archivefs_core::dat::rom_organisation::switch_kind::words_from_contents(
+                    &game.archive.absolute_path,
+                    &game.platform,
+                )
+        {
+            ui.add_space(theme::SPACE_SM);
+            ui.label(words);
+            if !game.counts_as_a_game() {
+                ui.label("This is not a game of its own: it needs the game it belongs to.");
+            }
+        }
         if game.platform != "WiiU" {
             return;
         }

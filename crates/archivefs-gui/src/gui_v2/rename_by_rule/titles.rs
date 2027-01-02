@@ -15,7 +15,8 @@ use archivefs_core::dat::rom_organisation::name_sources::{
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
-    default_title_receipt_dir, title_receipts,
+    damaged_title_records, default_title_receipt_dir, set_damaged_title_records_aside,
+    title_receipts,
 };
 use eframe::egui;
 
@@ -700,14 +701,10 @@ pub(super) fn why_it_waits(row: &RuleRow, offer: OpenOffer) -> &'static str {
     if let Some(why) = doubts.get(&row.source) {
         return why;
     }
-    match suggestion(row) {
-        Some(name)
-            if offer == OpenOffer::Catalogue && facts.was_undone(-1, &row.source, &name.stem) =>
-        {
-            TitleDoubt::Undone.words()
-        }
-        _ => "",
+    if offer == OpenOffer::Catalogue && facts.was_undone(-1, &row.source) {
+        return TitleDoubt::Undone.words();
     }
+    ""
 }
 
 /// The rows a title change would touch now.
@@ -1078,6 +1075,28 @@ fn listed_receipts(receipts: Vec<TitleReceipt>) -> Vec<TitleReceipt> {
         .collect()
 }
 
+/// Said while a record is damaged, above the button that sets it aside.
+const DAMAGED: &str = "A record of earlier title changes is damaged, so EmuWiz cannot tell which \
+    titles you put back and gives games no titles by itself. If you set the record aside, it \
+    goes on; your titles stay as they are now, but that change can no longer be undone and a \
+    title you had put back may return.";
+
+/// Which changes History lists: the newest of those the person asked for and
+/// the newest of those EmuWiz made by itself, each counted apart, so that the
+/// second never push the first, and their Undo, off the page.
+fn rows_shown(receipts: &[TitleReceipt], all: bool) -> Vec<usize> {
+    const OF_EACH: usize = 20;
+    let mut seen = [0_usize; 2];
+    (receipts.iter().enumerate())
+        .filter(|(_, receipt)| {
+            let seen = &mut seen[usize::from(receipt.automatic.is_some())];
+            *seen += 1;
+            all || *seen <= OF_EACH
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
 /// The title changes listed on the History page.
 #[derive(Default)]
 pub(in crate::gui_v2) struct TitleHistory {
@@ -1086,6 +1105,10 @@ pub(in crate::gui_v2) struct TitleHistory {
     /// The files last read: a change of many titles is large, and is read
     /// again only when one of them changed.
     files: Vec<(std::ffi::OsString, Option<std::time::SystemTime>)>,
+    /// Records that are damaged. While there is one, no title is set by itself.
+    damaged: usize,
+    /// The person asked for the older ones too.
+    show_all: bool,
     confirm: Option<String>,
     /// The Undo at work: which change, and how it ended.
     undoing: Option<Receiver<(String, Result<String, String>)>>,
@@ -1118,6 +1141,7 @@ impl TitleHistory {
             files.sort();
             if files != self.files {
                 self.receipts = listed_receipts(title_receipts(dir));
+                self.damaged = damaged_title_records(dir).len();
                 self.files = files;
             }
             self.read_at = Some(Instant::now());
@@ -1130,7 +1154,7 @@ impl TitleHistory {
         if let Ok(dir) = default_title_receipt_dir() {
             self.refresh(&dir);
         }
-        !self.receipts.is_empty()
+        !self.receipts.is_empty() || self.damaged > 0
     }
 
     /// Draws the section; true once an Undo has changed the library.
@@ -1149,16 +1173,40 @@ impl TitleHistory {
             self.read_at = None;
         }
         self.refresh(&dir);
-        if self.receipts.is_empty() {
+        if self.receipts.is_empty() && self.damaged == 0 {
             return changed;
         }
         ui.add_space(8.0);
         ui.heading("Library title changes");
+        if self.damaged > 0 {
+            ui.label(DAMAGED);
+            if ui.button("Set it aside").clicked() {
+                let words = match set_damaged_title_records_aside(&dir) {
+                    Ok(_) => {
+                        // The library is read again, and its titles with it.
+                        changed = true;
+                        "Set aside. The damaged record is kept beside the others.".to_string()
+                    }
+                    Err(why) => why,
+                };
+                self.notice = Some((String::new(), words));
+                self.read_at = None;
+            }
+        }
         if let Some((_, notice)) = &self.notice {
             ui.label(notice);
         }
-        for at in 0..self.receipts.len().min(20) {
+        let rows = rows_shown(&self.receipts, self.show_all);
+        let more = self.receipts.len() - rows.len();
+        for at in rows {
             self.row(ui, at, database);
+        }
+        if more > 0
+            && ui
+                .button(format!("Show {more} older title changes"))
+                .clicked()
+        {
+            self.show_all = true;
         }
         if self.undoing.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -1296,6 +1344,7 @@ mod own_title_tests {
             created_at_unix: 1,
             state,
             automatic: None,
+            unfinished: false,
             changes: Vec::new(),
         };
         let listed = listed_receipts(vec![
@@ -1305,6 +1354,25 @@ mod own_title_tests {
         ]);
         let ids: Vec<&str> = listed.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["b", "c"]);
+    }
+
+    /// However many changes EmuWiz makes by itself, the person's own stay
+    /// listed with their Undo; the older ones are one press away.
+    #[test]
+    fn changes_made_by_itself_never_push_the_person_s_own_off_the_page() {
+        let receipt = |automatic: Option<&str>| TitleReceipt {
+            id: String::new(),
+            created_at_unix: 1,
+            state: TitleState::Applied,
+            automatic: automatic.map(str::to_owned),
+            unfinished: false,
+            changes: Vec::new(),
+        };
+        let mut all: Vec<TitleReceipt> = (0..50).map(|_| receipt(Some("Arcade"))).collect();
+        all.extend((0..25).map(|_| receipt(None)));
+        let shown = rows_shown(&all, false);
+        assert_eq!(shown, (0..20).chain(50..70).collect::<Vec<_>>());
+        assert_eq!(rows_shown(&all, true).len(), 75);
     }
 
     use super::*;

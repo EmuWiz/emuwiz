@@ -17,7 +17,7 @@ use std::time::SystemTime;
 
 use super::Database;
 use super::library_titles::{
-    TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, title_receipts,
+    TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, all_title_receipts,
 };
 
 /// The purpose of the library backup made before the first automatic titles.
@@ -40,6 +40,8 @@ pub enum TitleDoubt {
     OtherSet,
     /// The person put the old title back.
     Undone,
+    /// What was undone earlier cannot be read.
+    Unread,
 }
 
 impl TitleDoubt {
@@ -52,6 +54,7 @@ impl TitleDoubt {
             Self::Written => "The title inside is not written as a normal title.",
             Self::OtherSet => "The last check found this file to be another arcade set.",
             Self::Undone => "You put the old title back.",
+            Self::Unread => "A record of earlier title changes could not be read.",
         }
     }
 }
@@ -255,18 +258,18 @@ pub fn inside_title_doubts(
         .iter()
         .filter_map(|offer| {
             let name = install_name(offer.path);
-            let doubt = if facts.was_undone(offer.id, offer.path, offer.title) {
-                Some(TitleDoubt::Undone)
-            } else {
-                inside_title_doubt(&name, offer.title).or_else(|| {
-                    // The file that has the very name keeps the title.
-                    let shared = names
-                        .get(&offer.title.to_lowercase())
-                        .is_some_and(|names| names.len() > 1);
-                    (shared && Compared::of(&name).letters != Compared::of(offer.title).letters)
-                        .then_some(TitleDoubt::Shared)
-                })
+            let shared = || {
+                // The file that has the very name keeps the title.
+                let shared = names
+                    .get(&offer.title.to_lowercase())
+                    .is_some_and(|names| names.len() > 1);
+                (shared && Compared::of(&name).letters != Compared::of(offer.title).letters)
+                    .then_some(TitleDoubt::Shared)
             };
+            let doubt = facts
+                .held_back(offer.id, offer.path)
+                .or_else(|| inside_title_doubt(&name, offer.title))
+                .or_else(shared);
             doubt.map(|doubt| (offer.id, doubt))
         })
         .collect()
@@ -287,10 +290,13 @@ fn stem_of(path: &Path) -> String {
 /// What the title receipts say of each game.
 #[derive(Clone, Debug, Default)]
 pub struct TitleFacts {
-    /// Titles that were put back: by game, and by file name for a game that
-    /// has another number since (a move, a library read anew).
-    undone: HashSet<(i64, u64)>,
-    undone_names: HashSet<(u64, u64)>,
+    /// Games whose old title was put back, whatever the new one was: by
+    /// number, and by file name for a game that has another number since (a
+    /// move, a library read anew).
+    undone: HashSet<i64>,
+    undone_names: HashSet<u64>,
+    /// Not every receipt could be read, so what was undone is not known.
+    unread: bool,
     /// Games whose title a person set; a title of theirs is never replaced,
     /// also when it was set back to the file's name by hand.
     by_person: HashSet<i64>,
@@ -310,14 +316,14 @@ impl TitleFacts {
         for receipt in receipts.into_iter().rev() {
             facts.ever_automatic |=
                 receipt.automatic.is_some() && receipt.state != TitleState::Applying;
-            facts.unsettled |= receipt.state == TitleState::Applying;
+            facts.unsettled |= receipt.state == TitleState::Applying || receipt.unfinished;
             for change in receipt.changes {
                 let title = hashed(change.new_title.as_str());
                 let name = hashed(stem_of(&change.path).as_str());
                 match receipt.state {
                     TitleState::Undone => {
-                        facts.undone.insert((change.archive_id, title));
-                        facts.undone_names.insert((name, title));
+                        facts.undone.insert(change.archive_id);
+                        facts.undone_names.insert(name);
                     }
                     TitleState::Applied if receipt.automatic.is_some() => {
                         let from = match change.origin {
@@ -335,9 +341,9 @@ impl TitleFacts {
                     }
                     TitleState::Applied => {
                         facts.by_person.insert(change.archive_id);
-                        // Accepted again after an Undo: no longer undone.
-                        facts.undone.remove(&(change.archive_id, title));
-                        facts.undone_names.remove(&(name, title));
+                        // A title chosen after an Undo: no longer undone.
+                        facts.undone.remove(&change.archive_id);
+                        facts.undone_names.remove(&name);
                     }
                     TitleState::Applying => {}
                 }
@@ -367,7 +373,14 @@ impl TitleFacts {
         {
             return Arc::clone(facts);
         }
-        let facts = Arc::new(Self::of(title_receipts(dir)));
+        let (receipts, all) = all_title_receipts(dir);
+        let mut facts = Self::of(receipts);
+        facts.unread = !all;
+        let facts = Arc::new(facts);
+        if facts.unread {
+            // Not kept: the next look may find it readable.
+            return facts;
+        }
         *kept = Some((mark, Arc::clone(&facts)));
         facts
     }
@@ -379,13 +392,25 @@ impl TitleFacts {
         })
     }
 
-    pub fn was_undone(&self, id: i64, path: &Path, title: &str) -> bool {
-        let title = hashed(title);
-        self.undone.contains(&(id, title))
+    /// Whether the old title of this game was put back and nobody chose
+    /// another since.
+    pub fn was_undone(&self, id: i64, path: &Path) -> bool {
+        self.undone.contains(&id)
             || (!self.undone_names.is_empty()
-                && self
-                    .undone_names
-                    .contains(&(hashed(stem_of(path).as_str()), title)))
+                && self.undone_names.contains(&hashed(stem_of(path).as_str())))
+    }
+
+    /// Why this game gets no title by itself, for what was done before.
+    pub fn held_back(&self, id: i64, path: &Path) -> Option<TitleDoubt> {
+        if self.unread {
+            return Some(TitleDoubt::Unread);
+        }
+        self.was_undone(id, path).then_some(TitleDoubt::Undone)
+    }
+
+    /// Whether a receipt could not be read: nothing may be set then.
+    pub fn unread(&self) -> bool {
+        self.unread
     }
 
     pub fn set_by_a_person(&self, id: i64) -> bool {
@@ -460,12 +485,7 @@ impl Sorted {
             *self.none.entry(game.system).or_default() += 1;
             return;
         };
-        let undone = || {
-            facts
-                .was_undone(game.id, &game.path, &new_title)
-                .then_some(TitleDoubt::Undone)
-        };
-        if let Some(doubt) = doubt.or_else(undone) {
+        if let Some(doubt) = facts.held_back(game.id, &game.path).or(doubt) {
             *self.for_review.entry((game.system, doubt)).or_default() += 1;
             return;
         }
@@ -508,9 +528,10 @@ pub fn note_asked(receipts: &Path, key: &str) {
 
 impl Database {
     /// Looks up in the library whether a change that was cut off is there:
-    /// one that is gets its Undo in History, one that is not is forgotten.
-    pub fn settle_title_changes(&self, dir: &Path) {
-        self.settle_applying_title_receipts(dir);
+    /// one that is gets its Undo in History, one that is not is forgotten. An
+    /// Undo that was cut off is finished; how many titles that put back.
+    pub fn settle_title_changes(&mut self, dir: &Path) -> usize {
+        self.settle_title_receipts(dir)
     }
 
     /// [`Self::apply_title_changes`] for titles nobody asked for: the same

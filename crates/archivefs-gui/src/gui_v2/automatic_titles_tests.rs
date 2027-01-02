@@ -232,18 +232,21 @@ fn nothing_is_saved_beside_other_work_or_without_a_backup() {
     for held in [
         f.pass_with(&library, &fine, &made, true),
         f.pass_with(&library, &refused, &made, false),
-        f.pass_with(&library, &fine, &full, false),
     ] {
         assert!(matches!(held, Err(Left::Later(_))), "{held:?}");
     }
+    let held = f.pass_with(&library, &fine, &full, false);
+    assert!(matches!(held, Err(Left::NoBackup(_))), "{held:?}");
     assert_eq!(f.titles(), before);
     assert!(title_receipts(&f.receipts()).is_empty());
     // Somebody plays: nothing is saved, and no backup is made.
     *f.playing.borrow_mut() = Some("RetroArch".into());
+    let lists_read = f.list_read.get();
     let backup = |_: &Path| -> Result<(), String> { panic!("no backup beside a game") };
     let held = f.pass_with(&library, &fine, &backup, false);
     assert!(matches!(&held, Err(Left::Later(why)) if why.contains("RetroArch")));
     assert_eq!(f.titles(), before);
+    assert_eq!(f.list_read.get(), lists_read, "nor is the large list read");
     *f.playing.borrow_mut() = None;
     // Asked again later, it does what was due.
     assert_eq!(f.pass(&library).set.len(), 1);
@@ -296,12 +299,53 @@ fn putting_the_titles_off_never_makes_a_second_backup() {
     assert_eq!(made.get(), 1);
 }
 
+/// A record that cannot be read may say a title was undone: none is set.
+#[test]
+fn nothing_is_set_while_a_record_of_earlier_changes_cannot_be_read() {
+    let f = fixture(&["madeup.zip"]);
+    let before = f.titles();
+    std::fs::create_dir_all(f.receipts()).unwrap();
+    let broken = f.receipts().join("titles-1.json");
+    std::fs::write(&broken, "{ cut off").unwrap();
+    let held = f.pass_with(&f.library(&[]), &|| Ok(()), &|_| Ok(()), false);
+    assert!(matches!(held, Err(Left::Failed(_))), "{held:?}");
+    assert_eq!(f.titles(), before);
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(f.pass(&f.library(&[])).set.len(), 1);
+}
+
+/// An Undo that was cut off is finished before anything else, and said.
+#[test]
+fn a_cut_off_undo_is_finished_by_the_next_pass() {
+    let f = fixture(&["madeup.zip"]);
+    let before = f.titles();
+    f.pass(&f.library(&[]));
+    let id = title_receipts(&f.receipts())[0].id.clone();
+    let file = f.receipts().join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let noted = text.replace("\"Applied\"", "\"Undone\",\n  \"unfinished\": true");
+    assert_ne!(noted, text);
+    std::fs::write(&file, noted).unwrap();
+    let done = f.pass(&f.library(&[]));
+    assert_eq!((done.put_back, done.set.len()), (1, 0));
+    assert!(said(&done).unwrap().contains("interrupted"));
+    assert_eq!(f.titles(), before);
+    assert_eq!(
+        f.pass(&f.library(&[])),
+        Done {
+            for_review: 1,
+            ..Done::default()
+        }
+    );
+}
+
 #[test]
 fn one_plain_sentence_says_what_changed_and_where_undo_is() {
     assert_eq!(said(&Done::default()), None);
     let done = |set: &[(&str, usize)]| Done {
         set: (set.iter()).map(|(s, n)| ((*s).to_owned(), *n)).collect(),
         for_review: 3,
+        put_back: 0,
     };
     assert_eq!(
         said(&done(&[("Amiga", 2400), ("Arcade", 28897)])).unwrap(),
@@ -334,9 +378,20 @@ fn the_library_is_read_once_more_after_a_change_and_not_after_none() {
     let held = job(&mut app);
     app.automatic_titles_ended(held, Err(Left::Later("a game is running".into())));
     assert!(app.automatic_titles.due && app.notice.is_none());
+    let soon = app.automatic_titles.not_before.unwrap();
+    let held = job(&mut app);
+    app.automatic_titles_ended(held, Err(Left::NoBackup("the disk is full".into())));
+    assert!(app.automatic_titles.due && app.notice.is_none());
+    assert!(app.automatic_titles.not_before.unwrap() > soon + Duration::from_secs(3600));
     let changed = job(&mut app);
     let set = BTreeMap::from([("Arcade".to_owned(), 5)]);
-    app.automatic_titles_ended(changed, Ok(Done { set, for_review: 0 }));
+    app.automatic_titles_ended(
+        changed,
+        Ok(Done {
+            set,
+            ..Done::default()
+        }),
+    );
     assert!(app.notice.as_ref().unwrap().message.contains("5 Arcade"));
     assert!(app.take_automatic_titles_reload());
     assert!(!app.take_automatic_titles_reload(), "once");

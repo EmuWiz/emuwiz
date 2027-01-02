@@ -1534,7 +1534,14 @@ impl State {
                 } else if report.titles_read > 0 && self.saved == Saved::Nothing {
                     self.saved = Saved::Games(Vec::new());
                 }
-                if report.saved() > 0 || report.catalogues_changed {
+                // An update is no game of its own: every total can change.
+                if report.switch_contents_read > 0 {
+                    self.saved = Saved::Anything;
+                }
+                if report.saved() > 0
+                    || report.catalogues_changed
+                    || report.switch_contents_read > 0
+                {
                     self.make_stale();
                 }
                 self.lists_changed += u64::from(report.catalogues_changed);
@@ -2420,10 +2427,20 @@ fn production_pass(
         if done.saved() > 0 {
             progress(AutoPassProgress::GamesSaved(done.games_saved()));
         }
+        let pause = || others.load(Ordering::Relaxed) || person_stop.load(Ordering::Relaxed);
+        let found = archivefs_core::dat::rom_organisation::switch_contents::read_switch_contents(
+            &database,
+            cancel,
+            &pause,
+            std::time::Duration::from_secs(60),
+        );
+        if let Ok(report) = &mut report {
+            report.switch_contents_read = found;
+        }
         let run = archivefs_core::read_inside_titles(
             &database,
             cancel,
-            &|| others.load(Ordering::Relaxed) || person_stop.load(Ordering::Relaxed),
+            &pause,
             std::time::Duration::from_secs(5 * 60),
             &mut |_, _| {},
         );

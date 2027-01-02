@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::super::library_titles::title_receipts;
 use super::*;
 use crate::dat::rom_organisation::name_sources::{NameSource, RuleGame, preview_by_rule};
 use crate::{Config, scan_and_persist};
@@ -153,7 +154,7 @@ fn an_undone_title_stays_undone_also_after_a_rename_and_an_older_version() {
     let facts = TitleFacts::beside(f.database.path());
     assert!(facts.any_automatic() && !facts.set_by_a_person(game));
     assert_eq!(facts.source_of(game, &title), Some("the game's own file"));
-    assert!(!facts.was_undone(game, &f.game, &title));
+    assert!(!facts.was_undone(game, &f.game));
     assert!(
         super::super::library_titles::titles_set_by_the_person(f.database.path()).is_empty(),
         "nobody chose it"
@@ -169,9 +170,8 @@ fn an_undone_title_stays_undone_also_after_a_rename_and_an_older_version() {
     let facts = TitleFacts::beside(f.database.path());
     let renamed = Path::new("/elsewhere/Another Name.lha");
     let moved = Path::new("/elsewhere/StuntRacer_v1.lha");
-    assert!(facts.was_undone(game, renamed, "Stunt Racer"), "renamed");
-    assert!(facts.was_undone(game + 7, moved, "Stunt Racer"), "moved");
-    assert!(!facts.was_undone(game, &f.game, "Another Title"));
+    assert!(facts.was_undone(game, renamed), "renamed");
+    assert!(facts.was_undone(game + 7, moved), "moved");
     assert!(!facts.is_automatic(game, "Stunt Racer"));
     assert!(!facts.any_automatic(), "the older version dropped the mark");
 }
@@ -261,6 +261,7 @@ fn a_person_s_title_an_answer_and_an_undone_title_are_never_replaced() {
         created_at_unix: at,
         state,
         automatic: None,
+        unfinished: false,
         changes,
     };
     // Newest first, as they are read.
@@ -331,6 +332,64 @@ fn a_title_set_by_itself_never_becomes_a_file_name() {
         .apply_title_changes(&receipts, &[chosen])
         .unwrap();
     assert_eq!(proposed(&f).as_deref(), Some("My Racer x"));
+}
+
+/// A list that words the title another way does not bring an undone title
+/// back, and neither does undoing a title somebody typed. Choosing one does.
+#[test]
+fn an_undone_title_does_not_return_in_other_words() {
+    let mut f = fixture();
+    let id = f.set();
+    let receipts = f.receipts();
+    f.database.undo_title_changes(&receipts, &id).unwrap();
+    let held = |f: &Fixture, title: &str| {
+        let (id, shown) = f.row();
+        let mut sorted = Sorted::default();
+        let game = Untitled {
+            id,
+            path: f.game.clone(),
+            title: shown,
+            system: "Amiga".into(),
+        };
+        let from = TitleOrigin::SuggestedCatalogue("a newer list".into());
+        let facts = TitleFacts::beside(f.database.path());
+        sorted.take(game, Some((title.into(), from)), None, &facts, false);
+        assert_eq!(sorted.to_set(), 0);
+        sorted.for_review.into_keys().next().map(|(_, why)| why)
+    };
+    assert_eq!(held(&f, "Stunt Racer (New)"), Some(TitleDoubt::Undone));
+
+    let typed = TitleRequest {
+        path: f.game.clone(),
+        seen_title: f.row().1,
+        new_title: "Mine".into(),
+        origin: TitleOrigin::Manual,
+    };
+    let done = (f.database)
+        .apply_title_changes(&receipts, &[typed])
+        .unwrap();
+    assert_eq!(
+        held(&f, "Stunt Racer (New)"),
+        None,
+        "their own title stands"
+    );
+    let id = done.receipt_id.unwrap();
+    f.database.undo_title_changes(&receipts, &id).unwrap();
+    assert_eq!(held(&f, "Stunt Racer (New)"), Some(TitleDoubt::Undone));
+}
+
+/// What was undone is not known when a receipt cannot be read.
+#[test]
+fn a_receipt_that_cannot_be_read_holds_every_title_back() {
+    let f = fixture();
+    let receipts = f.receipts();
+    fs::create_dir(&receipts).unwrap();
+    assert!(!TitleFacts::read(&receipts).unread());
+    fs::write(receipts.join("titles-1.json"), "{ cut off").unwrap();
+    let facts = TitleFacts::read(&receipts);
+    assert!(facts.unread());
+    assert_eq!(facts.held_back(1, &f.game), Some(TitleDoubt::Unread));
+    assert!(!TitleFacts::read(&f.root.path().join("none yet")).unread());
 }
 
 #[test]

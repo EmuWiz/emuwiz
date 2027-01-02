@@ -27,7 +27,7 @@ use crate::game_identity::{
 };
 use crate::launch::unverified_media::{ZX_PLATFORM, platform_lists_extension};
 use crate::recovery::{DiscSetLimits, DiscSetRefusal, inspect_disc_zip};
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 use crate::zip_cartridge_select::is_loose_cartridge_platform;
 use crate::zip_cartridge_stage::{StageZipError, StagedCartridge, staging_platform};
 use crate::{MountBackend, RatarmountBackend};
@@ -119,7 +119,7 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
     {
         let disc = inspect_disc_zip(
             path,
-            &TrustedRoots::none(),
+            &library_link_roots(path),
             &DiscSetLimits::default(),
             &AtomicBool::new(false),
         )
@@ -149,13 +149,9 @@ pub fn mounted_member(path: &Path, platform_id: &str) -> Result<(PathBuf, u64), 
         }
         (game.name.clone(), size)
     } else {
-        let parent = path
-            .parent()
-            .and_then(|parent| parent.canonicalize().ok())
-            .ok_or("the archive's folder could not be opened")?;
         let source = SevenZArchiveSource::open(
             path,
-            &TrustedRoots::from_paths([parent]),
+            &library_link_roots(path),
             ArchiveLimits::default(),
             &AtomicBool::new(false),
         )
@@ -263,7 +259,7 @@ pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
         return false;
     }
     let observe = || {
-        open_read_only_regular(path, &TrustedRoots::none())
+        open_read_only_regular(path, &library_link_roots(path))
             .ok()
             .and_then(|file| StableFileMetadata::from_file(&file).ok())
     };
@@ -271,17 +267,14 @@ pub fn mounted_member_shows_system(path: &Path, platform_id: &str) -> bool {
     let Ok((member, size)) = mounted_member(path, platform_id) else {
         return false;
     };
-    let (Some(name), Some(parent)) = (
-        member.to_str(),
-        path.parent().and_then(|parent| parent.canonicalize().ok()),
-    ) else {
+    let Some(name) = member.to_str() else {
         return false;
     };
     let cancel = AtomicBool::new(false);
     let shows = size <= MAX_JUDGED_MEMBER_BYTES
         && SevenZArchiveSource::open(
             path,
-            &TrustedRoots::from_paths([parent]),
+            &library_link_roots(path),
             ArchiveLimits::default(),
             &cancel,
         )
@@ -325,7 +318,7 @@ pub fn mount_refusal(path: &Path, platform_id: &str) -> Option<MountRefusal> {
     if is_unserved_disc_zip(path, platform_id) {
         let looked = inspect_disc_zip(
             path,
-            &TrustedRoots::none(),
+            &library_link_roots(path),
             &DiscSetLimits::default(),
             &AtomicBool::new(false),
         );
@@ -599,8 +592,8 @@ fn stage_unpacked(
     accept: impl FnOnce(&mut std::fs::File) -> bool,
 ) -> Result<StagedCartridge, StageZipError> {
     let refuse = |message: &str| StageZipError::Refused(message.to_string());
-    let mut file =
-        open_read_only_regular(archive, &TrustedRoots::none()).map_err(StageZipError::Refused)?;
+    let mut file = open_read_only_regular(archive, &library_link_roots(archive))
+        .map_err(StageZipError::Refused)?;
     if !accept(&mut file) {
         return Err(StageZipError::NotAccepted);
     }
@@ -694,7 +687,7 @@ fn mount_with(
         .and_then(|()| backend.verify_mounted(&mount.root))
         .map_err(|e| format!("the archive could not be mounted: {e}"))?;
     // The file checked is the file mounted.
-    let unchanged = open_read_only_regular(archive, &TrustedRoots::none())
+    let unchanged = open_read_only_regular(archive, &library_link_roots(archive))
         .ok()
         .and_then(|file| StableFileMetadata::from_file(&file).ok())
         .is_some_and(|after| after == *before);
@@ -715,7 +708,7 @@ fn stage_with(
         return Err(StageZipError::NotApplicable);
     }
     let refuse = StageZipError::Refused;
-    let mut file = open_read_only_regular(archive, &TrustedRoots::none()).map_err(refuse)?;
+    let mut file = open_read_only_regular(archive, &library_link_roots(archive)).map_err(refuse)?;
     let before = StableFileMetadata::from_file(&file).map_err(|e| refuse(e.to_string()))?;
     if !accept(&mut file) {
         return Err(StageZipError::NotAccepted);
