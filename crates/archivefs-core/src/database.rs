@@ -8196,6 +8196,39 @@ impl Database {
         Ok(rows)
     }
 
+    /// Those of `paths` the library holds as a file it found present with a
+    /// size: never an extracted game folder, and never a path it does not
+    /// know. What was recorded, not a look at the disk. Read-only.
+    pub fn paths_recorded_as_files(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<std::collections::HashSet<PathBuf>> {
+        let failed = |error| db_error("failed to read what kind of game a path is", error);
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT archive_kind FROM archives WHERE absolute_path_cached = ?1 \
+                 AND last_verified_missing_at IS NULL AND size_bytes IS NOT NULL",
+            )
+            .map_err(failed)?;
+        let mut files = std::collections::HashSet::new();
+        for path in paths {
+            let kinds: Vec<String> = stmt
+                .query_map(params![path.as_os_str().as_bytes()], |row| row.get(0))
+                .map_err(failed)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(failed)?;
+            if !kinds.is_empty()
+                && !(kinds.iter()).any(|kind| {
+                    kind == "installed_game" || crate::archive_kind_is_directory_item(kind)
+                })
+            {
+                files.insert(path.clone());
+            }
+        }
+        Ok(files)
+    }
+
     /// The file name now held for archive `id` when it is present, else `None`
     /// (same test as [`Self::present_archive_names`]).
     pub fn present_archive_name_of(&self, id: i64) -> Result<Option<Vec<u8>>> {

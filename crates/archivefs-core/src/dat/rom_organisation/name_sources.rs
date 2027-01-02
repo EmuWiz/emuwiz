@@ -1059,6 +1059,7 @@ pub fn preview_by_rule_streaming(
         // A playlist-led disc set whose every disc is selected is one game,
         // named by its playlist.
         let led = super::run_cache::scoped(|| lead_disc_sets(games));
+        super::run_cache::proposing();
         preview_by_rule_streaming_inner(
             database,
             &led,
@@ -1105,6 +1106,7 @@ pub fn preview_rows_again(
 ) {
     let run = |sink: &mut dyn FnMut(Vec<RuleRow>)| {
         super::run_cache::scoped(|| {
+            super::run_cache::proposing();
             preview_by_rule_streaming_inner(
                 database,
                 games,

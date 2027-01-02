@@ -2782,6 +2782,9 @@ fn preview_refusing(
         ).into());
     }
     lap.mark(PreviewPart::Sidecars);
+    if let Some(folder) = source.parent() {
+        super::run_cache::note_linked_files(database, folder);
+    }
     let found = find_retroarch_saves(source, save_locations)?;
     // O8: no save yet, but RetroArch may be playing it.
     let mut first_save_notice = if found.is_empty() {
@@ -6063,6 +6066,8 @@ pub struct SaveSearchStats {
     pub entries_compared: u64,
     /// Distinct mount boundaries met (each listed at its top level only).
     pub mounts_seen: u64,
+    /// Links followed to see whether they lead to a folder.
+    pub links_followed: u64,
 }
 
 /// A folder's real sub-folders, split at mount boundaries.
@@ -6092,6 +6097,9 @@ pub struct SaveSearchIndex {
     /// Mount points from `/proc/self/mountinfo`, read once when first needed
     /// (catches bind mounts that share the parent's device number).
     mount_points: Option<Result<std::collections::HashSet<PathBuf>, String>>,
+    /// Links the library knows as files, for a run that only proposes names:
+    /// they are not followed to rule out a linked folder.
+    linked_files: std::collections::HashSet<PathBuf>,
     pub stats: SaveSearchStats,
 }
 
@@ -6104,6 +6112,25 @@ impl SaveSearchIndex {
             mount_points: Some(Ok(points.into_iter().collect())),
             ..Self::default()
         }
+    }
+
+    /// The links in `folder` not judged yet; none once its sub-folders are
+    /// known.
+    pub(crate) fn links_to_judge(&mut self, folder: &Path) -> Vec<PathBuf> {
+        if self.subfolders.contains_key(folder) {
+            return Vec::new();
+        }
+        let Ok(Some(listing)) = self.listing(folder) else {
+            return Vec::new();
+        };
+        (listing.kinds.iter())
+            .filter(|(_, kind)| kind.as_ref().is_ok_and(|kind| kind.is_symlink()))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(crate) fn take_as_files(&mut self, files: std::collections::HashSet<PathBuf>) {
+        self.linked_files.extend(files);
     }
 
     fn mount_points(&mut self) -> Result<&std::collections::HashSet<PathBuf>, String> {
@@ -6203,13 +6230,16 @@ impl SaveSearchIndex {
     }
 
     fn find_subdirectories(&mut self, folder: &Path) -> Result<Subfolders, String> {
-        let Some(listing) = self.listing(folder)? else {
+        self.listing(folder)?;
+        let Some(Ok(Some(listing))) = self.listings.get(folder) else {
             return Ok(Subfolders::default());
         };
         let mut candidates = Vec::new();
         for (path, kind) in &listing.kinds {
             let kind = kind.clone()?;
-            if kind.is_symlink() && path.is_dir() {
+            let follow = kind.is_symlink() && !self.linked_files.contains(path);
+            self.stats.links_followed += u64::from(follow);
+            if follow && path.is_dir() {
                 return Err(format!(
                     "{} is a linked folder, so saves inside it cannot be ruled out. Nothing was changed.",
                     path.display()
