@@ -813,6 +813,112 @@ fn a_temporary_download_failure_is_queued_and_finishes_on_a_later_queue_run() {
 }
 
 #[test]
+fn a_cover_that_could_not_be_fetched_is_fetched_at_the_next_look() {
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&attempts);
+    let server = TestServer::start(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+            Response::status(503)
+        } else {
+            Response::ok(test_png(32))
+        }
+    });
+    let fixture = Fixture::new(&["thegamesdb", "steamgriddb"]);
+    let origin = server.origin.clone();
+    let provider = Fake::new(Provider::TheGamesDb, &[], COVER, move |_| {
+        ScrapeOutcome::Found(vec![with_cover(
+            MatchBasis::Hash,
+            format!("{origin}/cover.png"),
+        )])
+    });
+    let other = Fake::new(Provider::SteamGridDb, &[], COVER, |_| {
+        panic!("the cover is only late, so nobody else is asked for it")
+    });
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let queue = DownloadQueue::new(fixture.root.path());
+    let scraper = fixture
+        .scraper(vec![&provider, &other])
+        .with_downloads(Some(&downloader), Some(&queue));
+    let evidence = game("/games/smw.sfc");
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    let look = |now| {
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), &request, now, None)
+            .unwrap()
+    };
+    for now in [100, 200] {
+        let report = look(now);
+        assert_eq!((report.downloaded, report.deferred), (0, 1), "not finished");
+    }
+    let report = look(300);
+    assert_eq!((report.downloaded, report.deferred), (1, 0));
+    assert!(queue.load().unwrap().pending.is_empty());
+    assert_eq!(provider.calls(), 1, "the lookup itself is not repeated");
+}
+
+#[test]
+fn a_cover_held_back_by_its_provider_does_not_count_as_finished() {
+    let server = TestServer::start(|_| {
+        let mut response = Response::status(429);
+        response
+            .headers
+            .push(("Retry-After".to_string(), "120".to_string()));
+        response
+    });
+    let fixture = Fixture::new(&["steamgriddb"]);
+    let origin = server.origin.clone();
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER, move |_| {
+        ScrapeOutcome::Found(vec![with_cover(
+            MatchBasis::Hash,
+            format!("{origin}/cover.png"),
+        )])
+    });
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let queue = DownloadQueue::new(fixture.root.path());
+    let scraper = fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), Some(&queue));
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    for now in [1_000, 1_010, 1_119] {
+        let report = scraper
+            .scrape_game(
+                &game("/games/smw.sfc"),
+                &KnownFacts::default(),
+                &request,
+                now,
+                None,
+            )
+            .unwrap();
+        assert_eq!((report.downloaded, report.deferred), (0, 1), "at {now}");
+        assert_eq!(server.paths().len(), 1);
+    }
+    scraper
+        .scrape_game(
+            &game("/games/smw.sfc"),
+            &KnownFacts::default(),
+            &request,
+            1_121,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        server.paths().len(),
+        2,
+        "asked again once its time has come"
+    );
+}
+
+#[test]
 fn a_bulk_run_continues_where_it_was_stopped_without_repeating_lookups() {
     let fixture = Fixture::new(&["thegamesdb"]);
     let cancel = std::sync::Arc::new(AtomicBool::new(false));

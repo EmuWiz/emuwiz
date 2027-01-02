@@ -23,6 +23,17 @@ pub struct CatchUpSettings {
     /// extra limit, and 0 means it is never asked automatically.
     #[serde(default)]
     pub daily_limits: BTreeMap<Provider, u32>,
+    /// Requests a day to all providers together before the automatic work
+    /// waits for the next day; `None` is no limit of its own.
+    #[serde(default = "daily_total")]
+    pub daily_total: Option<u32>,
+}
+
+/// What [`CatchUpSettings::daily_total`] is until the person changes it.
+pub const DAILY_TOTAL: u32 = 2_000;
+
+fn daily_total() -> Option<u32> {
+    Some(DAILY_TOTAL)
 }
 
 fn on() -> bool {
@@ -35,6 +46,7 @@ impl Default for CatchUpSettings {
             enabled: true,
             paused: false,
             daily_limits: BTreeMap::new(),
+            daily_total: daily_total(),
         }
     }
 }
@@ -64,6 +76,23 @@ impl CatchUpSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_daily_total_is_there_until_the_person_lifts_it() {
+        let root = tempfile::tempdir().unwrap();
+        // Saved by a version that did not have it.
+        std::fs::write(root.path().join(SETTINGS_FILE_NAME), "{}").unwrap();
+        assert_eq!(
+            CatchUpSettings::load(root.path()).daily_total,
+            Some(DAILY_TOTAL)
+        );
+        let lifted = CatchUpSettings {
+            daily_total: None,
+            ..CatchUpSettings::default()
+        };
+        lifted.save(root.path()).unwrap();
+        assert_eq!(CatchUpSettings::load(root.path()).daily_total, None);
+    }
 
     #[test]
     fn catch_up_settings_are_kept_and_an_unreadable_file_means_off() {

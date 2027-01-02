@@ -136,6 +136,16 @@ pub struct ScrapeReport {
     pub cancelled: bool,
 }
 
+/// What a picture waiting to be downloaded counts as.
+#[derive(Clone, Copy)]
+enum Waiting {
+    /// On its way: not missing.
+    Counts,
+    /// Missing once its time has come.
+    UntilDue(u64),
+    IsMissing,
+}
+
 pub struct Scraper<'a> {
     pub store: &'a MetadataStore,
     pub assets: &'a AssetCache,
@@ -237,6 +247,7 @@ impl<'a> Scraper<'a> {
         request: &ScrapeRequest,
         queue_state: &DownloadQueueState,
         ask_again: bool,
+        waiting: Waiting,
     ) -> (Vec<MetadataField>, Vec<AssetKind>) {
         // A disabled provider's stored record is not shown, so what it
         // supplied still counts as missing and the next provider is asked.
@@ -288,7 +299,20 @@ impl<'a> Scraper<'a> {
                             .iter()
                             .filter(|reference| reference.kind == *kind)
                             .any(|reference| {
-                                queue_state.is_pending(&record.key, *provider, reference)
+                                (match waiting {
+                                    Waiting::Counts => queue_state.is_pending(
+                                        &record.key,
+                                        *provider,
+                                        reference,
+                                    ),
+                                    Waiting::UntilDue(now) => queue_state.is_held_back(
+                                        &record.key,
+                                        *provider,
+                                        reference,
+                                        now,
+                                    ),
+                                    Waiting::IsMissing => false,
+                                })
                                     || self
                                         .assets
                                         .cached(&record.key, *provider, reference)
@@ -346,6 +370,9 @@ impl<'a> Scraper<'a> {
             .local_path
             .as_deref()
             .and_then(|path| crate::scan_links::online_lookup_allowed(path).err());
+        // Kinds a provider has but could not deliver just now: another
+        // provider is not asked for the same picture meanwhile.
+        let mut put_off = BTreeSet::new();
         for provider in self.policy.askable_order() {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 report.cancelled = true;
@@ -362,8 +389,23 @@ impl<'a> Scraper<'a> {
                 ));
                 continue;
             }
-            let (missing_fields, missing_assets) =
-                self.missing(&record, evidence, known, request, &queue_state, refresh);
+            // A picture that failed before for a passing reason is tried
+            // again here; without a downloader it goes on waiting.
+            let waiting = if self.downloader.is_some() {
+                Waiting::UntilDue(now_unix_seconds)
+            } else {
+                Waiting::Counts
+            };
+            let (missing_fields, mut missing_assets) = self.missing(
+                &record,
+                evidence,
+                known,
+                request,
+                &queue_state,
+                refresh,
+                waiting,
+            );
+            missing_assets.retain(|kind| !put_off.contains(kind));
             if missing_fields.is_empty() && missing_assets.is_empty() {
                 break;
             }
@@ -476,6 +518,18 @@ impl<'a> Scraper<'a> {
             );
             report.downloaded += downloaded;
             report.queued += queued;
+            if let Some(stored) = record.providers.get(&provider) {
+                put_off.extend(
+                    stored
+                        .assets
+                        .iter()
+                        .filter(|reference| {
+                            missing_assets.contains(&reference.kind)
+                                && queue_state.is_pending(&record.key, provider, reference)
+                        })
+                        .map(|reference| reference.kind),
+                );
+            }
             report.steps.push((
                 provider,
                 ProviderStep::Used {
@@ -502,8 +556,29 @@ impl<'a> Scraper<'a> {
         {
             self.store.link_path(path, &evidence.key)?;
         }
-        let (missing_fields, missing_assets) =
-            self.missing(&record, evidence, known, request, &queue_state, false);
+        let (missing_fields, missing_assets) = self.missing(
+            &record,
+            evidence,
+            known,
+            request,
+            &queue_state,
+            false,
+            Waiting::Counts,
+        );
+        // A picture still waiting from an earlier run was put off as well:
+        // without this the game would count as finished.
+        if report.deferred == 0 && self.downloader.is_some() {
+            let (_, with_waiting) = self.missing(
+                &record,
+                evidence,
+                known,
+                request,
+                &queue_state,
+                false,
+                Waiting::IsMissing,
+            );
+            report.deferred = with_waiting.len() - missing_assets.len();
+        }
         // Stopped with nothing left to do is finished, not interrupted.
         if missing_fields.is_empty() && missing_assets.is_empty() {
             report.cancelled = false;
@@ -715,7 +790,12 @@ impl<'a> Scraper<'a> {
                 if queue_state.has_failed(&record.key, provider, reference) {
                     continue;
                 }
-                if queue_state.is_pending(&record.key, provider, reference) {
+                let waits = if self.downloader.is_some() {
+                    queue_state.is_held_back(&record.key, provider, reference, now_unix_seconds)
+                } else {
+                    queue_state.is_pending(&record.key, provider, reference)
+                };
+                if waits {
                     have += 1;
                     continue;
                 }
@@ -741,11 +821,13 @@ impl<'a> Scraper<'a> {
                 };
                 match downloader.download(&record.key, provider, reference, cancel) {
                     Ok(_) => {
+                        queue_state.no_longer_pending(&record.key, provider, reference);
                         downloaded += 1;
                         have += 1;
                     }
                     Err(DownloadError::Cancelled) => return (downloaded, queued, true),
                     Err(error) if error.is_permanent() => {
+                        queue_state.no_longer_pending(&record.key, provider, reference);
                         queue_state.remember_failure(
                             &record.key,
                             provider,

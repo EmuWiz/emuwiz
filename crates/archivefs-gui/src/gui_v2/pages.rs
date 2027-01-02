@@ -5242,6 +5242,7 @@ impl App {
                 self.show_workflow_status(ui, StatusPart::ActivityDetails);
                 self.show_auto_identify(ui);
             });
+        self.artwork_fill_card(ui);
         self.show_unlisted_catalogues(ui);
         // Work with no job card, as the status bar names it.
         let unlisted = self.unlisted_work();

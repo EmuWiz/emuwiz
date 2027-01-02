@@ -208,6 +208,9 @@ pub(super) struct MediaIndex {
     /// Every picture folder, beside the games and on slow storage too, has
     /// been looked through: a game without a cover now has none on hand.
     pub(super) complete: AtomicBool,
+    /// A picture folder the person set up is not there now (an unplugged
+    /// drive): what is missing may be in it.
+    pub(super) folder_away: bool,
     /// Covers found since, a link for each batch.
     found: std::sync::OnceLock<Box<FoundCovers>>,
 }
@@ -257,11 +260,13 @@ fn waits_on(
 pub(super) struct Late {
     pub covers: HashMap<i64, Source>,
     pub screenshots: HashMap<i64, Vec<Source>>,
+    /// Games without a cover whose own folders could not be looked into now.
+    pub not_looked: HashSet<i64>,
 }
 
 impl Late {
     pub fn is_empty(&self) -> bool {
-        self.covers.is_empty() && self.screenshots.is_empty()
+        self.covers.is_empty() && self.screenshots.is_empty() && self.not_looked.is_empty()
     }
 }
 
@@ -302,6 +307,12 @@ pub(super) fn late_beside_games(
                 }
                 _ => {}
             }
+        }
+        if !cover
+            && !late.covers.contains_key(&id)
+            && !beside.looked_beside(&game.archive.absolute_path)
+        {
+            late.not_looked.insert(id);
         }
     }
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -699,6 +710,11 @@ impl MediaIndex {
             .filter(|root| take(root))
             .filter(|root| root.is_dir());
         let local_folders = super::local_artwork_folders::configured();
+        index.folder_away = local_folders.iter().any(|folder| {
+            folder.enabled
+                && !(only_near && waits(&folder.path))
+                && !super::local_artwork_folders::safe_existing(folder)
+        });
         let custom_esde: Vec<_> = local_folders
             .iter()
             .filter(|folder| {

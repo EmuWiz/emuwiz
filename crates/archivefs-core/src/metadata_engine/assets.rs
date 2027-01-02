@@ -588,6 +588,33 @@ impl DownloadQueueState {
             .any(|item| same(&item.key, item.provider, &item.reference))
     }
 
+    /// Waiting, and not to be tried before a time still to come.
+    pub fn is_held_back(
+        &self,
+        key: &GameKey,
+        provider: Provider,
+        reference: &AssetReference,
+        now_unix_seconds: u64,
+    ) -> bool {
+        let same = Self::same(key, provider, reference);
+        self.pending.iter().any(|item| {
+            item.not_before_unix_seconds > now_unix_seconds
+                && same(&item.key, item.provider, &item.reference)
+        })
+    }
+
+    /// The picture is here, or never will be: it waits no longer.
+    pub fn no_longer_pending(
+        &mut self,
+        key: &GameKey,
+        provider: Provider,
+        reference: &AssetReference,
+    ) {
+        let same = Self::same(key, provider, reference);
+        self.pending
+            .retain(|item| !same(&item.key, item.provider, &item.reference));
+    }
+
     pub fn has_failed(
         &self,
         key: &GameKey,
@@ -632,8 +659,12 @@ impl DownloadQueueState {
         not_before_unix_seconds: u64,
     ) -> bool {
         let added = self.enqueue(key, provider, reference);
-        if added && let Some(pending) = self.pending.last_mut() {
-            pending.not_before_unix_seconds = not_before_unix_seconds;
+        // One that waited already waits for the new time.
+        let same = Self::same(key, provider, reference);
+        for pending in &mut self.pending {
+            if same(&pending.key, pending.provider, &pending.reference) {
+                pending.not_before_unix_seconds = not_before_unix_seconds;
+            }
         }
         added
     }

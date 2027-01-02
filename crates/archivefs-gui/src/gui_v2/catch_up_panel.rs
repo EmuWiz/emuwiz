@@ -3,7 +3,11 @@
 
 use super::get_artwork::{Progress, catch_up_left};
 use archivefs_core::metadata_aggregation::Provider;
-use archivefs_core::metadata_engine::{catch_up::CatchUpSettings, now_unix, runner::engine_root};
+use archivefs_core::metadata_engine::{
+    catch_up::{CatchUpSettings, DAILY_TOTAL},
+    now_unix,
+    runner::engine_root,
+};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -98,6 +102,24 @@ impl State {
         ui.add_space(4.0);
         ui.strong("Most requests in a day");
         ui.label("Counts all of today's requests. Only the automatic work stops at the limit.");
+        ui.horizontal(|ui| {
+            let total = &mut loaded.settings.daily_total;
+            let mut limited = total.is_some();
+            if ui
+                .checkbox(&mut limited, "All providers together")
+                .changed()
+            {
+                *total = limited.then_some(DAILY_TOTAL);
+            }
+            match total {
+                Some(total) => {
+                    ui.add(egui::DragValue::new(total).range(0..=100_000));
+                }
+                None => {
+                    ui.label("no limit");
+                }
+            }
+        });
         for (provider, name) in PROVIDERS {
             ui.horizontal(|ui| {
                 let mut limited = loaded.settings.daily_limits.contains_key(&provider);

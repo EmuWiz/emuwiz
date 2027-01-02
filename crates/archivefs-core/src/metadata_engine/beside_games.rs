@@ -66,6 +66,10 @@ pub struct BesideGames {
     storage: ArchiveMounts,
     /// Follows a link without ever entering a mount that may not answer.
     links: LinkResolver,
+    /// Folders with a picture folder that could not be looked into.
+    unlooked: BTreeSet<PathBuf>,
+    /// What [`Self::looked_beside`] found, by folder.
+    there: HashMap<PathBuf, bool>,
     systems: HashMap<PathBuf, Vec<Listing>>,
     /// Media folders left unlisted because listing was not asked for.
     pub waiting: usize,
@@ -493,6 +497,8 @@ impl BesideGames {
             mounts: store.as_deref().map(read_mounts).unwrap_or_default(),
             storage: ArchiveMounts::load(),
             links: LinkResolver::live(None),
+            unlooked: BTreeSet::new(),
+            there: HashMap::new(),
             store,
             local_only: false,
             list_now: true,
@@ -543,9 +549,11 @@ impl BesideGames {
             };
             // A mount can itself be called "media" or "covers": nothing in
             // one is ever listed, whatever its name.
-            if media.ancestors().any(|folder| self.mounts.contains(folder))
-                || (self.local_only && !self.on_a_local_disk(&media))
-            {
+            if media.ancestors().any(|folder| self.mounts.contains(folder)) {
+                continue;
+            }
+            if self.local_only && !self.on_a_local_disk(&media) {
+                self.unlooked.insert(folder.to_path_buf());
                 continue;
             }
             let changed = changed_at(&media);
@@ -605,6 +613,38 @@ impl BesideGames {
             });
         }
         out
+    }
+
+    /// Whether every picture folder that belongs to `game` is at hand and was
+    /// looked into. Ask after [`Self::for_game`]. No for a game on storage
+    /// that is away or not listed here: it may well have pictures there.
+    pub fn looked_beside(&mut self, game: &Path) -> bool {
+        let Some(parent) = game.parent() else {
+            return false;
+        };
+        let folder = match parent
+            .ancestors()
+            .find(|folder| self.mounts.contains(*folder))
+        {
+            Some(mount) => match mount.parent() {
+                Some(system) => system.to_path_buf(),
+                None => return false,
+            },
+            None => parent.to_path_buf(),
+        };
+        let above = folder.parent().map(Path::to_path_buf);
+        let unlooked = self.truncated
+            || self.unlooked.contains(&folder)
+            || above.is_some_and(|above| self.unlooked.contains(&above));
+        if unlooked {
+            return false;
+        }
+        if let Some(there) = self.there.get(&folder) {
+            return *there;
+        }
+        let there = self.on_a_local_disk(&folder);
+        self.there.insert(folder, there);
+        there
     }
 
     /// The pictures named after the game at `game`, one per kind: in the
@@ -883,5 +923,18 @@ mod tests {
         beside.mounts.extend([used, waiting.clone(), gone.clone()]);
         beside.remember_folders();
         assert_eq!(read_mounts(&store), BTreeSet::from([waiting, gone]));
+    }
+
+    #[test]
+    fn a_game_whose_folder_is_away_was_not_looked_beside() {
+        let store = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let mut beside = BesideGames::with_store(Some(store.path().to_path_buf()));
+        let game = system.path().join("Game.gb");
+        beside.for_game(&game);
+        assert!(beside.looked_beside(&game));
+        let away = system.path().join("unplugged/Game.gb");
+        beside.for_game(&away);
+        assert!(!beside.looked_beside(&away));
     }
 }
