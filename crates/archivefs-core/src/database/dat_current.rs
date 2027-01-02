@@ -493,28 +493,76 @@ const JUDGE_IN_PARALLEL_FROM: usize = 4096;
 /// more than this, each at low priority, and one thread while a game runs.
 const JUDGE_THREADS_AT_MOST: usize = 4;
 
-/// How many rows are decoded and judged before they are taken into the result
-/// and let go of.
-const PART: usize = 8192;
-/// Tests of small libraries cross from one part into the next as well.
-const JUDGED_AT_ONCE: usize = if cfg!(test) { 2 } else { PART };
+/// How many rows a thread decodes and judges before it hands them on.
+const PART: usize = 1024;
+/// How many finished parts of each thread may wait to be taken. With the part
+/// each thread works on, this bounds how many decoded rows are in memory.
+const PARTS_WAITING: usize = 1;
 
-/// [`judge_rows`] of `at_once` rows at a time, in the stored order. All of
-/// `raw` was read by one query before the first part is judged: what another
-/// thread saves between two parts belongs to the next read, whole.
-fn judge_in_parts(
+/// Every row judged, in the stored order, without all of them being decoded at
+/// once. On several threads the parts are dealt out in turn and taken in the
+/// same turn, so no thread waits for the others between two parts. All of
+/// `raw` was read by one query before the first row is judged: what another
+/// thread saves meanwhile belongs to the next read, whole.
+fn judge_in_order<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
     raw: Vec<RawEvidenceRow>,
-    at_once: usize,
     threads: usize,
-    catalogues: &HashMap<String, ConfiguredCatalogue>,
-    gate: &crate::bounded_paths::PathGate,
-) -> impl Iterator<Item = Result<JudgedRow>> {
+    catalogues: &'env HashMap<String, ConfiguredCatalogue>,
+    gate: &'env crate::bounded_paths::PathGate,
+) -> impl Iterator<Item = Result<JudgedRow>> + use<'scope, 'env> {
     let mut raw = raw.into_iter();
+    let mut finished = Vec::new();
+    if threads > 1 {
+        let mut shares: Vec<Vec<Vec<RawEvidenceRow>>> = (0..threads).map(|_| Vec::new()).collect();
+        for turn in (0..threads).cycle() {
+            let part: Vec<RawEvidenceRow> = raw.by_ref().take(PART).collect();
+            if part.is_empty() {
+                break;
+            }
+            shares[turn].push(part);
+        }
+        for share in shares {
+            let (hand_on, taken) = std::sync::mpsc::sync_channel(PARTS_WAITING);
+            finished.push(taken);
+            // A panic in one of them is raised again where the scope ends.
+            scope.spawn(move || {
+                // Low priority for this thread only (Linux: a thread's own
+                // nice value); failing to lower it changes nothing.
+                // SAFETY: gettid and setpriority have no preconditions.
+                unsafe {
+                    let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
+                    libc::setpriority(libc::PRIO_PROCESS, me, 10);
+                }
+                for part in share {
+                    let judged: Vec<_> = part
+                        .into_iter()
+                        .map(|row| judge_row(row, catalogues, gate))
+                        .collect();
+                    // Nobody takes them any more: the read ended early.
+                    if hand_on.send(judged).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+    let mut turn = 0;
+    let mut part = Vec::new().into_iter();
     std::iter::from_fn(move || {
-        let part: Vec<RawEvidenceRow> = raw.by_ref().take(at_once).collect();
-        (!part.is_empty()).then(|| judge_rows(part, threads, catalogues, gate))
+        if finished.is_empty() {
+            return raw.next().map(|row| judge_row(row, catalogues, gate));
+        }
+        loop {
+            if let Some(row) = part.next() {
+                return Some(row);
+            }
+            // The first thread without another part: the parts were dealt in
+            // turn, so there is none after it either.
+            part = finished[turn].recv().ok()?.into_iter();
+            turn = (turn + 1) % finished.len();
+        }
     })
-    .flatten()
 }
 
 /// On how many threads a library with this many rows is judged.
@@ -527,58 +575,6 @@ fn judge_threads(rows: usize) -> usize {
     } else {
         threads.max(1)
     }
-}
-
-/// Every row judged, in the stored order: on several threads for a large
-/// library, each taking one unbroken stretch of rows.
-fn judge_rows(
-    raw: Vec<RawEvidenceRow>,
-    threads: usize,
-    catalogues: &HashMap<String, ConfiguredCatalogue>,
-    gate: &crate::bounded_paths::PathGate,
-) -> Vec<Result<JudgedRow>> {
-    if threads < 2 {
-        return raw
-            .into_iter()
-            .map(|row| judge_row(row, catalogues, gate))
-            .collect();
-    }
-    let stretch = raw.len().div_ceil(threads);
-    let mut rows = raw.into_iter();
-    let mut stretches = Vec::new();
-    loop {
-        let part: Vec<RawEvidenceRow> = rows.by_ref().take(stretch).collect();
-        if part.is_empty() {
-            break;
-        }
-        stretches.push(part);
-    }
-    std::thread::scope(|scope| {
-        let running: Vec<_> = stretches
-            .into_iter()
-            .map(|part| {
-                scope.spawn(move || {
-                    // Low priority for this thread only (Linux: a thread's
-                    // own nice value); failing to lower it changes nothing.
-                    // SAFETY: gettid and setpriority have no preconditions.
-                    unsafe {
-                        let me = libc::syscall(libc::SYS_gettid) as libc::id_t;
-                        libc::setpriority(libc::PRIO_PROCESS, me, 10);
-                    }
-                    part.into_iter()
-                        .map(|row| judge_row(row, catalogues, gate))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        running
-            .into_iter()
-            .flat_map(|part| {
-                part.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
-    })
 }
 
 /// The single rule for whether a saved row is current. The summary is
@@ -970,153 +966,157 @@ impl Database {
         // Each row is judged on its own (decoded, its file looked at once
         // through the gate), on several threads for a large library; the
         // rows are then taken in the stored order, so the result is the
-        // same either way. Part by part: every decoded result of a large
-        // library at once was the most memory the start ever took.
+        // same either way. Never all decoded at once: that was the most
+        // memory the start ever took.
         let threads = judge_threads(raw.len());
-        for judged in judge_in_parts(raw, JUDGED_AT_ONCE, threads, catalogues, gate) {
-            let JudgedRow {
-                archive_id,
-                source_id,
-                saved,
-                path,
-                platform,
-                ecosystem,
-                audited_at,
-                status,
-                summary,
-                could_be,
-                looked_once,
-            } = judged?;
-            if status == SavedDatEvidenceStatus::ContentUnconfirmed {
-                unconfirmed
-                    .entry(archive_id)
-                    .or_insert_with(|| (path, Vec::new()))
-                    .1
-                    .push((audited_at, saved));
-                continue;
-            }
-            let (SavedDatEvidenceStatus::Current, Some(summary)) = (status, summary) else {
-                continue;
-            };
-            let state = match summary.verification_state {
-                DatVerificationState::VerifiedSingleMatch { .. } => LibraryDatState::Verified,
-                DatVerificationState::Probable => LibraryDatState::Probable,
-                DatVerificationState::Conflicting { detail } => {
-                    crate::database::disagreement_state(&detail)
+        std::thread::scope(|scope| -> Result<()> {
+            for judged in judge_in_order(scope, raw, threads, catalogues, gate) {
+                let JudgedRow {
+                    archive_id,
+                    source_id,
+                    saved,
+                    path,
+                    platform,
+                    ecosystem,
+                    audited_at,
+                    status,
+                    summary,
+                    could_be,
+                    looked_once,
+                } = judged?;
+                if status == SavedDatEvidenceStatus::ContentUnconfirmed {
+                    unconfirmed
+                        .entry(archive_id)
+                        .or_insert_with(|| (path, Vec::new()))
+                        .1
+                        .push((audited_at, saved));
+                    continue;
                 }
-                DatVerificationState::AmbiguousMultipleCandidates { .. } => {
-                    LibraryDatState::Ambiguous
-                }
-                DatVerificationState::NoMatch => LibraryDatState::NoMatch,
-                _ => continue,
-            };
-            if !conflicting_current.contains(&archive_id) {
-                match result.current_hashes.get(&archive_id) {
-                    None => {
-                        result
-                            .current_hashes
-                            .insert(archive_id, saved.audited_hashes.clone());
+                let (SavedDatEvidenceStatus::Current, Some(summary)) = (status, summary) else {
+                    continue;
+                };
+                let state = match summary.verification_state {
+                    DatVerificationState::VerifiedSingleMatch { .. } => LibraryDatState::Verified,
+                    DatVerificationState::Probable => LibraryDatState::Probable,
+                    DatVerificationState::Conflicting { detail } => {
+                        crate::database::disagreement_state(&detail)
                     }
-                    Some(existing) if *existing != saved.audited_hashes => {
-                        result.current_hashes.remove(&archive_id);
-                        conflicting_current.insert(archive_id);
+                    DatVerificationState::AmbiguousMultipleCandidates { .. } => {
+                        LibraryDatState::Ambiguous
                     }
-                    _ => {}
-                }
-            }
-            result
-                .states
-                .entry(archive_id)
-                .and_modify(|current| *current = (*current).min(state))
-                .or_insert(state);
-            // Any ambiguous or other-system answer leaves the system unsettled.
-            let recorded = platform
-                .as_deref()
-                .and_then(crate::canonical_platform_for_alias);
-            if matches!(
-                state,
-                LibraryDatState::Ambiguous
-                    | LibraryDatState::KnownBadDump
-                    | LibraryDatState::PartOfDisc
-            ) || (state != LibraryDatState::NoMatch
-                && !recorded.is_some_and(|platform| names_system(&saved, platform)))
-            {
-                system_unsettled.insert(archive_id);
-            } else if state == LibraryDatState::Verified
-                && let (Some(platform), Some(look)) = (could_be, &looked_once)
-                && let Some(system) = VerifiedSystem::from_look(platform, look)
-            {
-                result.verified_systems.insert(archive_id, system);
-            }
-            if state == LibraryDatState::Verified {
-                if let Some(made_for) = crate::dat::catalogue_recognition::package_made_for(
-                    platform.as_deref(),
-                    saved.source.catalogue_names.iter().map(String::as_str),
-                ) {
-                    result.made_for.insert(archive_id, made_for);
-                }
-                let label = ecosystem
-                    .and_then(|text| {
-                        serde_json::from_value::<crate::dat::model::DatEcosystem>(text.into()).ok()
-                    })
-                    .map(crate::dat::model::DatEcosystem::label);
-                result
-                    .exact
-                    .entry(archive_id)
-                    .and_modify(|current| {
-                        if *current != label {
-                            *current = None;
+                    DatVerificationState::NoMatch => LibraryDatState::NoMatch,
+                    _ => continue,
+                };
+                if !conflicting_current.contains(&archive_id) {
+                    match result.current_hashes.get(&archive_id) {
+                        None => {
+                            result
+                                .current_hashes
+                                .insert(archive_id, saved.audited_hashes.clone());
                         }
-                    })
-                    .or_insert(label);
-                // Only a match that names one entry says which release it is; a
-                // short code names none.
-                if let [entry] = saved.matched_entries.as_slice()
-                    && !names_games_by_short_code(saved.source.ecosystem)
+                        Some(existing) if *existing != saved.audited_hashes => {
+                            result.current_hashes.remove(&archive_id);
+                            conflicting_current.insert(archive_id);
+                        }
+                        _ => {}
+                    }
+                }
+                result
+                    .states
+                    .entry(archive_id)
+                    .and_modify(|current| *current = (*current).min(state))
+                    .or_insert(state);
+                // Any ambiguous or other-system answer leaves the system unsettled.
+                let recorded = platform
+                    .as_deref()
+                    .and_then(crate::canonical_platform_for_alias);
+                if matches!(
+                    state,
+                    LibraryDatState::Ambiguous
+                        | LibraryDatState::KnownBadDump
+                        | LibraryDatState::PartOfDisc
+                ) || (state != LibraryDatState::NoMatch
+                    && !recorded.is_some_and(|platform| names_system(&saved, platform)))
                 {
-                    let entry = crate::editions::VerifiedEntry {
-                        source_id: source_id.clone(),
-                        game_name: entry.game_name.clone(),
-                        rom_name: entry.rom_name.clone(),
-                        sha1: saved.audited_hashes.sha1.clone(),
-                    };
+                    system_unsettled.insert(archive_id);
+                } else if state == LibraryDatState::Verified
+                    && let (Some(platform), Some(look)) = (could_be, &looked_once)
+                    && let Some(system) = VerifiedSystem::from_look(platform, look)
+                {
+                    result.verified_systems.insert(archive_id, system);
+                }
+                if state == LibraryDatState::Verified {
+                    if let Some(made_for) = crate::dat::catalogue_recognition::package_made_for(
+                        platform.as_deref(),
+                        saved.source.catalogue_names.iter().map(String::as_str),
+                    ) {
+                        result.made_for.insert(archive_id, made_for);
+                    }
+                    let label = ecosystem
+                        .and_then(|text| {
+                            serde_json::from_value::<crate::dat::model::DatEcosystem>(text.into())
+                                .ok()
+                        })
+                        .map(crate::dat::model::DatEcosystem::label);
                     result
-                        .exact_entries
+                        .exact
                         .entry(archive_id)
-                        .or_default()
-                        .push(entry);
-                }
-                if let Some(sha256) = verified_content_sha256(&saved) {
-                    let kept = result
-                        .content_sha256
-                        .entry(archive_id)
-                        .or_insert_with(|| sha256.clone());
-                    if *kept != sha256 {
-                        conflicting_content_sha256.insert(archive_id);
+                        .and_modify(|current| {
+                            if *current != label {
+                                *current = None;
+                            }
+                        })
+                        .or_insert(label);
+                    // Only a match that names one entry says which release it is; a
+                    // short code names none.
+                    if let [entry] = saved.matched_entries.as_slice()
+                        && !names_games_by_short_code(saved.source.ecosystem)
+                    {
+                        let entry = crate::editions::VerifiedEntry {
+                            source_id: source_id.clone(),
+                            game_name: entry.game_name.clone(),
+                            rom_name: entry.rom_name.clone(),
+                            sha1: saved.audited_hashes.sha1.clone(),
+                        };
+                        result
+                            .exact_entries
+                            .entry(archive_id)
+                            .or_default()
+                            .push(entry);
                     }
-                }
-                if let Some(sha1) = verified_content_sha1(&saved) {
-                    let kept = result
-                        .content_sha1
-                        .entry(archive_id)
-                        .or_insert_with(|| sha1.clone());
-                    if *kept != sha1 {
-                        conflicting_content.insert(archive_id);
+                    if let Some(sha256) = verified_content_sha256(&saved) {
+                        let kept = result
+                            .content_sha256
+                            .entry(archive_id)
+                            .or_insert_with(|| sha256.clone());
+                        if *kept != sha256 {
+                            conflicting_content_sha256.insert(archive_id);
+                        }
                     }
-                }
-                let hashes = &saved.audited_hashes;
-                match result.exact_hashes.get(&archive_id) {
-                    None if !conflicting_hashes.contains(&archive_id) => {
-                        result.exact_hashes.insert(archive_id, hashes.clone());
+                    if let Some(sha1) = verified_content_sha1(&saved) {
+                        let kept = result
+                            .content_sha1
+                            .entry(archive_id)
+                            .or_insert_with(|| sha1.clone());
+                        if *kept != sha1 {
+                            conflicting_content.insert(archive_id);
+                        }
                     }
-                    Some(existing) if existing != hashes => {
-                        result.exact_hashes.remove(&archive_id);
-                        conflicting_hashes.insert(archive_id);
+                    let hashes = &saved.audited_hashes;
+                    match result.exact_hashes.get(&archive_id) {
+                        None if !conflicting_hashes.contains(&archive_id) => {
+                            result.exact_hashes.insert(archive_id, hashes.clone());
+                        }
+                        Some(existing) if existing != hashes => {
+                            result.exact_hashes.remove(&archive_id);
+                            conflicting_hashes.insert(archive_id);
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-        }
+            Ok(())
+        })?;
         result
             .content_sha1
             .retain(|id, _| !conflicting_content.contains(id));
@@ -2560,18 +2560,24 @@ mod part_tests {
             let row = row.unwrap();
             (row.archive_id, row.path, row.status)
         };
-        for count in [0, 1, PART - 1, PART, PART + 1, PART * 2, PART * 2 + 1] {
-            let at_once: Vec<_> = judge_rows(rows(count), 1, &catalogues, &gate)
+        for count in [0, 1, PART - 1, PART, PART + 1, PART * 9, PART * 9 + 1] {
+            let at_once: Vec<_> = rows(count)
                 .into_iter()
-                .map(seen)
+                .map(|row| seen(judge_row(row, &catalogues, &gate)))
                 .collect();
-            assert_eq!(at_once.len(), count);
             for threads in [1, 4] {
-                let parts: Vec<_> = judge_in_parts(rows(count), PART, threads, &catalogues, &gate)
-                    .map(seen)
-                    .collect();
+                let parts: Vec<_> = std::thread::scope(|scope| {
+                    judge_in_order(scope, rows(count), threads, &catalogues, &gate)
+                        .map(seen)
+                        .collect()
+                });
                 assert!(parts == at_once, "{count} rows on {threads} threads");
             }
         }
+        // A read that ends early (an unreadable row) ends the threads too.
+        std::thread::scope(|scope| {
+            let mut read = judge_in_order(scope, rows(PART * 40), 4, &catalogues, &gate);
+            assert!(read.next().is_some());
+        });
     }
 }
