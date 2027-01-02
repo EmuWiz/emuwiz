@@ -49,6 +49,7 @@ use super::audit_cache::{AuditCacheConfig, AuditCacheMetrics, AuditHashCache};
 use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets, RemoteFiles};
 use super::{DatSourceKind, validation};
 use crate::dat::archive::lha::{LhaError, LhaProvider};
+use crate::dat::archive::lha_header::LhaEntryKind;
 use crate::dat::archive::limits::{
     ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES, MEMBER_COUNT, too_many_files,
 };
@@ -2750,11 +2751,13 @@ fn combined_archive_identity(archive: &DatArchiveAudit) -> Option<CombinedArchiv
 /// slave by convention.
 fn combined_lha_package_identity(archive: &DatArchiveAudit) -> Option<CombinedArchiveIdentity> {
     let mut identity: Option<(&str, &str, &DatArchiveMemberAudit)> = None;
-    // A slave that was not read may be another game's.
+    // A slave of which it is not proven what it is was not read, and may be
+    // another game's. (A link is none: it leads to a member that is there.)
+    let unproven = LhaEntryKind::Unknown("").refusal_reason();
     if archive.members.iter().any(|member| {
         let name = member.evidence.member_name_display.to_ascii_lowercase();
         (name.ends_with(".slave") || name.ends_with(".islave"))
-            && !member.evidence.is_hash_complete()
+            && matches!(member.evidence.status, ArchiveMemberStatus::NotVerified { reason } if Some(reason) == unproven)
     }) {
         return None;
     }
