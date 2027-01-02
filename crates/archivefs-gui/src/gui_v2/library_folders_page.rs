@@ -1071,7 +1071,8 @@ mod tests {
         let output = context.run(Default::default(), |context| {
             egui::CentralPanel::default().show(context, |ui| app.library_folders_page(ui));
         });
-        assert!(text(&output).iter().any(|line| line.contains(SEARCH_WAITS)));
+        let shown = crate::gui_v2::tests::text(&output);
+        assert!(shown.iter().any(|line| line.contains(SEARCH_WAITS)));
 
         app.load_job = None;
         assert!(app.start_waiting_search());
