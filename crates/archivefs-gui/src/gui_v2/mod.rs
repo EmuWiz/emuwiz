@@ -774,7 +774,7 @@ pub(super) struct App {
     /// Games a background check saved results for that the list does not show
     /// yet, and the library a worker is renewing them in (see
     /// [`library_renewal`]), with its number.
-    games_to_renew: Vec<i64>,
+    games_to_renew: Option<Vec<i64>>,
     renewing: Option<(SharedLibrary, u64)>,
     frame_watch: Option<frame_watch::FrameWatch>,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
@@ -1070,7 +1070,7 @@ impl App {
             artwork: Artwork::start(context),
             imagery: imagery::Imagery::default(),
             load_job: None,
-            games_to_renew: Vec::new(),
+            games_to_renew: None,
             renewing: None,
             frame_watch: None,
             scan_job: None,
@@ -1781,7 +1781,7 @@ impl App {
     /// thread, once the library is complete and nothing is changing it. A
     /// whole read that starts meanwhile shows them itself.
     fn renew_checked_games(&mut self) {
-        if self.games_to_renew.is_empty()
+        if self.games_to_renew.is_none()
             || self.renewing.is_some()
             || self.load_job.is_some()
             || !self.library.settled()
@@ -1789,7 +1789,7 @@ impl App {
         {
             return;
         }
-        let games = std::mem::take(&mut self.games_to_renew);
+        let games = self.games_to_renew.take().unwrap_or_default();
         self.renewing = Some((self.library.clone(), self.library_number));
         self.send(
             0,
@@ -1965,7 +1965,7 @@ impl App {
             workflows.app.external_catalogue_writer_busy = true;
         }
         // This read shows every saved result itself.
-        self.games_to_renew.clear();
+        self.games_to_renew = None;
         self.renewing = None;
         if !self.send(
             id,
@@ -5297,7 +5297,10 @@ impl eframe::App for App {
         if self.load_job.is_none() {
             match self.auto_identify.take_what_was_saved() {
                 auto_identify::Saved::Nothing => {}
-                auto_identify::Saved::Games(games) => self.games_to_renew.extend(games),
+                auto_identify::Saved::Games(games) => self
+                    .games_to_renew
+                    .get_or_insert_with(Vec::new)
+                    .extend(games),
                 auto_identify::Saved::Anything => reasons.push("automatic identification saved"),
             }
         }

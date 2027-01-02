@@ -570,12 +570,17 @@ impl Game {
     /// The known title while nothing else is saved about the game's contents:
     /// any real result says more, and the title is never without its label.
     fn counted_title(&self) -> Option<&archivefs_core::dat::title_without_read::TitleWithoutRead> {
+        let known = self.title_without_read.as_deref()?;
+        let nothing_else_said = match self.dat_state {
+            None => true,
+            Some(archivefs_core::LibraryDatState::NoMatch) => known.stands_beside_no_match(),
+            Some(_) => false,
+        };
         (self.dat_exact.is_none()
-            && self.dat_state.is_none()
+            && nothing_else_said
             && self.weak_storage.is_none()
             && !self.dat_proof_invalidated)
-            .then_some(self.title_without_read.as_deref())
-            .flatten()
+            .then_some(known)
     }
 
     fn titled_by_its_file(&self) -> bool {
@@ -592,11 +597,30 @@ impl Game {
         Some(format!("{}. {}", known.title, known.words()))
     }
 
-    /// Takes a known title; the game is found by it too.
+    fn forget_title_without_read(&mut self) {
+        // It was added at the end of what the game is found by.
+        if let Some(known) = self.title_without_read.take()
+            && let Some(own) = self
+                .search
+                .strip_suffix(&format!(" {}", known.title.to_lowercase()))
+                .map(str::len)
+        {
+            self.search.truncate(own);
+        }
+    }
+
+    /// Takes a known title, unless it has one that counts before it; the game
+    /// is found by it too.
     pub fn know_title_without_read(
         &mut self,
         known: archivefs_core::dat::title_without_read::TitleWithoutRead,
     ) {
+        if known.stands_beside_no_match()
+            && (self.title_without_read.as_ref()).is_some_and(|now| !now.stands_beside_no_match())
+        {
+            return;
+        }
+        self.forget_title_without_read();
         self.search.push(' ');
         self.search.push_str(&known.title.to_lowercase());
         self.title_without_read = Some(Box::new(known));
@@ -647,15 +671,7 @@ impl Game {
         self.dat_exact_hashes = None;
         self.verified_content = None;
         self.made_for = None;
-        // It was added at the end of what the game is found by.
-        if let Some(known) = self.title_without_read.take()
-            && let Some(own) = self
-                .search
-                .strip_suffix(&format!(" {}", known.title.to_lowercase()))
-                .map(str::len)
-        {
-            self.search.truncate(own);
-        }
+        self.forget_title_without_read();
         self.saved_hashes = None;
         self.dat_state = None;
         self.dat_proof_invalidated = false;
@@ -879,6 +895,8 @@ impl Game {
             Some(state @ (LibraryDatState::KnownBadDump | LibraryDatState::PartOfDisc)) => {
                 state.short_label().unwrap_or(AMBIGUOUS_MATCH)
             }
+            // Never "Verified": see `title_without_read_note`.
+            Some(LibraryDatState::NoMatch) if self.counted_title().is_some() => "Title known",
             Some(LibraryDatState::NoMatch) => "No catalogue match",
             None => match &self.weak_storage {
                 Some(found) => weak_storage_label(found.outcome),
@@ -958,6 +976,7 @@ impl Game {
             if self.dat_exact.is_none()
                 && !self.dat_proof_invalidated
                 && self.dat_state == Some(archivefs_core::LibraryDatState::NoMatch)
+                && self.counted_title().is_none()
                 && self.platform != UNKNOWN_PLATFORM
             {
                 return "Platform recognised · Catalogue match unavailable";
@@ -2674,6 +2693,58 @@ mod tests {
         package.mark_dat_exact(None);
         assert_eq!(package.title_without_read_note(), None);
         assert_eq!(package.dat_identity_summary(), "Verified");
+    }
+
+    /// The owner's case: an Amiga hard-disk image no catalogue lists. Its own
+    /// title is shown and searched, also after a check that found nothing,
+    /// with where it came from, and it is never verified by it.
+    #[test]
+    fn a_title_from_inside_an_image_is_shown_also_when_no_catalogue_lists_it() {
+        let mut image = game(1, "ok");
+        image.archive.absolute_path = "/library/amiga/StuntTrackRacer_v1.0_1142.hdf".into();
+        image.title = "StuntTrackRacer_v1.0_1142".into();
+        image.dat_state = Some(archivefs_core::LibraryDatState::NoMatch);
+        image.know_title_without_read(
+            archivefs_core::dat::title_without_read::TitleWithoutRead::from_inside(
+                &archivefs_core::ingestion::InsideTitle {
+                    title: "Stunt Track Racer".into(),
+                    publisher: Some("1989 Somebody".into()),
+                    install_version: Some("Version 1.0".into()),
+                    source: archivefs_core::ingestion::InsideTitleSource::WhdloadSlave,
+                    cd32: false,
+                    slave_sha1: None,
+                    file_key: "1:1".into(),
+                },
+            ),
+        );
+        assert_eq!(image.title_to_read(), "Stunt Track Racer");
+        assert!(image.search.contains("stunt track racer"));
+        assert_eq!(image.dat_identity_summary(), "Title known");
+        assert!(!image.has_current_dat_verification());
+        let note = image.title_without_read_note().unwrap();
+        for said in [
+            "inside the disk image",
+            "1989 Somebody",
+            "Version 1.0",
+            "Not verified",
+        ] {
+            assert!(note.contains(said), "{note}");
+        }
+        assert_eq!(
+            image.title, "StuntTrackRacer_v1.0_1142",
+            "nothing is renamed"
+        );
+
+        for state in [
+            archivefs_core::LibraryDatState::KnownBadDump,
+            archivefs_core::LibraryDatState::Ambiguous,
+        ] {
+            let mut other = image.clone();
+            other.dat_state = Some(state);
+            assert_eq!(other.title_without_read_note(), None, "{state:?}");
+        }
+        image.title = "My own title".into();
+        assert_eq!(image.title_to_read(), "My own title");
     }
 
     #[test]

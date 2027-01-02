@@ -170,6 +170,62 @@ pub fn parse_whdload_slave(bytes: &[u8]) -> Result<ParsedWHDLoadSlave, SlaveErro
     })
 }
 
+/// What a slave says about itself in words.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlaveNames {
+    pub name: Option<String>,
+    pub copyright: Option<String>,
+    /// May hold several lines, separated by `\n`.
+    pub info: Option<String>,
+}
+
+/// The texts of a WHDLoad slave, for showing a title only; `None` when
+/// `bytes` is no slave.
+///
+/// Takes more slaves than [`parse_whdload_slave`], which a start relies on:
+/// letters outside ASCII are read as the Amiga writes them (ISO 8859-1), and
+/// a slave that lists several Kickstart files or memory settings is read too,
+/// as those lists do not touch its texts. A text that is not where it should
+/// be is left out.
+pub fn whdload_slave_names(bytes: &[u8]) -> Option<SlaveNames> {
+    let code = locate_code_hunk(bytes).ok()?;
+    if code.len() < 16 || code[..4] != SECURITY || &code[4..12] != ID {
+        return None;
+    }
+    let version = be16(code, 12).ok()?;
+    let size = struct_size(version).filter(|size| code.len() >= *size)?;
+    // Before version 10 a slave has no texts.
+    if version < 10 {
+        return Some(SlaveNames::default());
+    }
+    let text = |offset: usize| {
+        let at = usize::try_from(be16(code, offset).ok()? as i16).ok()?;
+        if at < size {
+            return None;
+        }
+        let rest = code.get(at..)?;
+        let end = rest
+            .iter()
+            .take(MAX_STRING_BYTES)
+            .position(|byte| *byte == 0)?;
+        Some(
+            rest[..end]
+                .iter()
+                .map(|&byte| match byte {
+                    // The documented line marker of ws_info.
+                    0xff => '\n',
+                    other => char::from(other),
+                })
+                .collect::<String>(),
+        )
+    };
+    Some(SlaveNames {
+        name: text(36),
+        copyright: text(38),
+        info: text(40),
+    })
+}
+
 /// The Kickstart files WHDLoad's documentation names. `resload_LoadKick` is
 /// given the name without `kick`, in small letters.
 const KICKSTART_NAMES: [&str; 8] = [

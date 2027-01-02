@@ -31,32 +31,7 @@ pub(super) fn renewed_now(held: &Library, games: &[i64]) -> Option<Library> {
                     archivefs_core::dat::configured_catalogues::load_configured_catalogues(&path)
                 })
                 .unwrap_or_default();
-            renewed(
-                held,
-                games,
-                &path,
-                &catalogues,
-                &|database, unnamed, gate| {
-                    // Only PlayStation packages have such a title, and finding
-                    // them reads every "not in this list" result.
-                    if !unnamed.iter().any(|game| {
-                        archivefs_core::dat::catalogue_recognition::is_package(
-                            &game.archive.absolute_path,
-                        )
-                    }) {
-                        return HashMap::new();
-                    }
-                    archivefs_core::dat::title_without_read::titles_without_read_here(
-                        database,
-                        &catalogues,
-                        gate,
-                    )
-                    .unwrap_or_else(|error| {
-                        log::warn!("gui_v2 library: known titles were not read: {error}");
-                        HashMap::new()
-                    })
-                },
-            )
+            renewed(held, games, &path, &catalogues)
         });
     match renewed {
         Ok(library) => {
@@ -74,15 +49,6 @@ pub(super) fn renewed_now(held: &Library, games: &[i64]) -> Option<Library> {
     }
 }
 
-/// Finds the titles known without a read, when one of these games (judged
-/// again, not verified) can have one.
-type KnownTitles<'a> =
-    &'a dyn Fn(
-        &Database,
-        &[&Game],
-        &PathGate,
-    ) -> HashMap<i64, archivefs_core::dat::title_without_read::TitleWithoutRead>;
-
 /// The library a whole read would give now, when only the saved results of
 /// `games` have changed since `held` was read. Says why when that is not so.
 pub(super) fn renewed(
@@ -90,7 +56,6 @@ pub(super) fn renewed(
     games: &[i64],
     path: &Path,
     catalogues: &Catalogues,
-    known_titles: KnownTitles<'_>,
 ) -> Result<Library, &'static str> {
     let unreadable = "the library could not be read";
     if !held.settled() || held.results_failed() || held.upgrade.is_some() {
@@ -147,8 +112,7 @@ pub(super) fn renewed(
         .map(|&index| &library.games[index])
         .filter(|game| game.dat_exact.is_none())
         .collect();
-    let mut known = known_titles(&database, &unnamed, &gate);
-    known.retain(|id, _| asked.contains(id));
+    let known = backend::known_titles(&database, catalogues, &gate, Some(&unnamed));
     backend::show_known_titles(&mut library, known);
     backend::read_disc_sets(&mut library, &database, path, catalogues, &gate);
     library.verification = super::library::VerificationCounts::of(&library.games);
@@ -172,15 +136,6 @@ mod tests {
         library.start_stamp = start_page::stamp(&at.db, &database);
         assert!(library.start_stamp.is_some());
         library
-    }
-
-    fn renewed(
-        held: &Library,
-        games: &[i64],
-        path: &Path,
-        lists: &Catalogues,
-    ) -> Result<Library, &'static str> {
-        super::renewed(held, games, path, lists, &|_, _, _| HashMap::new())
     }
 
     fn ids(library: &Library) -> Vec<i64> {
@@ -223,42 +178,97 @@ mod tests {
         assert!(renewed.settled() && renewed.same_games_as(&held));
     }
 
+    /// A title saved from inside the file of this game, as the library has
+    /// the file now.
+    fn title_inside(at: &Fixture, id: i64, title: &str) {
+        change(
+            at,
+            &format!("UPDATE archives SET modified_time_unix_seconds = 5 WHERE id = {id}"),
+        );
+        let key: String = rusqlite::Connection::open(&at.db)
+            .unwrap()
+            .query_row(
+                "SELECT size_bytes || ':5' FROM archives WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let saved = rusqlite::Connection::open(archivefs_core::inside_titles_path(&at.db)).unwrap();
+        saved
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS archive_inside_titles (archive_id INTEGER PRIMARY KEY, \
+                 archive_path BLOB NOT NULL, file_key TEXT NOT NULL, title TEXT NOT NULL, \
+                 publisher TEXT, install_version TEXT, source TEXT NOT NULL, \
+                 cd32 INTEGER NOT NULL DEFAULT 0, slave_sha1 TEXT, read_at TEXT NOT NULL); \
+                 CREATE TABLE IF NOT EXISTS inside_looks (archive_id INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+        saved
+            .execute(
+                "INSERT OR REPLACE INTO archive_inside_titles \
+                 (archive_id, archive_path, file_key, title, source, read_at) \
+                 VALUES (?1, x'2f', ?2, ?3, 'whdload-slave', 'now')",
+                rusqlite::params![id, key, title],
+            )
+            .unwrap();
+    }
+
     #[test]
-    fn a_title_known_without_a_read_stays_as_a_whole_read_shows_it() {
-        use archivefs_core::dat::title_without_read::{SAVED_CHECKSUM_UNDATED, TitleWithoutRead};
+    fn titles_from_inside_the_files_read_as_a_whole_read_would_show_them() {
         let at = fixture(&names(2));
-        let mut held = read(&at);
+        let first = read(&at);
         let id = |title: &str| {
-            let found = held.games.iter().find(|game| game.title.starts_with(title));
+            let found = (first.games.iter()).find(|game| game.title.starts_with(title));
             found.unwrap().archive.id
         };
-        let (named, unnamed) = (id("Game 00"), id("unlisted"));
-        // One title for a game the check then verifies, one that stays.
-        let titles: HashMap<i64, TitleWithoutRead> = [named, unnamed]
-            .map(|id| {
-                let known = TitleWithoutRead {
-                    title: format!("Known Title {id}"),
-                    list: "A list".into(),
-                    made_for: None,
-                    source: SAVED_CHECKSUM_UNDATED,
-                };
-                (id, known)
-            })
-            .into();
-        backend::show_known_titles(&mut held, titles.clone());
+        let (verified, unlisted) = (id("Game 00"), id("unlisted"));
+        title_inside(&at, verified, "Said Inside One");
+        title_inside(&at, unlisted, "Said Inside Two");
+        let held = read(&at);
+        let game = |library: &Library, id: i64| library.games[library.by_id[&id]].clone();
+        assert!(game(&held, verified).title_without_read.is_some());
         audit_and_save(&at);
-        let all = ids(&held);
         let lists = catalogues(&at.db).unwrap();
-        let renewed =
-            super::renewed(&held, &all, &at.db, &lists, &|_, _, _| titles.clone()).unwrap();
-        let mut whole = read(&at);
-        backend::show_known_titles(&mut whole, titles.clone());
-        assert_eq!(shown(&renewed), shown(&whole));
-        let game = |id: i64| &renewed.games[renewed.by_id[&id]];
-        assert!(game(named).title_without_read.is_none());
-        assert!(!game(named).search.contains("known title"));
-        assert!(game(unnamed).title_without_read.is_some());
-        assert_eq!(game(unnamed).search.matches("known title").count(), 1);
+        let after = renewed(&held, &ids(&held), &at.db, &lists).unwrap();
+        assert_eq!(shown(&after), shown(&read(&at)));
+        // The check named the one; the other is still called what it says.
+        assert!(game(&after, verified).title_without_read.is_none());
+        assert!(!game(&after, verified).search.contains("said inside"));
+        assert_eq!(
+            game(&after, unlisted).search.matches("said inside").count(),
+            1
+        );
+
+        // Read from inside since, for games no check was about.
+        rusqlite::Connection::open(archivefs_core::inside_titles_path(&at.db))
+            .unwrap()
+            .execute("UPDATE archive_inside_titles SET title = 'Read Later'", [])
+            .unwrap();
+        let later = renewed(&after, &[], &at.db, &lists).unwrap();
+        assert_eq!(shown(&later), shown(&read(&at)));
+        assert!(game(&later, unlisted).search.ends_with(" read later"));
+        assert!(!game(&later, unlisted).search.contains("said inside"));
+    }
+
+    #[test]
+    fn a_title_by_a_saved_checksum_counts_before_what_the_file_says() {
+        use archivefs_core::dat::title_without_read as known;
+        let title = |title: &str, source| known::TitleWithoutRead {
+            title: title.into(),
+            list: String::new(),
+            made_for: None,
+            source,
+        };
+        let at = fixture(&names(1));
+        let mut game = read(&at).games[0].clone();
+        let found_by = game.search.clone();
+        game.know_title_without_read(title("Inside", known::INSIDE_THE_IMAGE));
+        game.know_title_without_read(title("Listed", known::SAVED_CHECKSUM_UNDATED));
+        game.know_title_without_read(title("Inside", known::INSIDE_THE_IMAGE));
+        assert_eq!(game.title_without_read.as_ref().unwrap().title, "Listed");
+        assert_eq!(game.search, format!("{found_by} listed"));
+        game.forget_dat_evidence();
+        assert_eq!(game.search, found_by);
     }
 
     #[test]

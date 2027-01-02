@@ -27,6 +27,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         backup_taken: None,
         plan_kept: false,
         catalogues_changed: false,
+        titles_read: 0,
         end_line: String::new(),
         measured: None,
     }
@@ -189,6 +190,11 @@ fn a_pass_names_the_games_it_saved_and_asks_for_everything_only_when_more_change
     run(&mut state, now, |_, _, _| Ok(second));
     assert_eq!(state.take_what_was_saved(), Saved::Games(vec![4, 7, 9]));
     assert_eq!(state.take_what_was_saved(), Saved::Nothing);
+    // Titles read from inside files are shown too, with no game to check.
+    let mut titles = report(0, 0, 0);
+    titles.titles_read = 3;
+    run(&mut state, now, |_, _, _| Ok(titles));
+    assert_eq!(state.take_what_was_saved(), Saved::Games(Vec::new()));
     // Updated lists can say something else about every game.
     let mut updated = named(&[4]);
     updated.catalogues_changed = true;

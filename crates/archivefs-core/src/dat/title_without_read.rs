@@ -27,22 +27,63 @@ use crate::database::Database;
 /// saved checksum whose date is not known.
 pub const SAVED_CHECKSUM_UNDATED: &str = "saved-checksum-undated";
 
+/// The file itself says it: the WHDLoad install inside an Amiga hard-disk
+/// image (see [`crate::database::SavedInsideTitle`]).
+pub const INSIDE_THE_IMAGE: &str = "inside-the-image";
+
 /// A title known for a game that is not verified.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TitleWithoutRead {
     pub title: String,
-    /// The list that has it.
+    /// The list that has it; for [`INSIDE_THE_IMAGE`], where no list does,
+    /// what else the install says: publisher, install version, CD32 edition.
     pub list: String,
     /// The PlayStation the game was made for, where that is another than the
     /// one it is kept under.
     pub made_for: Option<&'static str>,
-    /// Always [`SAVED_CHECKSUM_UNDATED`]: never a source of a verified title.
+    /// [`SAVED_CHECKSUM_UNDATED`] or [`INSIDE_THE_IMAGE`]: never a source of
+    /// a verified title.
     pub source: &'static str,
 }
 
 impl TitleWithoutRead {
+    /// The title a file gave from inside.
+    pub fn from_inside(inside: &crate::ingestion::InsideTitle) -> Self {
+        let said: Vec<&str> = [
+            inside.publisher.as_deref(),
+            inside.install_version.as_deref(),
+            inside.cd32.then_some("CD32 edition"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        Self {
+            title: inside.title.clone(),
+            list: said.join(", "),
+            made_for: None,
+            source: INSIDE_THE_IMAGE,
+        }
+    }
+
+    /// Whether it still says something when a catalogue check found nothing:
+    /// no catalogue lists hard-disk images, so "not listed" is no statement
+    /// about a title the image gives itself.
+    pub fn stands_beside_no_match(&self) -> bool {
+        self.source == INSIDE_THE_IMAGE
+    }
+
     /// What it rests on, for the person.
     pub fn words(&self) -> String {
+        if self.source == INSIDE_THE_IMAGE {
+            let said = if self.list.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", self.list)
+            };
+            return format!(
+                "Title read from inside the disk image{said}. Not verified: no catalogue lists Amiga hard-disk images."
+            );
+        }
         format!(
             "Title found by the saved checksum in {}; not yet verified with a dated read. EmuWiz reads the file once when it gets to it.",
             self.list

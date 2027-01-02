@@ -3438,12 +3438,8 @@ pub(super) fn library_add_the_rest(
         verified,
     }));
     // Titles only, and the last thing added: the rest never waits for them.
-    match archivefs_core::dat::title_without_read::titles_without_read_here(
-        &database, sources, &gate,
-    ) {
-        Ok(known) => show_known_titles(library, known),
-        Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
-    }
+    let known = known_titles(&database, sources, &gate, None);
+    show_known_titles(library, known);
     for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);
@@ -3506,7 +3502,59 @@ pub(super) fn read_disc_sets(
     library.confirmed_orders_problem = confirmed_orders_problem;
 }
 
-/// The titles known without a read, onto the games no check has verified.
+/// Every title known without a read, from every source there is, in the order
+/// they count: the one place a further source is added. A whole read asks for
+/// all games; a renewal names the `games` it judged again and did not find
+/// verified: a title by a saved checksum is then looked for only when one of
+/// them can have it. What files say about themselves is given for every game:
+/// it can have been read since, for games no check was about.
+pub(super) fn known_titles(
+    database: &Database,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    gate: &archivefs_core::bounded_paths::PathGate,
+    games: Option<&[&Game]>,
+) -> std::collections::HashMap<i64, archivefs_core::dat::title_without_read::TitleWithoutRead> {
+    use archivefs_core::dat::title_without_read::{TitleWithoutRead, titles_without_read_here};
+    let mut known = std::collections::HashMap::new();
+    // By a saved checksum: PlayStation packages only, and finding them reads
+    // every "not in this list" result.
+    let packages = games.is_none_or(|games| {
+        games.iter().any(|game| {
+            archivefs_core::dat::catalogue_recognition::is_package(&game.archive.absolute_path)
+        })
+    });
+    if packages {
+        match titles_without_read_here(database, sources, gate) {
+            Ok(titles) => known = titles,
+            Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
+        }
+    }
+    if let Some(games) = games {
+        let asked: std::collections::HashSet<i64> =
+            games.iter().map(|game| game.archive.id).collect();
+        known.retain(|id, _| asked.contains(id));
+    }
+    // What the files say about themselves, where no list names them: saved
+    // earlier, no game file is read here.
+    match database.all_inside_titles() {
+        Ok(titles) => {
+            for saved in titles {
+                known
+                    .entry(saved.archive_id)
+                    .or_insert_with(|| TitleWithoutRead::from_inside(&saved.inside));
+            }
+        }
+        Err(error) => log::warn!("gui_v2 library: titles inside files were not read: {error}"),
+    }
+    known
+}
+
+/// The titles known without a read, onto the games no check has verified. A
+/// title a game already has by a saved checksum counts before what its file
+/// says; any other is replaced by the newer one.
 pub(super) fn show_known_titles(
     library: &mut Library,
     known: std::collections::HashMap<

@@ -161,7 +161,7 @@ pub(super) struct Running {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Saved {
     Nothing,
-    /// Results of these games only.
+    /// Results of these games only, and any titles read from inside files.
     Games(Vec<i64>),
     /// More than single games: the library is read as a whole.
     Anything,
@@ -1452,6 +1452,8 @@ impl State {
                 }
                 if report.saved() > 0 {
                     self.saved.add(report.games_saved());
+                } else if report.titles_read > 0 && self.saved == Saved::Nothing {
+                    self.saved = Saved::Games(Vec::new());
                 }
                 if report.saved() > 0 || report.catalogues_changed {
                     self.make_stale();
@@ -2277,6 +2279,21 @@ fn production_pass(
     }
     if let Ok(mut plans) = plans.lock() {
         plans.put_back(kept, generation);
+    }
+    // The titles inside Amiga images that the scan's own minute did not
+    // reach. Gives way like the pass does; the next pass carries on.
+    if report.as_ref().is_ok_and(|report| report.held.is_none()) {
+        let run = archivefs_core::read_inside_titles(
+            &database,
+            cancel,
+            &|| others.load(Ordering::Relaxed) || person_stop.load(Ordering::Relaxed),
+            std::time::Duration::from_secs(5 * 60),
+            &mut |_, _| {},
+        );
+        log::info!("titles inside Amiga images: {run:?}");
+        if let (Ok(report), Ok(run)) = (&mut report, &run) {
+            report.titles_read = run.titles;
+        }
     }
     report
 }
