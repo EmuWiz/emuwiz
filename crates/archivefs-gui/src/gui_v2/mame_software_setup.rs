@@ -13,17 +13,25 @@ const FRESH: Duration = Duration::from_secs(20);
 #[derive(Default)]
 struct Cache {
     checked: Option<(Instant, Vec<(&'static str, SoftwareSetup)>)>,
+    /// The first of MAME's ROM folders that is there.
+    rom_folder: Option<std::path::PathBuf>,
     running: bool,
 }
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
     checked: None,
+    rom_folder: None,
     running: false,
 });
 
-fn check_now() -> Vec<(&'static str, SoftwareSetup)> {
+type Checked = (
+    Vec<(&'static str, SoftwareSetup)>,
+    Option<std::path::PathBuf>,
+);
+
+fn check_now() -> Checked {
     if cfg!(test) {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let program = super::one_per_game::mame_program();
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -31,7 +39,7 @@ fn check_now() -> Vec<(&'static str, SoftwareSetup)> {
         .as_deref()
         .map(configured_rom_paths)
         .unwrap_or_default();
-    archivefs_core::launch::mame_software::SOFTWARE_MACHINES
+    let answers = archivefs_core::launch::mame_software::SOFTWARE_MACHINES
         .iter()
         .filter_map(|machine| {
             Some((
@@ -39,7 +47,21 @@ fn check_now() -> Vec<(&'static str, SoftwareSetup)> {
                 setup_for(machine.platform, program.as_deref(), &folders)?,
             ))
         })
-        .collect()
+        .collect();
+    (answers, folders.into_iter().find(|folder| folder.is_dir()))
+}
+
+/// Where a missing system ROM belongs, as the last check found it.
+pub(crate) fn rom_folder() -> Option<std::path::PathBuf> {
+    CACHE.lock().ok()?.rom_folder.clone()
+}
+
+/// " Put it in FOLDER ...": what to do about a missing system ROM.
+pub(crate) fn where_it_belongs(folder: Option<&std::path::Path>) -> String {
+    folder.map_or_else(
+        || "Put it in the ROM folder MAME is set to use.".to_string(),
+        |folder| format!("Put it in {}, as it is, still zipped.", folder.display()),
+    )
 }
 
 /// The last answer for `platform`: `None` for a system MAME does not play this
@@ -54,8 +76,9 @@ pub(crate) fn setup(platform: &str) -> Option<Option<SoftwareSetup>> {
     if stale && !cache.running {
         cache.running = true;
         std::thread::spawn(|| {
-            let answer = check_now();
+            let (answer, rom_folder) = check_now();
             if let Ok(mut cache) = CACHE.lock() {
+                cache.rom_folder = rom_folder;
                 cache.checked = Some((Instant::now(), answer));
                 cache.running = false;
             }
@@ -75,13 +98,16 @@ pub(crate) fn summary_text(setup: &SoftwareSetup) -> (&'static str, String) {
             "MAME is needed for this system",
             setup.message().unwrap_or_default(),
         ),
-        SoftwareSetup::BiosMissing(_) => (
+        SoftwareSetup::BiosMissing(zip) => (
             "This system needs its ROM file",
-            setup.message().unwrap_or_default(),
+            format!(
+                "MAME needs the system ROM file {zip} for this system. {} Then press Check again.",
+                where_it_belongs(rom_folder().as_deref())
+            ),
         ),
         SoftwareSetup::Ready => (
-            "MAME is ready for this system",
-            "MAME and the system ROM are in place. Starting these games from EmuWiz is not switched on yet; open the game in MAME for now.".into(),
+            "MAME cannot take this file as it is",
+            "MAME and what it needs for this system are in place. EmuWiz hands it a loose game file, or a ZIP that holds just that one file.".into(),
         ),
     }
 }
