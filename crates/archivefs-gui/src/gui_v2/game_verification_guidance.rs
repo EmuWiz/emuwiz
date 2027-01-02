@@ -443,6 +443,7 @@ fn load(
                 format_exclusion,
             );
             let found = unless_answered(found, answered.as_ref());
+            let found = about_the_disc(found, &game.archive.absolute_path);
             if found.reason == "Verified" && only_short_codes(game, database) {
                 return without_a_name(&game.platform, &catalogues);
             }
@@ -515,6 +516,19 @@ pub(super) fn unless_answered(found: Guidance, answered: Option<&AnsweredBefore>
     match answered {
         Some(answered) if could_repeat => nothing_new(answered),
         _ => found,
+    }
+}
+
+/// Of an `.rvz` file the disc inside was compared: "do not list this file" and
+/// "may not cover this kind of file" would both be wrong about it.
+fn about_the_disc(found: Guidance, path: &std::path::Path) -> Guidance {
+    let asked = found.checked.is_some() && found.reason == "No catalogue match";
+    if !(asked && archivefs_core::dat::rvz_disc::is_rvz(path)) {
+        return found;
+    }
+    Guidance {
+        explanation: "EmuWiz read the whole disc in this file: this disc is in none of the lists installed for its system. This does not prove that the disc is bad. EmuWiz checks it again by itself when a list is added or updated.".into(),
+        ..found
     }
 }
 
@@ -913,7 +927,7 @@ impl super::App {
                     _ if said => {}
                     // A reason with nothing to press (old location, no match).
                     Some(check) => {
-                        ui.add(eframe::egui::Label::new(card_sentence(check)).wrap());
+                        ui.add(eframe::egui::Label::new(no_match_or(check, game)).wrap());
                     }
                     // The reason is not known yet. If a running game is why,
                     // say so here, where the player is looking.
@@ -1044,6 +1058,16 @@ fn card_sentence(check: &archivefs_core::dat::game_check::GameCheck) -> String {
             "None of your catalogues covers this system yet.".into()
         }
         _ => check.sentence(),
+    }
+}
+
+/// [`card_sentence`], of an `.rvz` file about the disc inside it.
+fn no_match_or(check: &archivefs_core::dat::game_check::GameCheck, game: &Game) -> String {
+    match check.why {
+        archivefs_core::dat::game_check::CheckWhy::NoMatch => {
+            check.sentence_for(&game.archive.absolute_path)
+        }
+        _ => card_sentence(check),
     }
 }
 

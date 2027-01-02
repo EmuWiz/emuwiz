@@ -2633,6 +2633,7 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         || reason.starts_with(CATALOGUES_DISAGREE)
         || reason.starts_with(super::dim_contents::PARTLY)
         || reason.ends_with(LISTED_MORE_THAN_ONCE)
+        || reason.ends_with(super::rvz_disc::NOT_READ)
         || (reason.starts_with("Not settled by ")
             && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
 }
