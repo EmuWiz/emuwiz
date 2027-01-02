@@ -19,6 +19,8 @@ use std::sync::atomic::AtomicBool;
 #[derive(Debug)]
 pub struct UnpackedSaturnZip {
     zip: PathBuf,
+    /// The file itself: `zip`, or what it leads to when it is a link.
+    real: PathBuf,
     content: Content,
     cue: PathBuf,
     work: tempfile::TempDir,
@@ -28,17 +30,25 @@ impl UnpackedSaturnZip {
     /// Unpacks `zip` into a new working folder inside `work_parent`. It must hold exactly
     /// one CUE sheet. Every member is checked against the ZIP's own size and CRC-32 while it is written.
     pub fn unpack(zip: &Path, work_parent: &Path, cancel: &AtomicBool) -> io::Result<Self> {
-        let parent = zip
+        let real = if crate::scan_links::runs_through_link(zip) {
+            crate::scan_links::linked_game_binding(zip)
+                .map_err(|why| refuse(&why))?
+                .target
+        } else {
+            zip.to_owned()
+        };
+        let parent = real
             .parent()
-            .ok_or_else(|| refuse("the ZIP has no folder"))?;
-        let content = file_content(zip, MAX_SOURCE_BYTES).map_err(|error| {
+            .ok_or_else(|| refuse("the ZIP has no folder"))?
+            .to_owned();
+        let content = file_content(&real, MAX_SOURCE_BYTES).map_err(|error| {
             if error.raw_os_error().is_some() {
                 refuse(UNREADABLE)
             } else {
                 error
             }
         })?;
-        let explain = |error| explain(error, zip, content.size);
+        let explain = |error| explain(error, &real, content.size);
         let limits = ArchiveLimits {
             max_member_logical_bytes: MAX_COMPONENT_BYTES,
             max_archive_logical_bytes: MAX_SOURCE_BYTES,
@@ -47,7 +57,7 @@ impl UnpackedSaturnZip {
             max_compression_ratio: 1100,
             ..ArchiveLimits::default()
         };
-        let listed = preflight_zip(&mut File::open(zip)?, content.size, &limits, cancel)
+        let listed = preflight_zip(&mut File::open(&real)?, content.size, &limits, cancel)
             .map_err(|error| explain(ZipExtractError::Preflight(error)))?;
         let unpacked = listed.entries.iter().fold(0u64, |total, entry| {
             total.saturating_add(entry.logical_size)
@@ -56,8 +66,8 @@ impl UnpackedSaturnZip {
         require_free_space(work_parent, unpacked.saturating_mul(2))?;
         let work = staging_in(work_parent)?;
         let members = extract_zip_members_to(
-            zip,
-            &TrustedRoots::from_paths([parent.to_owned()]),
+            &real,
+            &TrustedRoots::from_paths([parent]),
             &limits,
             cancel,
             work.path(),
@@ -73,6 +83,7 @@ impl UnpackedSaturnZip {
         let cue = work.path().join(cue);
         let unpacked = Self {
             zip: zip.to_owned(),
+            real,
             content,
             cue,
             work,
@@ -94,8 +105,8 @@ impl UnpackedSaturnZip {
 
     /// The ZIP still holds the bytes that were unpacked.
     pub(crate) fn require_unchanged(&self) -> io::Result<()> {
-        if fs::symlink_metadata(&self.zip)?.len() != self.content.size
-            || file_content(&self.zip, MAX_SOURCE_BYTES)? != self.content
+        if fs::symlink_metadata(&self.real)?.len() != self.content.size
+            || file_content(&self.real, MAX_SOURCE_BYTES)? != self.content
         {
             return Err(refuse("the ZIP changed while it was being read"));
         }
@@ -163,6 +174,20 @@ mod tests {
         assert!(!work.exists());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_linked_zip_is_unpacked_from_the_file_it_leads_to() {
+        let temp = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let (real, link) = (elsewhere.path().join("g.zip"), temp.path().join("Game.zip"));
+        zip(&real, &[("game.cue", b"cue"), ("game.bin", b"data")]);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let unpacked = UnpackedSaturnZip::unpack(&link, temp.path(), &GO).unwrap();
+        assert_eq!(unpacked.zip(), link, "the library's own name stays");
+        assert_eq!(fs::read(unpacked.cue()).unwrap(), b"cue");
+        zip(&real, &[("game.cue", b"cue"), ("game.bin", b"other")]);
+        assert!(unpacked.require_unchanged().is_err());
     }
 
     #[test]

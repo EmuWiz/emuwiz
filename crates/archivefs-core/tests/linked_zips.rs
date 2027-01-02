@@ -139,9 +139,11 @@ fn a_marked_game_that_is_a_link_loses_its_mark_without_a_scan() {
 #[test]
 fn a_link_into_a_refused_place_is_not_read_and_nothing_is_said_about_the_file() {
     let mut library = Library::new();
-    let hidden = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".made-up-keys");
-    std::fs::create_dir_all(&hidden).unwrap();
-    let private = library.linked("Private.zip", &hidden.join("p.zip"), &zip_bytes());
+    let hidden = tempfile::Builder::new()
+        .prefix(".made-up-keys-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let private = library.linked("Private.zip", &hidden.path().join("p.zip"), &zip_bytes());
     library.scan();
     assert!(
         !library.marked(&private),
