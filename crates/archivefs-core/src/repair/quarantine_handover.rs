@@ -371,15 +371,19 @@ fn unfinished(journal_dir: &Path) -> Vec<RenameTransaction> {
 }
 
 /// Finishes every handover that was cut short, from the receipts as they are.
-pub fn catch_up(journal_dir: &Path) {
+/// Returns how many copies changed hands.
+pub fn catch_up(journal_dir: &Path) -> usize {
+    let mut changed = 0;
     for transaction in unfinished(journal_dir) {
-        if let Err(why) = settle(journal_dir, &transaction) {
-            log::warn!(
+        match settle(journal_dir, &transaction) {
+            Ok(copies) => changed += copies,
+            Err(why) => log::warn!(
                 "quarantine handover of {} is not finished: {why}",
                 transaction.transaction_id
-            );
+            ),
         }
     }
+    changed
 }
 
 /// Library record of each copy in quarantine, to the record it is shown as

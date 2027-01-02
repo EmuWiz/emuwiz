@@ -256,7 +256,7 @@ fn a_handover_cut_short_is_finished_at_the_next_start() {
         unsettled(&bench.journals()),
         [receipt.transaction_id.clone()]
     );
-    catch_up(&bench.journals());
+    assert_eq!(catch_up(&bench.journals()), 1);
     assert_eq!(bench.games_in("Favourites"), [a]);
     assert!(unsettled(&bench.journals()).is_empty());
 
