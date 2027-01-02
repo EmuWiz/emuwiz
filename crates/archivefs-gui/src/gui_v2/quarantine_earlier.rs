@@ -200,7 +200,7 @@ fn show(
                 .show_rows(ui, height, found.len(), |ui, rows| {
                     for one in &found[rows] {
                         let copy = (one.receipt.clone(), one.was_at.clone());
-                        ui.push_id(&copy, |ui| {
+                        ui.push_id((&one.receipt, &one.was_at), |ui| {
                             ui.horizontal(|ui| {
                                 if let Some(back) = row(ui, one, copy, ticked, heirs, plays, busy) {
                                     work = Some(Work::TakeBack(vec![back]));
