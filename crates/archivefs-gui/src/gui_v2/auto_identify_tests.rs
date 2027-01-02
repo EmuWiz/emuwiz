@@ -2129,3 +2129,51 @@ fn a_game_started_during_a_pass_stops_it_and_it_carries_on_after_the_game() {
         "no click needed"
     );
 }
+
+/// Owner, 2027-01-02: "Activity reports accurately distinguish" what was
+/// examined and what was not. A run that could not go on gives its own
+/// reason, never "other library work", and games without an answer are
+/// counted with theirs.
+#[test]
+fn a_run_that_could_not_go_on_says_why_and_counts_the_games_without_an_answer() {
+    use archivefs_core::dat::reaudit::{ReauditNote, ReauditReport};
+    let mut state = State::default();
+    let now = Instant::now();
+    state.tick(now, ready());
+    let notes = (0..6)
+        .map(|id| ReauditNote {
+            archive_id: id,
+            source_id: "set".into(),
+            path: format!("/home/user/games/{id}").into(),
+            reason: archivefs_core::dat::library_verification::GAME_IS_A_FOLDER.into(),
+        })
+        .collect();
+    state.start_with(move |_, _, _| {
+        Ok(AutoPassReport {
+            first_match: Some(ReauditReport {
+                not_checked: notes,
+                ..Default::default()
+            }),
+            held: Some(AutoPassHeld::Failed(
+                "the drive your library is on is full".into(),
+            )),
+            ..Default::default()
+        })
+    });
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    let line = state.status_line();
+    assert!(
+        line.contains("because the drive your library is on is full"),
+        "{line}"
+    );
+    state.problem = None;
+    state.up_to_date = true;
+    let line = state.status_line();
+    assert!(
+        line.contains("6 could not be compared (This game is a folder"),
+        "{line}"
+    );
+}

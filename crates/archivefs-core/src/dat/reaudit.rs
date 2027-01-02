@@ -33,7 +33,7 @@ use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
 use super::sources::audit_targets::{RemoteCount, remote_cost};
 use crate::Database;
-use crate::database::SavedDatEvidenceStatus;
+use crate::database::{SavedDatEvidenceRow, SavedDatEvidenceStatus};
 use crate::safe_read::TrustedRoots;
 
 mod answered;
@@ -458,7 +458,7 @@ fn plan_reaudit_of(
         .map_err(|e| e.to_string());
     // Being asked to stop is the answer, whatever the reader made of it.
     unless_stopped(stop)?;
-    plan_from_rows(rows?, catalogues, include_remote, stop)
+    plan_from_rows(rows?, catalogues, include_remote, false, stop)
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -471,14 +471,16 @@ pub fn plan_reaudit_for_game(
     let rows = db
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .map_err(|e| e.to_string())?;
-    plan_from_rows(rows, catalogues, true, None)
+    plan_from_rows(rows, catalogues, true, false, None)
 }
 
-/// [`plan_reaudit_for_game`] for several library games, read once.
+/// [`plan_reaudit_for_game`] for several library games, read once. With
+/// `read_again` also the results that are current.
 pub fn plan_reaudit_for_games(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     archive_ids: &BTreeSet<i64>,
+    read_again: bool,
 ) -> Result<ReauditPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
@@ -488,13 +490,14 @@ pub fn plan_reaudit_for_games(
                 .map_err(|e| e.to_string())?,
         );
     }
-    plan_from_rows(rows, catalogues, true, None)
+    plan_from_rows(rows, catalogues, true, read_again, None)
 }
 
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     include_remote: bool,
+    read_again: bool,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ReauditPlan, String> {
     let mut plan = ReauditPlan {
@@ -507,6 +510,7 @@ fn plan_from_rows(
         use SavedDatEvidenceStatus as S;
         let catalogue = catalogues.get(&row.dat_source_id);
         let block = match row.status {
+            S::Current if read_again => None,
             S::Current => {
                 plan.current += 1;
                 continue;
@@ -636,6 +640,9 @@ pub struct FirstMatchScope<'a> {
     /// are). Unlike `game`, a game already listed in no catalogue of the
     /// current set, unchanged since, is not read again.
     pub games: Option<&'a BTreeSet<i64>>,
+    /// Of these games, also the ones already listed in no catalogue: the
+    /// person asked for their files to be read again.
+    pub read_again: bool,
     /// Plan games on network and archive-mounted storage too: only for a
     /// person who then confirms [`ReauditPlan::remote_included`].
     pub include_remote: bool,
@@ -709,6 +716,11 @@ pub struct FirstMatchPlan {
     /// ([`super::saved_checksum`]). They are looked up first
     /// ([`Self::saved_checksums_first`]).
     pub checksum_saved: BTreeSet<i64>,
+    /// Planned games with an earlier answer from the lists of their own
+    /// system, whatever those lists held then. The same games the collection
+    /// counts call "checked before, to be checked again"; a game only another
+    /// system's list was asked about is not one of them.
+    pub asked_before: BTreeSet<i64>,
     /// Planned games whose only saved results are from other catalogues
     /// (another system's, or one since removed). Those rows are kept as they
     /// are; the game is matched against its own system's catalogue.
@@ -763,6 +775,10 @@ impl FirstMatchPlan {
     /// gets its answer at once, for the cost of a look. Nothing has to ask for
     /// it: a changed set of lists makes the earlier answers lapse, and the
     /// next plan has those games again.
+    ///
+    /// The others follow with the games never checked ahead of those that
+    /// were: a game that has to be read a second time never keeps one waiting
+    /// that has no answer at all.
     pub fn saved_checksums_first(&mut self) {
         let mut rest = ReauditPlan {
             groups: std::mem::take(&mut self.plan.groups),
@@ -770,7 +786,44 @@ impl FirstMatchPlan {
         };
         let saved = &self.checksum_saved;
         rest.last(|_, id| !saved.contains(&id));
+        rest.last(|_, id| self.read_a_second_time(id));
         self.plan.groups = rest.groups;
+    }
+
+    /// Whether the planned game was checked before and has to be read again.
+    fn read_a_second_time(&self, id: i64) -> bool {
+        !self.checksum_saved.contains(&id)
+            && (self.asked_before.contains(&id)
+                || self.checked_before_catalogues_changed.contains(&id)
+                || self.retry.contains(&id))
+    }
+
+    /// The games of the plan that go before saved results to check again
+    /// (answered without a read, or never checked), and those that go after.
+    /// Both in the order they have here.
+    pub(super) fn around_rechecks(&self) -> (ReauditPlan, ReauditPlan) {
+        let (mut before, mut after) = (ReauditPlan::default(), ReauditPlan::default());
+        for group in &self.plan.groups {
+            let (late, soon): (Vec<_>, Vec<_>) = group.items.iter().cloned().partition(|item| {
+                item.status.is_some() || self.read_a_second_time(item.archive_id)
+            });
+            for (plan, items) in [(&mut before, soon), (&mut after, late)] {
+                if !items.is_empty() {
+                    plan.groups.push(ReauditGroup {
+                        items,
+                        ..group.clone()
+                    });
+                }
+            }
+        }
+        (before, after)
+    }
+
+    /// How many games go before them.
+    pub(super) fn games_before_rechecks(&self) -> usize {
+        (self.plan.groups.iter().flat_map(|group| &group.items))
+            .filter(|item| item.status.is_none() && !self.read_a_second_time(item.archive_id))
+            .count()
     }
 
     /// Puts the games that are verified by an older revision behind all others.
@@ -1184,6 +1237,7 @@ pub fn plan_first_matching_in(
         // nothing about the game, its system or the set has changed since.
         if !pool.is_empty()
             && scope.game.is_none()
+            && !scope.read_again
             && not_listed.get(&archive.id).is_some_and(|record| {
                 record.holds(
                     &archive.absolute_path,
@@ -1236,21 +1290,34 @@ pub fn plan_first_matching_in(
         } else if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        // Only a check against several lists looks a saved checksum up. What is
-        // compared of a CHD or an RVZ is the disc inside, not the file, so the
-        // file's own checksum does not answer for them.
-        let disc_inside = archive.absolute_path.extension().is_some_and(|ext| {
-            ["chd", "rvz"]
-                .iter()
-                .any(|packed| ext.eq_ignore_ascii_case(packed))
-        });
-        if !pool.is_empty() && !disc_inside {
+        // A game that stands by an older revision goes last whatever is saved
+        // for it: after an update of many lists that is most of the library,
+        // so nothing is asked for those.
+        if !stands
+            && saved_here.is_some()
+            && db
+                .saved_dat_evidence_status_for(catalogues, archive.id)
+                .is_ok_and(|rows| rows.iter().any(answered_for_its_system))
+        {
+            first.asked_before.insert(archive.id);
+        }
+        // Only a check against several lists looks a saved checksum up, and it
+        // is the file's own: for a file compared by what is inside it, or in
+        // another form, it answers nothing and the game has to be read. A ZIP
+        // that was in no list is asked through its directory; the few the new
+        // lists could have are read after all, so a large one waits its turn.
+        let by_checksum =
+            super::carried_answers::own_checksum_answers(platform, &archive.absolute_path);
+        let zip = is_zip(&archive.absolute_path);
+        let small = size_bytes.is_some_and(|size| size <= SMALL_ZIP);
+        if !stands && !pool.is_empty() && by_checksum && (!zip || small) {
             let usable = |saved: &PersistedLibraryDatIdentity| {
                 super::saved_checksum::reason_to_read(&archive.absolute_path, saved).is_none()
             };
             let in_no_list = not_listed.get(&archive.id);
             if in_no_list.is_some_and(|record| usable(&record.facts))
-                || (saved_here.is_some()
+                || (!zip
+                    && saved_here.is_some()
                     && db
                         .library_dat_identities_for_item(archive.id)
                         .is_ok_and(|saved| saved.iter().any(usable)))
@@ -1379,6 +1446,21 @@ impl PlanTimes {
             s(self.storage),
             s(rest)
         )
+    }
+}
+
+/// A ZIP up to this size is read in about a second.
+const SMALL_ZIP: u64 = 64 * 1024 * 1024;
+
+/// Whether a saved result is an answer, or what is left of one, from a list
+/// of the game's own system: what the collection counts call checked before.
+fn answered_for_its_system(row: &SavedDatEvidenceRow) -> bool {
+    use SavedDatEvidenceStatus as S;
+    match row.status {
+        S::Current | S::CatalogueUnavailable => row.about_its_system,
+        S::MissingProof | S::FileChanged | S::ContentUnconfirmed | S::CatalogueChanged => true,
+        S::OlderRevision | S::OlderRevisionUnconfirmed => true,
+        S::DoesNotApply | S::FileUnavailable => false,
     }
 }
 
@@ -2424,8 +2506,9 @@ impl ReauditCatalogues {
     }
 }
 
-/// How much one set may hold. A set is the unit of work that is lost when a
-/// run stops, and the unit that one changed file can send back for a retry.
+/// The most one set may hold. A set is saved as a whole, and is the unit one
+/// changed file can send back for a retry. Sets are usually smaller: see
+/// [`Pace`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReauditLimits {
     pub max_games_per_set: usize,
@@ -2499,6 +2582,24 @@ pub struct ReauditReport {
 }
 
 impl ReauditReport {
+    /// Adds what a later run of the same pass did.
+    pub(super) fn add(&mut self, later: Self) {
+        self.planned += later.planned;
+        self.verified += later.verified;
+        self.no_match += later.no_match;
+        self.ambiguous += later.ambiguous;
+        self.saved += later.saved;
+        self.sets_saved += later.sets_saved;
+        self.not_checked.extend(later.not_checked);
+        self.contradictions.extend(later.contradictions);
+        self.not_reached += later.not_reached;
+        self.finished.extend(later.finished);
+        self.saved_games.extend(later.saved_games);
+        self.stopped = later.stopped.or(self.stopped.take());
+        self.disc_order = later.disc_order.or(self.disc_order.take());
+        self.warnings.extend(later.warnings);
+    }
+
     /// The counts after this run of `plan` (the plan that was run).
     pub fn tally(&self, plan: &ReauditPlan) -> ReauditTally {
         let planned = plan.tally();
@@ -2571,6 +2672,15 @@ struct YieldState {
     foreground_waiting: usize,
 }
 static YIELD: std::sync::Mutex<Option<HashMap<PathBuf, YieldState>>> = std::sync::Mutex::new(None);
+/// The system each running check is reading now, by its run-lock path.
+static READING: std::sync::Mutex<BTreeMap<PathBuf, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn reading_now() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, String>> {
+    READING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 /// How long a run someone asked for waits for a background run to stop.
 const FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -2588,8 +2698,8 @@ fn with_yield<T>(lock_path: &Path, f: impl FnOnce(&mut YieldState) -> T) -> T {
 }
 
 /// Whether a run someone asked for is waiting for this library's background
-/// run: that run should stop at once (its current set is given up, so
-/// nothing of it is saved) and try again later.
+/// run: that run should finish the small set it is on, save it and try again
+/// later.
 pub fn background_yield_requested(database_path: &Path) -> bool {
     RunLock::lock_path(database_path)
         .is_ok_and(|path| with_yield(&path, |state| state.foreground_waiting > 0))
@@ -2597,6 +2707,7 @@ pub fn background_yield_requested(database_path: &Path) -> bool {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
+        reading_now().remove(&self.path);
         if self.background {
             with_yield(&self.path, |state| state.background_holding = false);
         }
@@ -2657,9 +2768,13 @@ impl RunLock {
             .map_err(|e| format!("Could not open the re-check lock {}: {e}", path.display()))?;
         // SAFETY: `file` is an open descriptor owned by this function.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(
-                "Another re-check of this library is already running. Nothing was checked.".into(),
-            );
+            return Err(match reading_now().get(&path) {
+                Some(system) => format!(
+                    "Not started: {} is being checked now. Press Check again when it has finished.",
+                    crate::platform::display_name_for(system)
+                ),
+                None => "Not started: another check of this library is running. Press Check again when it has finished.".into(),
+            });
         }
         if background {
             with_yield(&path, |state| state.background_holding = true);
@@ -2672,25 +2787,173 @@ impl RunLock {
     }
 }
 
-fn sets(items: &[ReauditItem], limits: ReauditLimits) -> Vec<&[ReauditItem]> {
+/// How many of `items` the next set takes: at least one, whatever its size.
+fn next_set(items: &[ReauditItem], limits: ReauditLimits) -> usize {
     let max_games = limits.max_games_per_set.max(1);
-    let mut out = Vec::new();
-    let (mut start, mut bytes) = (0usize, 0u64);
+    let mut bytes = 0u64;
     for (index, item) in items.iter().enumerate() {
         let size = item.size_bytes.unwrap_or(0);
-        if index > start
-            && (index - start >= max_games || bytes.saturating_add(size) > limits.max_bytes_per_set)
+        if index > 0
+            && (index >= max_games || bytes.saturating_add(size) > limits.max_bytes_per_set)
         {
-            out.push(&items[start..index]);
-            start = index;
-            bytes = 0;
+            return index;
         }
         bytes = bytes.saturating_add(size);
     }
-    if start < items.len() {
-        out.push(&items[start..]);
+    items.len()
+}
+
+/// How long one set should take. Its results are saved together, so this is
+/// also about the most finished work a killed EmuWiz can lose.
+const SET_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How much the next set takes: small to begin with, more while sets are
+/// quick (many small games must not pay for a save each), less when they are
+/// slow (large games, a slow drive). Never more than the run's own limits.
+struct Pace {
+    games: usize,
+    bytes: u64,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            games: 25,
+            bytes: 64 * 1024 * 1024,
+        }
     }
-    out
+
+    fn limits(&self, most: ReauditLimits) -> ReauditLimits {
+        ReauditLimits {
+            max_games_per_set: self.games.min(most.max_games_per_set),
+            max_bytes_per_set: self.bytes.min(most.max_bytes_per_set),
+        }
+    }
+
+    /// From one set: how long it took, how much of that went to preparing its
+    /// catalogues, and how much of that the next set costs again (catalogues
+    /// too large to keep). Preparing says nothing about the games, so it
+    /// never makes a set smaller; what it costs again is shared by enough
+    /// games to stay a small part of the whole. Such a set may take longer
+    /// than [`FINISH_SET_WITHIN`], and a stop can then still lose it.
+    fn learn(
+        &mut self,
+        took: std::time::Duration,
+        (preparing, again): (std::time::Duration, std::time::Duration),
+    ) {
+        let games = took.saturating_sub(preparing);
+        let aim = SET_TIME.max(again * 4);
+        // Straight towards the aim: every set also has costs of its own, so
+        // one that stays well below it makes the whole check longer.
+        let change = (aim.as_secs_f64() / games.as_secs_f64().max(0.001)).clamp(0.5, 2.0);
+        self.games = ((self.games as f64 * change) as usize).clamp(1, 1_000);
+        self.bytes =
+            ((self.bytes as f64 * change) as u64).clamp(8 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
+    }
+}
+
+/// How long a stopped or closing run may go on with the set it is reading, so
+/// that the games already read in it are saved and not lost. A set normally
+/// ends within [`SET_TIME`]; only a file that takes longer is given up.
+pub const FINISH_SET_WITHIN: std::time::Duration = std::time::Duration::from_secs(7);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests of giving a set up half way set this to zero.
+    pub(crate) static FINISH_SET_FOR_TEST: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(FINISH_SET_WITHIN) };
+}
+
+#[cfg(test)]
+fn finish_set_within() -> std::time::Duration {
+    FINISH_SET_FOR_TEST.get()
+}
+
+#[cfg(not(test))]
+fn finish_set_within() -> std::time::Duration {
+    FINISH_SET_WITHIN
+}
+
+static CLOSING: AtomicBool = AtomicBool::new(false);
+static SETS_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// EmuWiz is closing: every running check finishes and saves the set it is
+/// on, and starts no other. Asking is all this does (see [`set_open`]).
+pub fn finish_for_closing() {
+    CLOSING.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`finish_for_closing`] was asked for.
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::SeqCst)
+}
+
+/// Whether a check still has a set open whose results are not saved yet. A
+/// closing EmuWiz waits for it, for a bounded time.
+pub fn set_open() -> bool {
+    SETS_OPEN.load(Ordering::SeqCst) > 0
+}
+
+/// A set being read and saved.
+struct OpenSet;
+
+impl OpenSet {
+    fn begin() -> Self {
+        SETS_OPEN.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for OpenSet {
+    fn drop(&mut self) {
+        SETS_OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn asked_to_stop(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || CLOSING.load(Ordering::SeqCst)
+}
+
+/// Runs one set with a stop flag of its own: raised [`FINISH_SET_WITHIN`]
+/// after the run was asked to stop, unless the set has ended by then.
+fn finishing_the_set<T>(
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ReauditProgress),
+    set: impl FnOnce(&AtomicBool, &dyn Fn(ReauditProgress)) -> T,
+) -> (T, bool) {
+    let give_up = AtomicBool::new(false);
+    let ended = AtomicBool::new(false);
+    let within = finish_set_within();
+    /// Ends the watcher also when the set panics.
+    struct Ended<'a>(&'a AtomicBool);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let result = std::thread::scope(|scope| {
+        let _ended = Ended(&ended);
+        scope.spawn(|| {
+            let mut asked: Option<std::time::Instant> = None;
+            while !ended.load(Ordering::SeqCst) {
+                if asked_to_stop(cancel) {
+                    let asked = asked.get_or_insert_with(std::time::Instant::now);
+                    if asked.elapsed() >= within {
+                        give_up.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        set(&give_up, &|event| {
+            progress(event);
+            if within.is_zero() && asked_to_stop(cancel) {
+                give_up.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    (result, give_up.load(Ordering::SeqCst))
 }
 
 /// The rows on network or archive-mounted storage the plan was confirmed
@@ -2706,33 +2969,45 @@ fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
 }
 
 /// What the sets of one run share, so that a small set costs only its own
-/// games: the places of the library (read once), and each catalogue read,
+/// games: the places of the library (read and sorted once), and each catalogue read,
 /// parsed and frozen once. A set is still checked and saved on its own; a
 /// catalogue or library that changed meanwhile is refused by the checks every
 /// set already makes (its saved rows, the catalogue's digest), and the next
 /// attempt then starts afresh.
-#[derive(Default)]
 struct RunReuse {
-    library: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::PersistedArchive>>>>,
+    /// The person asked for the files to be read: no checksum saved earlier
+    /// stands in for a read, neither when matching nor when saving.
+    read_again: bool,
+    library: std::cell::RefCell<Option<std::rc::Rc<LibraryView>>>,
     catalogues:
         std::cell::RefCell<HashMap<String, std::rc::Rc<(ResolvedCatalogue, FrozenCatalogue)>>>,
+    /// Each catalogue's index, prepared once for all sets that use it.
+    prepared: super::sources::audit_run::KeepingCatalogues,
+}
+
+impl Default for RunReuse {
+    fn default() -> Self {
+        Self {
+            read_again: false,
+            library: Default::default(),
+            catalogues: Default::default(),
+            prepared: super::sources::audit_run::KeepingCatalogues::begin(),
+        }
+    }
 }
 
 impl RunReuse {
-    fn library(
-        &self,
-        database_path: &Path,
-    ) -> Result<std::rc::Rc<Vec<crate::PersistedArchive>>, String> {
+    fn library(&self, database_path: &Path) -> Result<std::rc::Rc<LibraryView>, String> {
         if let Some(kept) = self.library.borrow().as_ref() {
             return Ok(kept.clone());
         }
         let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
-        let rows = std::rc::Rc::new(
+        let view = std::rc::Rc::new(LibraryView::new(
             db.load_archives_without_reports()
                 .map_err(|e| e.to_string())?,
-        );
-        *self.library.borrow_mut() = Some(rows.clone());
-        Ok(rows)
+        ));
+        *self.library.borrow_mut() = Some(view.clone());
+        Ok(view)
     }
 
     fn catalogue(
@@ -2755,12 +3030,14 @@ impl RunReuse {
     /// A failed set or a new group: nothing kept is carried over.
     fn forget_all(&self) {
         self.catalogues.borrow_mut().clear();
+        self.prepared.forget();
         *self.library.borrow_mut() = None;
     }
 
     /// After a failed attempt: nothing kept is trusted for the next one.
     fn forget(&self, source_id: &str) {
         self.catalogues.borrow_mut().remove(source_id);
+        self.prepared.forget();
         // A set that failed may have failed because the library changed.
         *self.library.borrow_mut() = None;
     }
@@ -2837,8 +3114,7 @@ fn run_set(
             .catalogue(&group.source_id, resolve)
             .inspect_err(|_| catalogue_unusable = true)
             .and_then(|catalogue| {
-                let places = reuse.library(database_path)?;
-                let view = LibraryView::new(&places);
+                let view = reuse.library(database_path)?;
                 preview_rows_verification_frozen(
                     &catalogue.0,
                     &catalogue.1,
@@ -3175,10 +3451,12 @@ pub enum PriorAttempt {
 /// reason is retried (at most daily), never given up on.
 pub(super) fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
-        EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+        EXACT_NOT_WHOLE, GAME_IS_A_FOLDER, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT,
+        NOT_IN_CATALOGUE_FORMATS,
     };
     [
         EXACT_NOT_WHOLE,
+        GAME_IS_A_FOLDER,
         NOT_IN_CATALOGUE_FORMATS,
         MEMBERS_WITHOUT_RESULT,
         NO_DEFINITIVE_RESULT,
@@ -3195,6 +3473,51 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         || (reason.starts_with("Not settled by ")
             && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
 }
+
+/// Whether the folder of `path` is there with something in it. Not so when its
+/// drive was disconnected, also where the empty mount folder stays behind.
+pub(super) fn its_folder_is_there(path: &Path) -> bool {
+    path.parent()
+        .and_then(|folder| std::fs::read_dir(folder).ok())
+        .is_some_and(|mut entries| entries.next().is_some())
+}
+
+/// Why nothing at all can be saved now, if so: the library cannot be written,
+/// or its drive is full. This is what ends a run; whatever concerns only the
+/// games of one block does not.
+fn library_takes_nothing(database_path: &Path) -> Option<String> {
+    const ROOM: u64 = 32 * 1024 * 1024;
+    if crate::conversion_queue::available_space(database_path).is_some_and(|free| free < ROOM) {
+        return Some("the drive your library is on is full".into());
+    }
+    let written = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|db| {
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+    });
+    written
+        .err()
+        .map(|why| format!("your library cannot be written now ({why})"))
+}
+
+/// Whether a block failed for something that has passed by the next try (the
+/// library or the lists were being changed): its games stay planned, and no
+/// note keeps them waiting.
+fn passes_by_itself(reason: &str) -> bool {
+    ["database is locked", "changed", "Preview again"]
+        .iter()
+        .any(|sign| reason.contains(sign))
+}
+
+/// The checksums of loose files read for the set being checked.
+const LOOSE_HASHES: &str = "loose-hashes.json";
+
+/// This many games failing one after another are not about the games. The run
+/// ends and says why; the next one begins with the games after them.
+const FAILED_IN_A_ROW: usize = 200;
 
 /// Whether the file at `path` changed (written, replaced, moved in) after
 /// `attempted_at` (`YYYY-MM-DDTHH:MM:SSZ`, which sorts as time). Metadata
@@ -4019,7 +4342,10 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         .enumerate()
         .find(|(_, s)| matches!(s, Seen::Unsettled(_)))
     {
-        if why == super::library_verification::REMOTE_NOT_READ {
+        // What no list has a part in is said without naming one.
+        if why == super::library_verification::REMOTE_NOT_READ
+            || why == super::library_verification::GAME_IS_A_FOLDER
+        {
             return Settled::Unsettled(why.clone());
         }
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
@@ -4433,11 +4759,12 @@ fn screen_pool(
     // The places only: the saved identity reports are most of what a large
     // library holds, and a preview never reads them.
     // (Read once for the run: see [`RunReuse`].)
-    let places = reuse.library(database_path).map_err(set_failure)?;
-    // The size-of-the-library work of a preview, done once for the set's
-    // catalogues instead of once for each.
-    let library = super::library_verification::LibraryView::new(&places);
-    reuse_saved_hashes(&db, rows, hash_cache);
+    // The size-of-the-library work of a preview is in it, done once for the
+    // run instead of once for each catalogue of each set.
+    let library = reuse.library(database_path).map_err(set_failure)?;
+    if !reuse.read_again {
+        reuse_saved_hashes(&db, rows, hash_cache);
+    }
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
         seen: rows.keys().map(|id| (*id, Vec::new())).collect(),
@@ -4624,6 +4951,17 @@ fn run_pool_set(
             outcome.failure = Some("Cancelled. No verification results saved.".into());
             return outcome;
         }
+        // What a note about a block that fails is valid for.
+        let planned = group.pool.iter();
+        outcome.catalogue_sha256 = Some(
+            crate::database::CatalogueSet::new(
+                &group.platform,
+                planned
+                    .map(|c| (c.source_id.clone(), c.sha256.clone()))
+                    .collect(),
+            )
+            .sha256(),
+        );
         match screen_pool(
             database_path,
             group,
@@ -4792,12 +5130,9 @@ fn run_pool_set(
     // catalogue saved (measured: that was 2.9 GB of reads for 100 games).
     // Each save still checks the library against this view inside its own
     // write transaction, so a change since then refuses that save.
-    let save_places = (!to_save.is_empty())
+    let save_view = (!to_save.is_empty())
         .then(|| reuse.library(database_path).ok())
         .flatten();
-    let save_view = save_places
-        .as_ref()
-        .map(|places| super::library_verification::LibraryView::new(places));
     for (index, chosen) in &to_save {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -4839,19 +5174,18 @@ fn run_pool_set(
                         catalogue.display_name
                     ));
                 }
+                let audit = |p| progress(ReauditProgress::Audit(p));
+                let as_screened = |path: &Path, read: &PersistedLibraryDatIdentity| {
+                    expected
+                        .get(path)
+                        .is_some_and(|screened| same_result(read, screened))
+                };
+                if reuse.read_again {
+                    return preview.execute_expecting(trusted, cancel, &audit, &as_screened);
+                }
                 // Read again only where a saved checksum cannot stand in
                 // for it ([`super::saved_checksum`]).
-                preview.execute_expecting_reusing(
-                    trusted,
-                    cancel,
-                    &|p| progress(ReauditProgress::Audit(p)),
-                    &|path, read| {
-                        expected
-                            .get(path)
-                            .is_some_and(|screened| same_result(read, screened))
-                    },
-                    hash_cache,
-                )
+                preview.execute_expecting_reusing(trusted, cancel, &audit, &as_screened, hash_cache)
             });
         match saved {
             Ok(result) => {
@@ -4974,6 +5308,32 @@ pub fn run_reaudit(
         cancel,
         limits,
         progress,
+        false,
+        lock,
+    )
+}
+
+/// [`run_reaudit`] for a person who asked for the files to be read again: no
+/// checksum saved earlier is used, and every result saved is a fresh one.
+pub fn run_reaudit_reading_again(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+) -> Result<ReauditReport, String> {
+    let lock = RunLock::acquire_as(database_path, false)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        true,
         lock,
     )
 }
@@ -5000,6 +5360,7 @@ pub fn run_reaudit_in_background(
         cancel,
         limits,
         progress,
+        false,
         lock,
     )
 }
@@ -5025,7 +5386,8 @@ fn run_locked(
     cancel: &AtomicBool,
     limits: ReauditLimits,
     progress: &dyn Fn(ReauditProgress),
-    _lock: RunLock,
+    read_again: bool,
+    lock: RunLock,
 ) -> Result<ReauditReport, String> {
     let planned = plan.games();
     let mut report = ReauditReport {
@@ -5034,7 +5396,12 @@ fn run_locked(
     };
     let mut done = 0usize;
     let earlier = earlier_timeouts(database_path);
-    let reuse = RunReuse::default();
+    let reuse = RunReuse {
+        read_again,
+        ..Default::default()
+    };
+    // Discs are read afresh as well, each once for the whole run.
+    let _afresh = read_again.then(super::chd_track_audit::ReadingAfresh::begin);
     // Loose-file hashes shared by the catalogues of one set; private to this
     // run and removed with it.
     let hash_cache = if plan.groups.iter().any(|g| !g.pool.is_empty()) {
@@ -5042,6 +5409,8 @@ fn run_locked(
     } else {
         None
     };
+    let mut pace = Pace::new();
+    let mut failed_in_a_row = 0;
     'groups: for group in &plan.groups {
         // The catalogues of one system are what its sets share; those of the
         // last system are not held while the next one is read.
@@ -5084,16 +5453,35 @@ fn run_locked(
                 .collect(),
             ..group.clone()
         };
-        for set in sets(&group.items, group_limits) {
-            if cancel.load(Ordering::Relaxed) {
+        let mut rest = group.items.as_slice();
+        let mut underway = super::unfinished_check::Underway::new(database_path, &group.platform);
+        // Games at the front of `rest` that are checked singly, because
+        // together they failed.
+        let mut one_by_one = 0;
+        while !rest.is_empty() {
+            // Counted as open before the last look: a closing EmuWiz either
+            // stops this set here or waits for it.
+            let _open = OpenSet::begin();
+            if asked_to_stop(cancel) {
                 report.stopped = Some(ReauditStop::Cancelled);
                 break 'groups;
             }
+            let from_here = rest;
+            let size = if one_by_one > 0 {
+                one_by_one -= 1;
+                1
+            } else {
+                next_set(rest, pace.limits(group_limits))
+            };
+            let (set, after) = rest.split_at(size);
+            rest = after;
+            let began = std::time::Instant::now();
             crate::phase_log::mark(&format!(
                 "set before this one ({}: {} games next)",
                 group.platform,
                 set.len()
             ));
+            reading_now().insert(lock.path.clone(), group.platform.clone());
             progress(ReauditProgress::SetStarted {
                 source_id: group.source_id.clone(),
                 platform: group.platform.clone(),
@@ -5101,31 +5489,39 @@ fn run_locked(
                 done,
                 planned,
             });
-            let outcome = match &hash_cache {
-                Some(cache) if !group.pool.is_empty() => run_pool_set(
-                    database_path,
-                    group,
-                    set,
-                    resolve,
-                    trusted,
-                    cancel,
-                    progress,
-                    &cache.path().join("loose-hashes.json"),
-                    &earlier,
-                    &reuse,
-                ),
-                _ => run_set(
-                    database_path,
-                    group,
-                    set,
-                    resolve,
-                    trusted,
-                    cancel,
-                    progress,
-                    &earlier,
-                    &reuse,
-                ),
-            };
+            // The checksums are shared by the lists of this set only. Kept for
+            // the whole run, the file was read and written in full for every
+            // list of every set: the more games were done, the slower it got.
+            if let Some(cache) = &hash_cache {
+                let _ = std::fs::remove_file(cache.path().join(LOOSE_HASHES));
+            }
+            let (outcome, given_up) =
+                finishing_the_set(cancel, progress, |cancel, progress| match &hash_cache {
+                    Some(cache) if !group.pool.is_empty() => run_pool_set(
+                        database_path,
+                        group,
+                        set,
+                        resolve,
+                        trusted,
+                        cancel,
+                        progress,
+                        &cache.path().join(LOOSE_HASHES),
+                        &earlier,
+                        &reuse,
+                    ),
+                    _ => run_set(
+                        database_path,
+                        group,
+                        set,
+                        resolve,
+                        trusted,
+                        cancel,
+                        progress,
+                        &earlier,
+                        &reuse,
+                    ),
+                });
+            pace.learn(began.elapsed(), reuse.prepared.take_preparing());
             let by_path: HashMap<&Path, &ReauditItem> =
                 set.iter().map(|item| (item.path.as_path(), item)).collect();
             let mut notes: Vec<(i64, PathBuf, String)> = outcome.dropped;
@@ -5140,7 +5536,7 @@ fn run_locked(
                     .extend(set.iter().map(|item| item.archive_id));
                 // A set stopped during its saves is not finished: its games
                 // stay in a kept plan.
-                if !cancel.load(Ordering::Relaxed) {
+                if !given_up {
                     report.finished.extend(
                         set.iter()
                             .map(|item| (group.source_id.clone(), item.archive_id)),
@@ -5180,6 +5576,11 @@ fn run_locked(
                         notes.push((item.archive_id, item.path.clone(), reason));
                     }
                 }
+                // Only now: a check that brings EmuWiz down before it has saved
+                // anything must not be what every start goes back to.
+                if !rest.is_empty() {
+                    underway.more_to_come();
+                }
                 progress(ReauditProgress::SetSaved {
                     verified: totals.verified,
                     no_match: totals.no_match,
@@ -5187,13 +5588,93 @@ fn run_locked(
                     not_checked: notes.len(),
                 });
             }
+            // Results were reached but none was kept, for no game: is it the
+            // library?
+            let unsaved = outcome
+                .totals
+                .as_ref()
+                .is_some_and(|t| t.saved == 0 && !notes.is_empty())
+                .then(|| library_takes_nothing(database_path))
+                .flatten();
+            if unsaved.is_some() {
+                // Nothing of it is in the library: it stays planned.
+                let mine: HashSet<i64> = set.iter().map(|item| item.archive_id).collect();
+                report.finished.retain(|(_, id)| !mine.contains(id));
+                report.saved_games.retain(|id| !mine.contains(id));
+            }
+            let mut block_failure = None;
             let stop = match (&outcome.totals, outcome.failure) {
+                _ if unsaved.is_some() => unsaved.map(ReauditStop::Interrupted),
                 (Some(_), _) | (None, None) => None,
-                (None, Some(_)) if cancel.load(Ordering::Relaxed) => Some(ReauditStop::Cancelled),
-                (None, Some(reason)) => Some(ReauditStop::Interrupted(reason)),
+                (None, Some(_)) if given_up || asked_to_stop(cancel) => {
+                    Some(ReauditStop::Cancelled)
+                }
+                (None, Some(reason)) if outcome.group_only => {
+                    Some(ReauditStop::Interrupted(reason))
+                }
+                (None, Some(reason)) => match library_takes_nothing(database_path) {
+                    Some(why) => Some(ReauditStop::Interrupted(why)),
+                    None => {
+                        block_failure = Some(reason);
+                        None
+                    }
+                },
             };
+            // Together they failed, and no file was changed: one of them may be
+            // the cause, so each is checked for itself.
+            if let Some(reason) = &block_failure
+                && set.len() > 1
+                && !passes_by_itself(reason)
+                // Never a second network read the person did not confirm.
+                && !set.iter().any(|item| item.remote)
+                && set.iter().any(|item| its_folder_is_there(&item.path))
+            {
+                crate::phase_log::mark(&format!(
+                    "{} {} games one by one now: {reason}",
+                    set.len(),
+                    group.platform
+                ));
+                rest = from_here;
+                one_by_one = set.len();
+                continue;
+            }
             if stop.is_none() {
                 done += set.len();
+            }
+            // A game that gives no result is noted and the run goes on behind
+            // it. It used to end here, and every later run began with the
+            // same games again.
+            if let Some(reason) = &block_failure {
+                crate::phase_log::mark(&format!(
+                    "{} {} games without a result: {reason}",
+                    set.len(),
+                    group.platform
+                ));
+                let dropped: HashSet<i64> = notes.iter().map(|(id, _, _)| *id).collect();
+                for item in set.iter().filter(|i| !dropped.contains(&i.archive_id)) {
+                    let gone = !its_folder_is_there(&item.path);
+                    if gone || passes_by_itself(reason) {
+                        // No answer about the game: it stays planned.
+                        report.not_checked.push(ReauditNote {
+                            archive_id: item.archive_id,
+                            source_id: group.source_id.clone(),
+                            path: item.path.clone(),
+                            reason: if gone {
+                                "Its folder cannot be reached now".into()
+                            } else {
+                                reason.clone()
+                            },
+                        });
+                    } else {
+                        failed_in_a_row += 1;
+                        report
+                            .finished
+                            .push((group.source_id.clone(), item.archive_id));
+                        notes.push((item.archive_id, item.path.clone(), reason.clone()));
+                    }
+                }
+            } else if outcome.totals.is_some() {
+                failed_in_a_row = 0;
             }
             let group_failure = match (&stop, outcome.group_only) {
                 (Some(ReauditStop::Interrupted(reason)), true) => Some(reason.clone()),
@@ -5292,8 +5773,16 @@ fn run_locked(
                 report.stopped = Some(stop);
                 break 'groups;
             }
+            if let Some(reason) = block_failure
+                && failed_in_a_row >= FAILED_IN_A_ROW
+            {
+                report.stopped = Some(ReauditStop::Interrupted(format!(
+                    "{failed_in_a_row} games one after another could not be checked ({reason})"
+                )));
+                break 'groups;
+            }
             // Stopped while this set was being saved: what it saved stays.
-            if cancel.load(Ordering::Relaxed) {
+            if asked_to_stop(cancel) {
                 report.stopped = Some(ReauditStop::Cancelled);
                 break 'groups;
             }
@@ -5485,3 +5974,75 @@ mod relink_entry_tests;
 #[cfg(test)]
 #[path = "reaudit_settle_tests.rs"]
 mod settle_tests;
+
+#[cfg(test)]
+mod pace_tests {
+    use super::{Pace, ReauditLimits, SET_TIME};
+    use std::time::Duration;
+
+    const NONE: (Duration, Duration) = (Duration::ZERO, Duration::ZERO);
+    const MOST: ReauditLimits = ReauditLimits {
+        max_games_per_set: 250,
+        max_bytes_per_set: u64::MAX,
+    };
+
+    /// 1,000 games of `each`, with lists that take `lists` for every set.
+    fn sets_for(each: Duration, lists: Duration) -> Vec<usize> {
+        let (mut pace, mut left, mut sets) = (Pace::new(), 1_000, Vec::new());
+        while left > 0 {
+            let games = pace.limits(MOST).max_games_per_set.min(left);
+            left -= games;
+            sets.push(games);
+            pace.learn(each * games as u32 + lists, (lists, lists));
+        }
+        sets
+    }
+
+    #[test]
+    fn lists_read_again_for_every_set_do_not_make_the_sets_smaller() {
+        // Ten seconds of lists for each set, games of a hundredth of a second.
+        let sets = sets_for(Duration::from_millis(10), Duration::from_secs(10));
+        assert!(sets.len() <= 7, "{sets:?}");
+        assert!(
+            sets.iter().rev().skip(1).all(|games| *games >= 25),
+            "{sets:?}"
+        );
+    }
+
+    #[test]
+    fn slow_games_make_the_sets_smaller_and_quick_ones_larger() {
+        let slow = sets_for(Duration::from_secs(1), Duration::ZERO);
+        assert!(
+            slow[5..].iter().all(|games| (1..=6).contains(games)),
+            "{slow:?}"
+        );
+        let quick = sets_for(Duration::from_millis(1), Duration::ZERO);
+        assert_eq!(quick[..4], [25, 50, 100, 200]);
+    }
+
+    /// A set costs something of its own besides its games (here a second and a
+    /// half). Sets stay near the aim and do not settle far below it.
+    #[test]
+    fn sets_come_close_to_the_time_they_may_take() {
+        let took = |games: usize| Duration::from_millis(1_500 + 70 * games as u64);
+        let mut pace = Pace::new();
+        for _ in 0..8 {
+            pace.learn(took(pace.games), NONE);
+        }
+        assert!((45..=50).contains(&pace.games), "{}", pace.games);
+    }
+
+    /// The first set reads the lists and keeps them: that time is not the
+    /// games', and no later set has it.
+    #[test]
+    fn preparing_the_lists_once_does_not_count() {
+        let mut pace = Pace::new();
+        pace.learn(
+            Duration::from_secs(61),
+            (Duration::from_secs(60), Duration::ZERO),
+        );
+        assert_eq!(pace.games, 50);
+        pace.learn(SET_TIME * 2, NONE);
+        assert_eq!(pace.games, 25);
+    }
+}

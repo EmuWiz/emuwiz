@@ -741,7 +741,7 @@ mod tests {
             left_out,
         };
         let mut row = covered("Game Boy Color");
-        row.games = 2_545;
+        row.games = 3_000;
         row.lists.installed = vec![
             list(ListProvider::NoIntro, "Game Boy Color", 2_038, None),
             list(ListProvider::NoIntro, "Game Boy Color", 2_038, None),
@@ -749,7 +749,7 @@ mod tests {
             list(ListProvider::Tosec, "Games - [GBX]", 34, None),
             list(ListProvider::Mame, "gbcolor", 1_718, Some(LeftOut::NotTied)),
         ];
-        row.matched = BTreeMap::from([(ListProvider::NoIntro, 1_940)]);
+        row.matched = BTreeMap::from([(ListProvider::NoIntro, 2_000)]);
         let rows = rows(&[row], None);
         assert_eq!(rows[0].title(), "Nintendo Game Boy Color");
         let folder = tempfile::tempdir().unwrap();
@@ -767,18 +767,18 @@ mod tests {
         let no_intro = of(ListProvider::NoIntro);
         assert_eq!(no_intro.lists, "2 used (1 added twice)");
         assert_eq!(no_intro.entries, "2,038 entries");
-        assert_eq!(no_intro.coverage, "1,940 of your 2,545 files matched");
+        assert_eq!(no_intro.coverage, "2,000 of your 3,000 files matched");
         assert_eq!(no_intro.updates, "Added from a file, last read 2025-12-18");
 
         let tosec = of(ListProvider::Tosec);
         assert_eq!(tosec.entries, "2,074 entries");
-        assert_eq!(tosec.coverage, "None of your 2,545 files matched so far");
+        assert_eq!(tosec.coverage, "None of your 3,000 files matched so far");
 
         // Sets that lack something are named, never called matched.
         let mut arcade = rows[0].clone();
         let lacks = BTreeMap::from([
-            (SetLacks::AnotherSet, 1_064),
-            (SetLacks::OwnFile, 64),
+            (SetLacks::AnotherSet, 1_000),
+            (SetLacks::OwnFile, 50),
             (SetLacks::Doubtful, 9),
         ]);
         arcade.unmatched = BTreeMap::from([(ListProvider::Tosec, lacks)]);
@@ -788,8 +788,8 @@ mod tests {
             .find(|line| line.provider == ListProvider::Tosec);
         assert_eq!(
             tosec.unwrap().coverage,
-            "0 of your 2,545 files matched; 1,064 need another set that is missing; \
-             64 lack a file of their own; 9 recognised, a bad or doubtful copy"
+            "0 of your 3,000 files matched; 1,000 need another set that is missing; \
+             50 lack a file of their own; 9 recognised, a bad or doubtful copy"
         );
 
         let mame = of(ListProvider::Mame);

@@ -41,6 +41,10 @@ pub(crate) enum ReadinessPresentationState {
     SourceUnavailable,
     MediaUnreadable,
     Blocked,
+    /// A disc inside an archive that "Play from archive" starts. Nothing is
+    /// wrong with it, and it is not called ready: whether its emulator is set
+    /// up is asked when that button is pressed.
+    InArchive,
     /// The game's drive, folder or file cannot be reached right now.
     NotAvailable,
     Stale,
@@ -2319,6 +2323,7 @@ pub(crate) fn human_emulator_name(adapter_id: &str) -> String {
 pub(crate) fn status_tone(status: ReadinessPresentationState) -> crate::ui::components::StatusTone {
     match status {
         ReadinessPresentationState::Ready => crate::ui::components::StatusTone::Success,
+        ReadinessPresentationState::InArchive => crate::ui::components::StatusTone::Info,
         ReadinessPresentationState::ReadyWithWarnings
         | ReadinessPresentationState::Checking
         | ReadinessPresentationState::NotAvailable
@@ -2376,6 +2381,7 @@ pub(crate) fn status_label(status: ReadinessPresentationState) -> &'static str {
         ReadinessPresentationState::SourceUnavailable => "Game file unavailable",
         ReadinessPresentationState::MediaUnreadable => "Game file unreadable",
         ReadinessPresentationState::Blocked => "Needs attention",
+        ReadinessPresentationState::InArchive => "In an archive",
         ReadinessPresentationState::NotAvailable => "Not available",
         ReadinessPresentationState::Stale => "Needs checking",
     }
@@ -3535,6 +3541,7 @@ pub(crate) mod tests {
             retroarch: None,
             retroarch_scanned: true,
             standalone_scans_complete: true,
+            own_search_running: false,
             dolphin: None,
             pcsx2: None,
             duckstation: None,

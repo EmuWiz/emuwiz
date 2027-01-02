@@ -849,3 +849,84 @@ fn a_list_of_whole_disc_bin_files_makes_a_chd_eligible() {
     assert!(lists_disc_files(&[entry("Orbit.BIN")]));
     assert!(!lists_disc_files(&[entry("Orbit.zip")]));
 }
+
+/// Found in review, 2027-01-02: "Read these files again" and "Confirm
+/// verification" took a kept read of an unchanged disc and gave it today's
+/// date. A person's own read decodes the disc once, and what it finds
+/// replaces what was kept.
+#[test]
+fn a_person_who_asks_for_a_read_gets_one_and_it_replaces_what_was_kept() {
+    use crate::dat::audit::AuditVerdict;
+    use crate::dat::chd_evidence_cache::ChdEvidenceCache;
+    use crate::dat::chd_track_audit::{DECODED, KEPT_FOR_TEST, ReadingAfresh, audit_chd_tracks};
+    let lib = library(&game("Orbit (USA)", &TRACKS));
+    let parsed =
+        crate::dat::parsers::parse_dat_file(&lib.root.join("redump.dat"), DatLimits::default())
+            .unwrap()
+            .dat;
+    let index = crate::dat::index::DatIndex::build(&parsed);
+    let judge = || {
+        audit_chd_tracks(
+            &lib.chd,
+            &TrustedRoots::none(),
+            &parsed.games,
+            &index,
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap()
+        .verdict
+    };
+    let read = || {
+        let reads = DECODED.lock().unwrap();
+        reads.iter().filter(|path| **path == lib.chd).count()
+    };
+    let store = lib.root.join("kept.jsonl");
+    KEPT_FOR_TEST.set(Some(ChdEvidenceCache::at(store.clone())));
+    assert!(matches!(judge(), AuditVerdict::Exact { .. }));
+    assert_eq!(read(), 1);
+    // A kept line of this very file with the checksums of another disc.
+    KEPT_FOR_TEST.with_borrow_mut(|kept| {
+        let kept = kept.as_mut().unwrap();
+        let (container, mut tracks, _) = kept.lookup(&lib.chd).unwrap();
+        for track in &mut tracks {
+            track.hashes = Some(Default::default());
+            track.file_sha1s.clear();
+        }
+        kept.insert(&(container, tracks, None));
+    });
+    assert!(!matches!(judge(), AuditVerdict::Exact { .. }));
+    assert_eq!(read(), 1, "an ordinary check takes the kept read");
+    {
+        let _asked = ReadingAfresh::begin();
+        for _list in 0..3 {
+            assert!(matches!(judge(), AuditVerdict::Exact { .. }));
+        }
+        assert_eq!(read(), 2, "read once for all lists of the run");
+    }
+    assert!(matches!(judge(), AuditVerdict::Exact { .. }));
+    assert_eq!(read(), 2, "the new read is the kept one now");
+
+    // The same with a disc that no longer gives any tracks.
+    let good = KEPT_FOR_TEST
+        .with_borrow(|kept| kept.as_ref().unwrap().lookup(&lib.chd))
+        .unwrap();
+    fs::write(&lib.chd, vec![7_u8; 100_000]).unwrap();
+    KEPT_FOR_TEST.with_borrow_mut(|kept| {
+        let kept = kept.as_mut().unwrap();
+        let mut line = good.clone();
+        line.0.fingerprint =
+            crate::identity_source::hashing::FileFingerprint::observe(&lib.chd).unwrap();
+        kept.insert(&line);
+        kept.save();
+    });
+    assert!(matches!(judge(), AuditVerdict::Exact { .. }));
+    {
+        let _asked = ReadingAfresh::begin();
+        assert_eq!(judge(), AuditVerdict::NoUsableEvidence);
+    }
+    assert_eq!(judge(), AuditVerdict::NoUsableEvidence);
+    KEPT_FOR_TEST.with_borrow_mut(|kept| kept.as_mut().unwrap().save());
+    assert_eq!(ChdEvidenceCache::at(store).lookup(&lib.chd), None);
+    KEPT_FOR_TEST.set(None);
+}

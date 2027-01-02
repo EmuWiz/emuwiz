@@ -624,6 +624,62 @@ fn changed_cue_companions_are_stale_even_when_the_sheet_is_unchanged() {
     );
 }
 
+/// Owner, 2027-01-02: "Keep genuine verification distinct from metadata-based
+/// cache reuse."
+#[test]
+fn a_verified_game_says_when_its_file_was_read_and_when_it_was_not_read_again() {
+    use super::super::dat_exact_tests;
+    let fixture = dat_exact_tests::fixture(&["Exact".into()]);
+    dat_exact_tests::audit_and_save(&fixture);
+    let library = dat_exact_tests::load_library(&fixture.db).unwrap();
+    let game = library
+        .games
+        .iter()
+        .find(|g| g.dat_exact.is_some())
+        .unwrap();
+    let mut database = Database::open_or_create(&fixture.db).unwrap();
+    let mut saved = database
+        .library_dat_identities_for_item(game.archive.id)
+        .unwrap()
+        .remove(0);
+    saved.audited_at = "2026-12-22T10:00:00Z".into();
+    saved.saved_without_read_at = None;
+    database
+        .persist_library_dat_identity(game.archive.id, &saved)
+        .unwrap();
+    assert_eq!(
+        last_read(game, &database).unwrap(),
+        "EmuWiz read this file on 2026-12-22."
+    );
+    saved.saved_without_read_at = Some("2027-01-02T10:00:00Z".into());
+    database
+        .persist_library_dat_identity(game.archive.id, &saved)
+        .unwrap();
+    let said = last_read(game, &database).unwrap();
+    assert!(said.contains("last read this file on 2026-12-22"), "{said}");
+    assert!(said.contains("not read again"), "{said}");
+    let shown = card_text(
+        &Guidance {
+            checked: Some(said.clone()),
+            ..guidance("Verified", "", Action::Review)
+        },
+        true,
+    );
+    assert!(shown.iter().any(|line| line.contains("not read again")));
+    // Checked again against one of two lists: the file was read, whatever the
+    // other list's result was saved from.
+    saved.source.source_id = "another-list".into();
+    saved.saved_without_read_at = None;
+    saved.audited_at = "2027-01-03T10:00:00Z".into();
+    database
+        .persist_library_dat_identity(game.archive.id, &saved)
+        .unwrap();
+    assert_eq!(
+        last_read(game, &database).unwrap(),
+        "EmuWiz read this file on 2027-01-03."
+    );
+}
+
 #[test]
 fn configuration_coverage_and_unattempted_check_are_distinct_without_changing_identity() {
     let mut f = fixture("BBC Micro", "ssd");

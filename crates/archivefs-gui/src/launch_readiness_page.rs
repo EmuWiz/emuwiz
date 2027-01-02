@@ -498,6 +498,11 @@ pub(crate) enum LaunchReadinessInput {
         /// Whether the standalone lane relevant to this platform has
         /// completed its existing discovery check.
         standalone_scans_complete: bool,
+        /// This system's own emulator (Dolphin for GameCube and Wii, PCSX2
+        /// for PS2) is being looked for right now, so `plan` does not hold
+        /// it: what is left may not be started as if it were the only one.
+        /// A search that failed is not running.
+        own_search_running: bool,
         /// The already-discovered Dolphin profile data (and the roots that
         /// discovery ran against) `plan`'s Dolphin standalone candidate, if
         /// any, was built from - `None` while that discovery has not
@@ -1290,6 +1295,7 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
         retroarch,
         retroarch_scanned,
         standalone_scans_complete,
+        own_search_running,
         duckstation,
         ..
     } = input
@@ -1388,6 +1394,14 @@ fn gamer_play_action_now(input: &LaunchReadinessInput) -> GamerPlayAction {
             .collect()
     };
     let mut requests = build_requests();
+    // Never another emulator in place of one still being looked for: the
+    // search ends by itself, and a waiting Play goes on then.
+    if *own_search_running && requests.len() <= 1 {
+        return GamerPlayAction::BlockedTyped(GamerBlocker::new(
+            GamerBlockerKind::EmulatorNotChecked,
+            "EmuWiz is still looking for this system's emulator.",
+        ));
+    }
     // mGBA's offer waits on a one-time Bubblewrap capability check; say so
     // (and keep repainting) rather than showing a generic blocker.
     if requests.is_empty()

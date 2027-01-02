@@ -393,6 +393,26 @@ fn headerless_nes_unh_member_is_staged_as_nes_with_bytes_unchanged() {
     }
 }
 
+/// A whole collection names its games "Title # GBA.GBA"; none could be started.
+#[cfg(unix)]
+#[test]
+fn a_zipped_game_with_a_hash_in_its_name_is_staged_under_that_name() {
+    let _serial = crate::launch::execution::tests::staging_serial();
+    let dir = tempfile::tempdir().unwrap();
+    let rom: Vec<u8> = (0..32_768u32).map(|i| (i * 7) as u8).collect();
+    let stage = |member: &str| {
+        let zip = write_zip(dir.path(), "game.zip", &[(member, &rom)]);
+        crate::zip_cartridge_stage::stage_zip_cartridge_for_launch(&zip, "NES")
+    };
+    let staged = stage("Title # NES.unh").expect("stages");
+    assert_eq!(staged.path().file_name().unwrap(), "Title # NES.nes");
+    assert_eq!(fs::read(staged.path()).unwrap(), rom);
+    // Here the sign would point inside an archive, or begin a comment.
+    for member in ["Title.zip#other.unh", "Title.7Z#other.unh", "#Title.unh"] {
+        assert!(stage(member).is_err(), "{member}");
+    }
+}
+
 #[test]
 fn atari_2600_bin_zip_refusals_are_honest() {
     let _serial = crate::launch::execution::tests::staging_serial();

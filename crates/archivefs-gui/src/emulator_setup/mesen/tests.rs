@@ -139,6 +139,7 @@ pub(crate) fn play_input(plan: LaunchPlan) -> crate::launch_readiness_page::Laun
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,

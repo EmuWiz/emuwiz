@@ -90,7 +90,7 @@ impl ListedFiles {
             .extension()
             .map(|kind| kind.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if COMPARED_BY_CONTENTS.contains(&kind.as_str()) {
+        if compared_by_contents(path) {
             return false;
         }
         let read = |value: &Option<String>, kind| {
@@ -150,6 +150,18 @@ impl ListedFiles {
     }
 }
 
+fn compared_by_contents(path: &Path) -> bool {
+    path.extension().is_some_and(|kind| {
+        COMPARED_BY_CONTENTS.contains(&kind.to_string_lossy().to_ascii_lowercase().as_str())
+    })
+}
+
+/// Whether the checksum of the file itself at `path` can answer for the game
+/// on this system. Of a ZIP it says only whether the file is the same one.
+pub(crate) fn own_checksum_answers(platform: &str, path: &Path) -> bool {
+    !compared_by_contents(path) && !compared_in_another_form(platform)
+}
+
 /// Whether the system's files are also compared in another form than they
 /// have on the disk (without a header, or as an image of another kind). A
 /// saved checksum says nothing about that form.
@@ -195,6 +207,19 @@ mod tests {
             sha1: Some(digit.to_string().repeat(40)),
             sha256: None,
         }
+    }
+
+    #[test]
+    fn a_files_own_checksum_answers_only_where_the_file_itself_is_compared() {
+        let answers = |platform: &str, name: &str| own_checksum_answers(platform, Path::new(name));
+        for name in ["game.tap", "game.zip", "game.ISO"] {
+            assert!(answers("Commodore 64", name), "{name}");
+        }
+        for name in ["game.7z", "game.RAR", "disc.chd", "disc.rvz", "disc.cue"] {
+            assert!(!answers("Commodore 64", name), "{name}");
+        }
+        assert!(!answers("NES", "game.nes"), "compared without its header");
+        assert!(!answers("Sharp X68000", "disk.xdf"));
     }
 
     #[test]

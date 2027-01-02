@@ -302,6 +302,11 @@ fn finish_within(wait: Duration) -> usize {
             );
         }
     }
+    // A check of games saves what it has read before the process ends: its
+    // open set is finished, or given up by itself after a few seconds.
+    while archivefs_core::dat::reaudit::set_open() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     close_databases();
     waited
 }

@@ -159,6 +159,7 @@ fn chosen_saturn_core_bios_blocker_is_not_hidden_by_other_cores() {
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,

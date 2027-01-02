@@ -433,6 +433,19 @@ pub enum StageZipError {
     NotAccepted,
 }
 
+/// `#` is an ordinary character in a name, except where RetroArch or a disk
+/// list reads more into it: first, or right after an archive's ending, where it
+/// means "the file inside".
+fn hash_is_plain(name: &str) -> bool {
+    !name.match_indices('#').any(|(at, _)| {
+        let before = name[..at].to_lowercase();
+        at == 0
+            || [".zip", ".apk", ".7z"]
+                .iter()
+                .any(|ending| before.ends_with(ending))
+    })
+}
+
 fn staged_file_name(member_name: &[u8]) -> Option<String> {
     let name = std::str::from_utf8(member_name)
         .ok()?
@@ -442,6 +455,7 @@ fn staged_file_name(member_name: &[u8]) -> Option<String> {
     let safe = !name.is_empty()
         && name.len() <= 200
         && !name.starts_with('.')
+        && hash_is_plain(&name)
         && name.chars().all(|c| {
             c.is_alphanumeric()
                 || matches!(
@@ -461,6 +475,7 @@ fn staged_file_name(member_name: &[u8]) -> Option<String> {
                         | '!'
                         | '+'
                         | '~'
+                        | '#'
                 )
         });
     safe.then_some(name)

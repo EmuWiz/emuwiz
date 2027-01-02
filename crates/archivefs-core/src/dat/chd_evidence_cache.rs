@@ -50,6 +50,8 @@ struct Line {
 pub struct ChdEvidenceCache {
     file: Option<PathBuf>,
     lines: BTreeMap<PathBuf, Line>,
+    /// Discs whose kept line no longer holds: not taken back from the file.
+    dropped: std::collections::BTreeSet<PathBuf>,
     changed: bool,
 }
 
@@ -66,6 +68,7 @@ impl ChdEvidenceCache {
         Self {
             file: Some(file),
             lines,
+            dropped: Default::default(),
             changed: false,
         }
     }
@@ -90,6 +93,7 @@ impl ChdEvidenceCache {
             return;
         }
         let (container, tracks, whole) = read;
+        self.dropped.remove(&container.fingerprint.path);
         self.lines.insert(
             container.fingerprint.path.clone(),
             Line {
@@ -99,6 +103,16 @@ impl ChdEvidenceCache {
                 whole_disc_sha1: whole.clone(),
             },
         );
+        self.changed = true;
+    }
+
+    /// Forgets what was kept for `path`: a read on purpose did not get it.
+    pub fn remove(&mut self, path: &Path) {
+        if self.file.is_none() {
+            return;
+        }
+        self.lines.remove(path);
+        self.dropped.insert(path.to_path_buf());
         self.changed = true;
     }
 
@@ -112,6 +126,9 @@ impl ChdEvidenceCache {
             return;
         }
         let mut merged = read_lines(&file);
+        for path in &self.dropped {
+            merged.remove(path);
+        }
         for (path, line) in &self.lines {
             merged.insert(path.clone(), line.clone());
         }
@@ -125,6 +142,7 @@ impl ChdEvidenceCache {
         }
         if write_whole(&file, &text).is_ok() {
             self.lines = merged;
+            self.dropped.clear();
             self.changed = false;
         }
     }

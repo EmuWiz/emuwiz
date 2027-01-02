@@ -5641,6 +5641,59 @@ fn persist_library_dat_identity_row(
     persist_library_dat_identity_row_as(conn, archive_id, persisted, now, false)
 }
 
+/// The file was just read and holds something else than the results other
+/// catalogues saved for it, though its size and times show no change. They no
+/// longer count as proven: their games need checking again. The results stay.
+fn withdraw_proof_of_other_content(
+    conn: &Connection,
+    archive_id: i64,
+    read: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    now: &str,
+) -> Result<()> {
+    use crate::dat::library_identity_summary::PersistedLibraryDatIdentity as Saved;
+    if read.saved_without_read_at.is_some() {
+        return Ok(());
+    }
+    let failed = |error| db_error("failed to compare a game's other saved results", error);
+    let mut statement = conn
+        .prepare(
+            "SELECT dat_source_id, facts_json FROM library_dat_identities \
+             WHERE archive_id = ?1 AND dat_source_id <> ?2",
+        )
+        .map_err(failed)?;
+    let others = statement
+        .query_map(params![archive_id, read.source.source_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .map_err(failed)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(failed)?;
+    for (source_id, facts) in others {
+        // One that cannot be read proves nothing already.
+        let Ok(mut other) = serde_json::from_slice::<Saved>(&facts) else {
+            continue;
+        };
+        let same_path = match (&other.audit_file, &read.audit_file) {
+            (Some(theirs), Some(ours)) => theirs.path == ours.path,
+            _ => false,
+        };
+        if !same_path || !read.audited_hashes.contradict(&other.audited_hashes) {
+            continue;
+        }
+        other.audit_file = None;
+        let facts = serde_json::to_vec(&other).map_err(|error| {
+            ArchiveFsError::Database(format!("failed to serialize library DAT identity: {error}"))
+        })?;
+        conn.execute(
+            "UPDATE library_dat_identities SET facts_json = ?3, updated_at = ?4 \
+             WHERE archive_id = ?1 AND dat_source_id = ?2",
+            params![archive_id, source_id, facts, now],
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
 /// [`persist_library_dat_identity_row`], where `own_choice` is true only for the
 /// person's own choice of title or its Undo. Every automatic save leaves a
 /// person's choice of title in place when it finds the same bytes under the
@@ -11124,6 +11177,7 @@ impl Database {
                     continue;
                 }
                 let written = persist_library_dat_identity_row(tx, *archive_id, persisted, &now)?;
+                withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
                 if matches!(
                     written,
                     LibraryDatIdentityPersistOutcome::Inserted

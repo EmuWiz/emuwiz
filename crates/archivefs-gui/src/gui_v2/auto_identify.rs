@@ -145,6 +145,8 @@ pub(super) struct Totals {
     pub verified: usize,
     pub no_match: usize,
     pub need_choice: usize,
+    /// Tried, and without an answer: each has its reason in its own list.
+    pub no_answer: usize,
 }
 
 #[path = "auto_identify_one_system.rs"]
@@ -208,6 +210,8 @@ pub(super) struct State {
     pub due: Option<Instant>,
     pub running: Option<Running>,
     pub totals: Totals,
+    /// Why the latest games had no answer, for most of them.
+    no_answer_why: Option<String>,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
     /// The profile has no library yet (never scanned): not a problem.
@@ -344,6 +348,14 @@ pub(super) struct State {
     wanted: Option<String>,
     /// Not before this moment (it gave way to other work).
     wanted_from: Option<Instant>,
+    /// `wanted` was not pressed in this session: its check was cut off when
+    /// EmuWiz last ended, and goes on first.
+    going_on: bool,
+    /// The system such a check was cut off in; replaced by tests.
+    cut_off: fn() -> Option<String>,
+    /// Notes that system for the next start, or that there is none; replaced
+    /// by tests.
+    note_cut_off: fn(Option<&str>),
     /// The system the running pass is for; `None`: an automatic pass.
     system_now: Option<String>,
     /// What the check of `wanted` has read so far, over all its passes.
@@ -370,6 +382,7 @@ impl Default for State {
             due: None,
             running: None,
             totals: Totals::default(),
+            no_answer_why: None,
             problem: None,
             nothing_scanned: false,
             problem_details: None,
@@ -433,6 +446,9 @@ impl Default for State {
             lists_counted: None,
             wanted: None,
             wanted_from: None,
+            going_on: false,
+            cut_off: one_system::cut_off_now,
+            note_cut_off: one_system::note_cut_off,
             system_now: None,
             system_read: Totals::default(),
             system_result: None,
@@ -610,6 +626,7 @@ impl State {
             // The first load is what the first count reads, not a reload.
             self.seen_first_load = true;
             self.ask(now + FIRST_DELAY);
+            self.go_on_with_what_was_cut_off(now);
         } else if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
             if !std::mem::take(&mut self.own_reload) {
@@ -820,7 +837,7 @@ impl State {
         });
     }
 
-    /// Stops the running pass (its current set is given up, earlier sets stay
+    /// Stops the running pass (its current set is finished and saved, earlier sets stay
     /// saved) and starts no other until EmuWiz is opened again.
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;
@@ -836,9 +853,26 @@ impl State {
     /// Gives a count up while a person's check saves: one of the other pages',
     /// or the check of one system once it runs (not while it still waits).
     pub(super) fn count_gives_way(&mut self, person_is_saving: bool) {
-        if person_is_saving || self.system_now.is_some() {
+        if person_is_saving || self.person_checks_a_system() {
             self.give_up_the_count_for_a_check();
         }
+    }
+
+    /// How many games this pass could not compare, and why most of them.
+    fn note_games_without_an_answer(&mut self, report: &AutoPassReport) {
+        let mut reasons = std::collections::BTreeMap::<&str, usize>::new();
+        for note in report.reports().flat_map(|run| &run.not_checked) {
+            *reasons.entry(note.reason.as_str()).or_default() += 1;
+        }
+        self.totals.no_answer += reasons.values().sum::<usize>();
+        if let Some((why, _)) = reasons.iter().max_by_key(|(_, games)| **games) {
+            self.no_answer_why = Some(why.trim_end_matches('.').to_string());
+        }
+    }
+
+    /// The running pass is for a system the person asked for just now.
+    fn person_checks_a_system(&self) -> bool {
+        self.system_now.is_some() && !self.going_on
     }
 
     /// A person's check has started: a count under way stops at its next
@@ -1117,8 +1151,9 @@ impl State {
             // take hours; later ones do.
             && (!self.busy() || self.counts.is_none())
             // A check the person asked for is not held up by a count, the
-            // first one included.
-            && self.system_now.is_none()
+            // first one included. One that only goes on by itself can take
+            // hours and must not leave the pages without their numbers.
+            && !self.person_checks_a_system()
             && self.counts_receiver.is_none()
             // Paused means nothing is read: Resume counts again.
             && !self.counting_paused()
@@ -1411,6 +1446,9 @@ impl State {
         }
         if enabled {
             self.ask(now);
+        } else if self.going_on {
+            // It was never asked for in this session.
+            self.stop_system_check();
         } else if self.system_now.is_none() {
             // A check the person asked for goes on.
             self.request_stop();
@@ -1549,6 +1587,7 @@ impl State {
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();
                 self.totals.need_choice += report.need_choice();
+                self.note_games_without_an_answer(&report);
                 self.up_to_date = false;
                 let slow = report.storage_slow();
                 self.slow_storage = (slow > 0).then_some(slow);
@@ -1578,6 +1617,13 @@ impl State {
                         self.problem = Some(format!(
                             "a library backup is needed before results are saved and it could not be made ({why}). Nothing was read or saved"
                         ));
+                        self.ask(now + AFTER_REFUSAL);
+                    }
+                    Some(AutoPassHeld::Failed(why)) => {
+                        self.problem = Some(format!(
+                            "the last run could not go on because {why}. Results saved before that are kept"
+                        ));
+                        self.problem_details = None;
                         self.ask(now + AFTER_REFUSAL);
                     }
                     Some(AutoPassHeld::Gate(why)) => {
@@ -1616,14 +1662,29 @@ impl State {
 
     pub(super) fn status_line(&self) -> String {
         let totals = |t: &Totals| {
-            format!(
+            let mut said = format!(
                 "{} verified, {} in no installed catalogue, {} need a choice",
                 count(t.verified),
                 count(t.no_match),
                 count(t.need_choice)
-            )
+            );
+            if t.no_answer > 0 {
+                said += &format!(", {} could not be compared", count(t.no_answer));
+                if let Some(why) = &self.no_answer_why {
+                    said += &format!(" ({why})");
+                }
+            }
+            said
         };
         if let (Some(system), Some(running)) = (&self.system_now, &self.running) {
+            if self.going_on {
+                return format!(
+                    "Going on with {}, which was being checked when EmuWiz last closed: {} of the {} games left. What was checked before is kept.",
+                    archivefs_core::platform::display_name_for(system),
+                    count(running.done),
+                    count(running.planned)
+                );
+            }
             return format!(
                 "Checking {} because you asked: {} of {}.",
                 archivefs_core::platform::display_name_for(system),
@@ -1710,8 +1771,14 @@ impl State {
                 totals(&self.totals)
             );
         }
+        if let Some(system) = self.wanted.as_deref().filter(|_| self.going_on) {
+            return format!(
+                "Going on with {} in a moment: its check was cut off when EmuWiz last closed.",
+                archivefs_core::platform::display_name_for(system)
+            );
+        }
         if self.due.is_some() && self.waits_for_the_plan() {
-            return "Counting your games first. Starts by itself right after that.".into();
+            return "Counting your games first: EmuWiz looks at every game's file once, which can take several minutes on a slow or busy drive. Checking starts by itself right after that.".into();
         }
         "Starts shortly after the library loads.".into()
     }
@@ -2554,6 +2621,10 @@ impl super::App {
             (Some(_), None) => {
                 self.auto_identify.activity_system = self.auto_identify.system_now.clone();
                 let title = match &self.auto_identify.activity_system {
+                    Some(system) if self.auto_identify.going_on => format!(
+                        "Going on with {}",
+                        archivefs_core::platform::display_name_for(system)
+                    ),
                     Some(system) => format!(
                         "Identifying {}",
                         archivefs_core::platform::display_name_for(system)

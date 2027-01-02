@@ -239,10 +239,19 @@ pub(crate) fn dolphin_archive_setup(
     system: &str,
     game_key: Option<&str>,
 ) -> Result<launch_readiness_page::disc_zip::DolphinZipSetup, NoArchiveDolphin> {
-    let crate::emulator_setup::state::DolphinLocalProfilesState::Ready(ready) =
-        &readiness.dolphin_local_profiles
-    else {
-        return Err(NoArchiveDolphin::because(NO_ONE_DOLPHIN));
+    use crate::emulator_setup::state::DolphinLocalProfilesState as Found;
+    let ready = match &readiness.dolphin_local_profiles {
+        Found::Ready(ready) => ready,
+        Found::NotScanned | Found::Scanning { .. } => {
+            return Err(NoArchiveDolphin::because(
+                "EmuWiz is still looking for your Dolphin. Press Play again in a moment. Nothing was unpacked.",
+            ));
+        }
+        Found::Error(why) => {
+            return Err(NoArchiveDolphin::because(format!(
+                "EmuWiz could not look for your Dolphin ({why}). Press Choose the emulator, then Check again. Nothing was unpacked."
+            )));
+        }
     };
     let startable: Vec<_> = ready
         .discovery
@@ -296,7 +305,9 @@ impl NoArchiveDolphin {
     }
 }
 
-const NO_ONE_DOLPHIN: &str = "EmuWiz cannot tell which Dolphin to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked.";
+pub(crate) const NO_DOLPHIN_READY: &str = "No Dolphin is ready to start yet. A new Dolphin has to be started once by itself first. Then press Choose the emulator, Check again, and play the game again. Nothing was unpacked.";
+
+pub(crate) const SEVERAL_DOLPHINS: &str = "More than one Dolphin could start this disc, and EmuWiz does not pick one for you. Choose one in Emulator Setup, then press Play again. Nothing was unpacked.";
 
 /// Which of the `startable` Dolphin profiles plays a disc in an archive.
 fn dolphin_for_archive(
@@ -323,23 +334,24 @@ fn dolphin_for_archive(
                 },
             }),
         None if startable.len() == 1 => Ok(0),
-        None => Err(NoArchiveDolphin::because(NO_ONE_DOLPHIN)),
+        None if startable.is_empty() => Err(NoArchiveDolphin::because(NO_DOLPHIN_READY)),
+        None => Err(NoArchiveDolphin::because(SEVERAL_DOLPHINS)),
     }
 }
 
 #[cfg(test)]
 mod dolphin_archive_choice_tests {
-    use super::{NO_ONE_DOLPHIN, dolphin_for_archive};
+    use super::{NO_DOLPHIN_READY, SEVERAL_DOLPHINS, dolphin_for_archive};
 
     const TWO: [&str; 2] = ["dolphin:/home/user/a/User", "dolphin:/home/user/b/User"];
 
     #[test]
     fn with_nothing_chosen_only_a_single_dolphin_is_started() {
         assert_eq!(dolphin_for_archive(&TWO[..1], Ok(None)), Ok(0));
-        for none_or_two in [&TWO[..0], &TWO[..]] {
+        for (startable, why) in [(&TWO[..0], NO_DOLPHIN_READY), (&TWO[..], SEVERAL_DOLPHINS)] {
             assert_eq!(
-                dolphin_for_archive(none_or_two, Ok(None)),
-                Err(super::NoArchiveDolphin::because(NO_ONE_DOLPHIN))
+                dolphin_for_archive(startable, Ok(None)),
+                Err(super::NoArchiveDolphin::because(why))
             );
         }
     }
@@ -2958,6 +2970,23 @@ impl ReadinessSources<'_> {
             | archivefs_core::launch::CanonicalIdentityStatus::Conflicting => false,
         };
 
+        let own_search_running = match &identity_status {
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
+                match identity.platform_id.as_str() {
+                    "GameCube" | "Wii" => matches!(
+                        self.readiness.dolphin_local_profiles,
+                        DolphinLocalProfilesState::Scanning { .. }
+                    ),
+                    "PS2" => matches!(
+                        self.readiness.pcsx2_launch_profiles,
+                        Pcsx2LaunchProfilesState::Scanning { .. }
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+
         let mut remembered: Vec<archivefs_core::launch::RememberedPreference> = self
             .readiness
             .remembered_emulator_profiles
@@ -3572,6 +3601,7 @@ impl ReadinessSources<'_> {
             },
             retroarch_scanned,
             standalone_scans_complete,
+            own_search_running,
             dolphin: dolphin_context,
             pcsx2: pcsx2_context,
             duckstation: duckstation_context,

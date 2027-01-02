@@ -11,6 +11,13 @@ thread_local! {
     pub(super) static STORAGE_AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Games whose audit fails as a whole, whatever else is in it.
+pub(super) static FAILS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn fails(path: &Path) -> bool {
+    FAILS.lock().unwrap().iter().any(|one| one == path)
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     db: PathBuf,
@@ -305,7 +312,7 @@ fn a_save_of_chosen_games_compares_only_the_games_it_saves() {
             .unwrap()
             .load_archives()
             .unwrap();
-        let view = LibraryView::new(&rows);
+        let view = LibraryView::new(rows);
         let chosen: BTreeMap<i64, PathBuf> = [(1, f.root.join("a.tap"))].into_iter().collect();
         preview_rows_verification_in(
             f.resolved(),
@@ -3246,7 +3253,7 @@ fn a_set_looked_up_by_id_gets_what_a_full_scan_gets_for_its_rows() {
         .unwrap()
         .load_archives()
         .unwrap();
-    let view = LibraryView::new(&rows);
+    let view = LibraryView::new(rows);
     let by_id = preview_rows_verification_in(
         f.resolved(),
         f.db.clone(),

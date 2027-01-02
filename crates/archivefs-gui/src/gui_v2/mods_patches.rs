@@ -139,6 +139,13 @@ pub(super) struct PickerState {
     seen: super::selected_game::Seen,
 }
 
+#[cfg(test)]
+impl PickerState {
+    pub(super) fn type_for_test(&mut self, text: &str) {
+        self.search = text.into();
+    }
+}
+
 /// Of games given as (id, title, searchable text), the ones whose text holds
 /// every typed word, those whose title starts with what was typed first.
 /// Nothing until something is typed.
@@ -168,6 +175,7 @@ impl super::App {
     /// already in memory; nothing is read from disk to draw this.
     pub(super) fn mods_patches_page(&mut self, ui: &mut egui::Ui) {
         let mut go = None;
+        let mut everything = None;
         // A game picked on another page: what was typed here is stale.
         let mut seen = self.tools.mods_patches.seen;
         if self.selected_game_changed(&mut seen) {
@@ -210,44 +218,30 @@ impl super::App {
         }
         if let Some(id) = chosen {
             self.select_game(id);
+            everything = Some(id);
         }
         ui.add_space(10.0);
         if let Some(game) = &picked {
             let id = game.archive.id;
             ui.heading(format!("{} · {}", game.shown_title(), game.platform));
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Everything for this game: installed, available and enhancements")
-                    .clicked()
-                {
-                    go = Some(Route::Task {
-                        section: Section::Mods,
-                        game: id,
-                    });
-                }
-                // The workshop's view of the game holds the one door that
-                // applies a patch file: it inspects the file first and
-                // writes a patched copy, never the original.
-                if ui
-                    .button("Apply a patch file to this game")
-                    .on_hover_text(
-                        "Opens this game's view; choose the patch under \"Inspect a mod package\". The patch goes onto a copy and your file is only read.",
-                    )
-                    .clicked()
-                {
-                    go = Some(Route::Task {
-                        section: Section::Mods,
-                        game: id,
-                    });
-                }
-            });
+            if ui
+                .button("Open everything for this game")
+                .on_hover_text(
+                    "Its enhancements, cheats, installed mods, and the place to add a patch file or a mod.",
+                )
+                .clicked()
+            {
+                everything = Some(id);
+            }
             ui.add_space(12.0);
         }
         let platform = picked.as_ref().map(|game| game.platform.as_str());
         if let Some(route) = show(ui, platform) {
             go = Some(route);
         }
-        if let Some(route) = go {
+        if let Some(id) = everything {
+            self.open_changes_for(id);
+        } else if let Some(route) = go {
             let route = super::tool_pages::mods_hub_route(route, self.active_game);
             self.go(route);
         }

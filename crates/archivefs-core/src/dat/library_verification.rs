@@ -53,6 +53,11 @@ pub const LINK_TO_LISTED_GAME: &str =
 pub const LOCAL_ARCHIVE_NOT_READ: &str = "In a local archive collection: skipped because \"Include games in local archive collections in background identification\" is off (switch it on to check them)";
 /// EmuWiz may not read the file. It waits until that is allowed.
 const NOT_READABLE: &str = "Unreadable file permissions";
+const UNAVAILABLE: &str = "Unavailable file";
+/// An installed game or a dump kept as a folder. Final while neither the
+/// folder nor the catalogues change.
+pub const GAME_IS_A_FOLDER: &str =
+    "This game is a folder. Catalogues list single files, so there is nothing to compare it with";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -80,20 +85,19 @@ fn membership(rows: &[PersistedArchive]) -> Vec<VerificationMember> {
 /// Every catalogue of a set is previewed against the same library, and this
 /// is the part of that work that is the size of the library, not of the set:
 /// a pass over every row for its path count, a sorted copy of every row for
-/// the membership guard, and a scan for the set's own rows. Built once per
-/// set, it takes a preview of a small set from about 0.8 s to the time its own
-/// games need.
-pub struct LibraryView<'a> {
-    rows: &'a [PersistedArchive],
+/// the membership guard, and a scan for the set's own rows: about 0.8 s for
+/// a large library. A run of many small sets keeps one view for all of them.
+pub struct LibraryView {
+    rows: Vec<PersistedArchive>,
     path_counts: BTreeMap<PathBuf, usize>,
     members: std::sync::Arc<Vec<VerificationMember>>,
     by_id: HashMap<i64, usize>,
 }
 
-impl<'a> LibraryView<'a> {
-    pub fn new(rows: &'a [PersistedArchive]) -> Self {
+impl LibraryView {
+    pub fn new(rows: Vec<PersistedArchive>) -> Self {
         let mut path_counts = BTreeMap::new();
-        for row in rows {
+        for row in &rows {
             *path_counts
                 .entry(row.absolute_path.clone())
                 .or_insert(0usize) += 1;
@@ -103,9 +107,9 @@ impl<'a> LibraryView<'a> {
             by_id.entry(row.id).or_insert(position);
         }
         Self {
+            members: std::sync::Arc::new(membership(&rows)),
             rows,
             path_counts,
-            members: std::sync::Arc::new(membership(rows)),
             by_id,
         }
     }
@@ -222,8 +226,8 @@ pub struct VerificationPreview {
     /// The disks of a TOSEC list EmuWiz downloaded itself.
     downloaded_disks: Option<super::dim_contents::DownloadedDisks>,
     fingerprints: BTreeMap<PathBuf, std::fs::Metadata>,
-    /// Library rows that are links read through to a game file on this
-    /// computer (results are saved under the link).
+    /// Library rows that are links read through to a game file, or lie below a
+    /// linked folder (results are saved under the library's own path).
     links_followed: BTreeSet<PathBuf>,
     /// The network mounts those links may lead into: only where the person
     /// asked for the game, and the mount answered.
@@ -666,7 +670,7 @@ pub fn preview_rows_verification_in(
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
     remote: BTreeSet<i64>,
-    library: &LibraryView<'_>,
+    library: &LibraryView,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         &resolved,
@@ -687,7 +691,7 @@ pub fn preview_rows_verification_frozen(
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
     remote: BTreeSet<i64>,
-    library: &LibraryView<'_>,
+    library: &LibraryView,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         resolved,
@@ -786,7 +790,7 @@ fn preview_verification(
     database_path: PathBuf,
     platform: String,
     population: VerificationPopulation,
-    library: Option<&LibraryView<'_>>,
+    library: Option<&LibraryView>,
     frozen: Option<&FrozenCatalogue>,
 ) -> Result<VerificationPreview, String> {
     let collection = match &population {
@@ -880,20 +884,19 @@ fn preview_verification(
         formats.difference(&weak_formats).cloned().collect()
     };
     let header_kind = super::header_match::header_kind_for_platform(&platform);
-    let loaded;
     let built;
-    let view: &LibraryView<'_> = match library {
+    let view: &LibraryView = match library {
         Some(library) => library,
         None => {
             let db = Database::open_read_only(&database_path).map_err(|e| e.to_string())?;
-            loaded = db
-                .load_archives_without_reports()
-                .map_err(|e| e.to_string())?;
-            built = LibraryView::new(&loaded);
+            built = LibraryView::new(
+                db.load_archives_without_reports()
+                    .map_err(|e| e.to_string())?,
+            );
             &built
         }
     };
-    let rows = view.rows;
+    let rows = view.rows.as_slice();
     let path_counts = &view.path_counts;
     let mut preview = VerificationPreview {
         platform: platform.clone(),
@@ -1057,14 +1060,21 @@ fn preview_verification(
             });
             continue;
         }
-        let mut metadata = std::fs::symlink_metadata(&path);
-        // A link to a game file on this computer is read through it; the
-        // library row (the link) stays what results are saved under.
+        // A link to a game file on this computer is read through it, and so is
+        // a game below a linked folder (a whole system kept on another drive);
+        // the library row stays what results are saved under. Where such a
+        // folder leads is settled before anything behind it is looked at.
+        let linked_folder = crate::scan_links::linked_folder_above(&path);
+        let mut metadata = match &linked_folder {
+            Some(_) => Err(std::io::ErrorKind::NotFound.into()),
+            None => std::fs::symlink_metadata(&path),
+        };
         let mut link_into_archive = false;
         let mut link_into_remote = false;
-        if metadata
-            .as_ref()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        if linked_folder.is_some()
+            || metadata
+                .as_ref()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
             use crate::storage_class::{Links, Resolved, StorageClass};
             let mounts = link_mounts.get_or_insert_with(local_archive_mounts);
@@ -1110,7 +1120,9 @@ fn preview_verification(
                         });
                         continue;
                     }
-                    if let Err(why) = preview.allow_remote_link(&path) {
+                    if let Err(why) =
+                        preview.allow_remote_link(linked_folder.as_ref().unwrap_or(&path))
+                    {
                         preview.exclusions.push(VerificationExclusion {
                             path,
                             reason: format!(
@@ -1129,7 +1141,7 @@ fn preview_verification(
                         .push(VerificationExclusion { path, reason: why });
                     continue;
                 }
-                Resolved::Itself => {}
+                Resolved::Itself => metadata = std::fs::symlink_metadata(&path),
             }
             if metadata.as_ref().is_ok_and(|metadata| metadata.is_file()) {
                 preview.links_followed.insert(path.clone());
@@ -1138,7 +1150,9 @@ fn preview_verification(
         let reason = if path_counts[&path] != 1 {
             Some("Ambiguous library path shared by multiple rows")
         } else if metadata.as_ref().is_err() {
-            Some("Unavailable file")
+            Some(UNAVAILABLE)
+        } else if metadata.as_ref().unwrap().is_dir() {
+            Some(GAME_IS_A_FOLDER)
         } else if !metadata.as_ref().unwrap().is_file() {
             Some("Unsupported directory, symlink or special file")
         } else if path.to_str().is_none() {
@@ -1462,23 +1476,20 @@ impl VerificationPreview {
 
     /// Nothing is left to read, and only for reasons that are no failure:
     /// formats the catalogue does not list, or games on network or
-    /// archive-mounted storage that this check skips. In a re-check of given
-    /// games also files that may not be read: they are noted one by one, and
-    /// the run goes on with the others instead of ending there.
+    /// archive-mounted storage that this check skips. In a check of given
+    /// games any reason a game cannot be read for (it is a folder, it may not
+    /// be read, it is gone): each is noted, and the run goes on with the
+    /// others. Ending there would end every later run at the same games. Only
+    /// where the folder of a missing game is gone too, as when a drive is
+    /// disconnected, does the run end: that is no answer about the games.
     fn reads_nothing(&self) -> bool {
         self.lists_none_of_these_formats()
             || (self.rows_population
                 && self.scope.eligible.is_empty()
                 && !self.exclusions.is_empty()
                 && self.exclusions.iter().all(|exclusion| {
-                    matches!(
-                        exclusion.reason.as_str(),
-                        NOT_IN_CATALOGUE_FORMATS
-                            | "Unrelated support file"
-                            | REMOTE_NOT_READ
-                            | LOCAL_ARCHIVE_NOT_READ
-                            | NOT_READABLE
-                    )
+                    exclusion.reason != UNAVAILABLE
+                        || super::reaudit::its_folder_is_there(&exclusion.path)
                 }))
             || (self.scope.eligible.is_empty()
                 && self.remote_skipped.games > 0
@@ -1567,6 +1578,18 @@ impl VerificationPreview {
         let evaluated =
             self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, true)?;
         self.persist(evaluated)
+    }
+
+    /// [`Self::execute`] for a person who asked for the check: every disc is
+    /// read, and no read kept from an earlier check stands in for it.
+    pub fn execute_reading_afresh(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+    ) -> Result<VerificationTotals, String> {
+        let _afresh = super::chd_track_audit::ReadingAfresh::begin();
+        self.execute(trusted, cancel, progress)
     }
 
     /// [`Self::execute`], but saves nothing unless every confirmed row reads
@@ -1802,6 +1825,10 @@ impl VerificationPreview {
         check_membership: bool,
     ) -> Result<Evaluated, String> {
         self.validate_inputs(cancel)?;
+        #[cfg(test)]
+        if self.scope.eligible.keys().any(|path| tests::fails(path)) {
+            return Err("the audit failed".into());
+        }
         // A check of chosen games compares only the games it saves, inside the
         // save's own transaction: no read of the whole library first.
         if check_membership && self.scope.saved.is_none() {
@@ -1817,7 +1844,7 @@ impl VerificationPreview {
         population.catalogue_rows_unavailable += self
             .exclusions
             .iter()
-            .filter(|e| e.reason == "Unavailable file")
+            .filter(|e| e.reason == UNAVAILABLE)
             .count();
         let targets = AuditTargets::Catalogue(population);
         // A followed game link is opened by the reading rules the scanner and

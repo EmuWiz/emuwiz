@@ -1402,6 +1402,30 @@ mod tests {
     }
 
     #[test]
+    fn files_the_settings_lack_are_named_and_an_eeprom_is_not_required() {
+        let temp = TempDir::new().unwrap();
+        let roots = roots(&temp);
+        let base = root(&roots);
+        fs::create_dir_all(base.join("system")).unwrap();
+        for file in ["mcpx.bin", "bios.bin", "hdd.qcow2"] {
+            fs::write(base.join("system").join(file), b"x").unwrap();
+        }
+        let missing = |files: &str| {
+            write_config(&base, &format!("[sys.files]\n{files}"));
+            crate::launch::xemu_system_files_missing(&profile(&roots))
+        };
+        let two = "bootrom_path = 'system/mcpx.bin'\nflashrom_path = 'system/bios.bin'\n";
+        assert_eq!(missing(two), ["virtual hard drive"]);
+        let whole = format!("{two}hdd_path = 'system/hdd.qcow2'\n");
+        assert!(missing(&whole).is_empty());
+        assert_eq!(
+            missing(&format!("{two}hdd_path = 'system/gone.qcow2'\n")),
+            ["virtual hard drive"]
+        );
+        assert_eq!(missing("").len(), 3);
+    }
+
+    #[test]
     fn config_and_required_system_file_health_are_read_only() {
         let temp = TempDir::new().unwrap();
         let roots = roots(&temp);

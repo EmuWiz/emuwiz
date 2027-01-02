@@ -72,6 +72,56 @@ fn a_game_with_current_evidence_is_not_read_again() {
     assert_eq!(again.games, first.games, "the answer does not change");
 }
 
+/// Owner, 2027-01-02 ("forced rechecking"): asked to, every chosen file is
+/// read, also where a saved result holds, and no saved checksum stands in. A
+/// match the content no longer supports goes.
+#[test]
+fn asked_to_read_again_every_chosen_file_is_read_and_a_wrong_match_goes() {
+    let f = library();
+    let ids = BTreeSet::from([1, 2, 3]);
+    let first = verify(&f, &[1, 2, 3], &AtomicBool::new(false));
+    crate::dat::sources::archive_reads::let_files_settle();
+    // (when it was read, whether it was saved without a read)
+    let saved = |id: i64| -> (String, bool) {
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .query_row(
+                "SELECT audited_at, json_extract(CAST(facts_json AS TEXT), \
+                 '$.saved_without_read_at') IS NOT NULL \
+                 FROM library_dat_identities WHERE archive_id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    let before: Vec<_> = [1, 2].map(saved).to_vec();
+    let read_again = || {
+        f.sized();
+        let registry = f.registry();
+        crate::dat::bulk_verify::read_games_again(
+            &f.db,
+            &ids,
+            inputs_for(&registry, &f),
+            &TrustedRoots::none(),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap()
+    };
+    let again = read_again();
+    assert_eq!(again.already_current, 0, "none was taken as it was");
+    assert_eq!(again.games, first.games);
+    for (id, (read, _)) in [1, 2].into_iter().zip(&before) {
+        let (now, reused) = saved(id);
+        assert!(now > *read, "{now} after {read}");
+        assert!(!reused);
+    }
+    std::fs::write(f.root.join("g0000.tap"), b"another game altogether").unwrap();
+    let after = read_again();
+    assert_eq!(after.games[&1], GameVerdict::NoMatchInInstalled);
+    assert!(matches!(&after.games[&2], GameVerdict::Verified { .. }));
+}
+
 #[test]
 fn only_the_chosen_games_are_checked() {
     let f = library();

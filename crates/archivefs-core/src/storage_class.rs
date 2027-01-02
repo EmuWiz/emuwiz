@@ -73,9 +73,9 @@ pub fn classify(path: &Path, mounts: &ArchiveMounts) -> StorageClass {
 /// What a game's library path leads to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Resolved {
-    /// Not a link: the path itself.
+    /// Not a link, or a game folder below a linked folder: the path itself.
     Itself,
-    /// A link to a regular file, read through `target` as `class`.
+    /// A link to a regular file, or one below a linked folder, read through `target` as `class`.
     File {
         target: PathBuf,
         class: StorageClass,
@@ -103,10 +103,12 @@ impl Links {
         Self { resolver }
     }
 
-    /// Resolves `path` when it is a link (reads only `path`'s own metadata
-    /// when it is not).
+    /// Resolves `path` when it is a link or lies below a linked folder (reads
+    /// only the metadata of `path` and of the folders above it otherwise).
     pub fn resolve(&mut self, path: &Path, mounts: &ArchiveMounts) -> Resolved {
-        use crate::scan_links::BrokenLinkCause;
+        if let Some(folder) = crate::scan_links::linked_folder_above(path) {
+            return self.below(path, &folder, mounts);
+        }
         let Ok(first) = std::fs::symlink_metadata(path) else {
             return Resolved::Itself;
         };
@@ -137,21 +139,64 @@ impl Links {
                     found.target.display()
                 ))
             }
-            Err(BrokenLinkCause::NotChecked { .. }) => Resolved::File {
-                target: written_target(path),
-                class: StorageClass::Remote,
-            },
-            Err(BrokenLinkCause::StorageUnavailable { .. }) => Resolved::File {
-                target: written_target(path),
-                class: StorageClass::NotAnswering,
-            },
-            Err(cause) => Resolved::Unsupported(format!(
-                "A link that cannot be followed: {} ({})",
-                cause.label(),
-                written_target(path).display()
-            )),
+            Err(cause) => not_followed(written_target(path), &cause),
         }
     }
+
+    /// A game below the linked folder `folder`, by its real place. A game that
+    /// is a folder itself is no file to read: it stays what it is.
+    fn below(&mut self, path: &Path, folder: &Path, mounts: &ArchiveMounts) -> Resolved {
+        if let Err(cause) = self.resolver.resolve(folder) {
+            let rest = path.strip_prefix(folder).unwrap_or(Path::new(""));
+            return not_followed(written_target(folder).join(rest), &cause);
+        }
+        let found = self
+            .resolver
+            .resolve_path(path)
+            .and_then(|real| Some((std::fs::symlink_metadata(&real).ok()?, real)));
+        let Some((metadata, real)) = found else {
+            return Resolved::Unsupported(format!(
+                "It cannot be reached through the linked folder {}",
+                folder.display()
+            ));
+        };
+        if let Some(why) = crate::scan_links::read_refused(&real) {
+            return Resolved::Unsupported(format!(
+                "A linked folder into {why} ({}), which is never read",
+                real.display()
+            ));
+        }
+        if metadata.is_dir() {
+            return Resolved::Itself;
+        }
+        if !metadata.is_file() {
+            return Resolved::Unsupported(format!(
+                "A device or other special file ({}), not a game file",
+                real.display()
+            ));
+        }
+        Resolved::File {
+            class: classify(&real, mounts),
+            target: real,
+        }
+    }
+}
+
+/// What a link that could not be followed to `target` counts as.
+fn not_followed(target: PathBuf, cause: &crate::scan_links::BrokenLinkCause) -> Resolved {
+    use crate::scan_links::BrokenLinkCause;
+    let class = match cause {
+        BrokenLinkCause::NotChecked { .. } => StorageClass::Remote,
+        BrokenLinkCause::StorageUnavailable { .. } => StorageClass::NotAnswering,
+        _ => {
+            return Resolved::Unsupported(format!(
+                "A link that cannot be followed: {} ({})",
+                cause.label(),
+                target.display()
+            ));
+        }
+    };
+    Resolved::File { target, class }
 }
 
 /// Where the link at `path` points as written, made absolute without asking
@@ -265,6 +310,29 @@ mod tests {
             links.resolve(&link, &none()),
             Resolved::File {
                 target,
+                class: StorageClass::Remote
+            }
+        );
+    }
+
+    /// The same for a game below a linked folder: nothing behind the link is
+    /// looked at.
+    #[test]
+    fn a_linked_folder_into_remote_storage_is_not_looked_into() {
+        let dir = tempfile::tempdir().unwrap();
+        let point = dir.path().join("remote");
+        std::os::unix::fs::symlink(point.join("Collection"), dir.path().join("system")).unwrap();
+        let table = format!(
+            "36 25 0:44 / {} rw,relatime - fuse.rclone remote: rw\n",
+            point.display()
+        );
+        let mut links = Links {
+            resolver: crate::scan_links::LinkResolver::with_table(&table, None),
+        };
+        assert_eq!(
+            links.resolve(&dir.path().join("system/game.zip"), &none()),
+            Resolved::File {
+                target: point.join("Collection/game.zip"),
                 class: StorageClass::Remote
             }
         );

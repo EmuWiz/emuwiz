@@ -80,6 +80,16 @@ pub(super) fn diagnose(summary: Option<&GameReadinessSummary>) -> Diagnosis {
             action: None,
         };
     }
+    // A disc "Play from archive" starts is neither unsupported nor a problem;
+    // its emulator is asked when that button is pressed.
+    if current && summary.status == S::InArchive {
+        return Diagnosis {
+            verdict: Verdict::NotChecked,
+            reason: summary.headline.clone(),
+            explanation: summary.explanation.clone(),
+            action: summary.primary_action,
+        };
+    }
     // Findings are ordered most actionable first.
     if current
         && !summary.findings.is_empty()

@@ -143,6 +143,34 @@ fn firmware_blockers(health: &XemuHealth) -> Vec<LaunchBlocker> {
         .collect()
 }
 
+/// The system files this xemu is not set up with: named in its settings but
+/// not there, or not named at all. Says what the settings lack, not what Play
+/// refuses: Play stops only for a named file that is gone. A settings file
+/// without an EEPROM is complete, as xemu makes its own.
+pub fn xemu_system_files_missing(profile: &crate::patch_manager::XemuProfile) -> Vec<&'static str> {
+    use crate::patch_manager::{XemuSystemFileKind as Kind, XemuSystemFileState as State};
+    crate::patch_manager::inspect_xemu_game(profile, &Default::default())
+        .config
+        .system_files
+        .iter()
+        .filter_map(|file| {
+            let name = match file.kind {
+                Kind::McpxBootRom => "MCPX boot ROM",
+                Kind::FlashBios => "flash BIOS",
+                Kind::Eeprom => "EEPROM",
+                Kind::HddImage => "virtual hard drive",
+                Kind::DvdImage => return None,
+            };
+            let lacking = match file.state {
+                State::Missing => true,
+                State::NotConfigured => file.kind != Kind::Eeprom,
+                _ => false,
+            };
+            lacking.then_some(name)
+        })
+        .collect()
+}
+
 /// Builds a safe xemu argv plan from only an already-authorized launch
 /// candidate, an already-computed launch binding result, the verified XBE
 /// title ID the caller freshly re-confirmed, and xemu's own already-

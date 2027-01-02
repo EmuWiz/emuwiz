@@ -346,7 +346,7 @@ fn read_kept(
     folder: &Path,
     changed: (u64, u32),
     own: &[OwnRename],
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     let text = std::fs::read_to_string(kept_file(store, folder)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let same_folder = value.get("folder")?.as_str()? == folder.to_str()?;
@@ -376,24 +376,101 @@ fn read_kept(
             change
                 .came
                 .iter()
-                .filter(|name| is_picture_name(name))
+                .filter(|name| is_picture_name(name) && !says_no_picture(&folder.join(name)))
                 .cloned(),
         );
         at = change.after;
     }
-    (at == changed).then(|| names.into_iter().collect())
+    let looked = value.get("no_pictures_left_out").is_some();
+    (at == changed).then(|| (names.into_iter().collect(), looked))
 }
 
-fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String]) {
+/// Pictures that only say there is no picture, which scrapers save under the
+/// games' names: length and SHA-256.
+const NO_PICTURES: &[(u64, &str)] = &[
+    // ScreenScraper's "No Screenshot Found".
+    (
+        15_041,
+        "9472fd768d7482054b692e1199ee9d176d677a66bd976a8930cb5f37aef5cec4",
+    ),
+    // The tests' own: "none".
+    #[cfg(test)]
+    (
+        4,
+        "140bedbf9c3f6d56a9846d2ba7088798683f4da0c248231336e6a05679e4fdfe",
+    ),
+];
+
+/// Whether the file is one of [`NO_PICTURES`]. Only a file of exactly that
+/// length is read.
+fn says_no_picture(file: &Path) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(length) = std::fs::symlink_metadata(file).map(|data| data.len()) else {
+        return false;
+    };
+    NO_PICTURES.iter().any(|(size, sha256)| {
+        *size == length
+            && std::fs::read(file).is_ok_and(|bytes| {
+                let digest = Sha256::digest(&bytes);
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    == *sha256
+            })
+    })
+}
+
+/// Takes the files that only say there is no picture out of `names`. Those in
+/// `pictures` are known to be real ones and are not looked at again: a folder
+/// can hold tens of thousands. False when told to stop before the end.
+fn leave_out_no_pictures(
+    folder: &Path,
+    names: &mut Vec<String>,
+    pictures: &BTreeSet<String>,
+    stop: Option<&AtomicBool>,
+) -> bool {
+    let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+    names.retain(|name| {
+        pictures.contains(name) || stopped() || !says_no_picture(&folder.join(name))
+    });
+    !stopped()
+}
+
+/// The names kept for `folder` when they were looked through, also when the
+/// folder changed since.
+fn looked_through(store: &Path, folder: &Path) -> BTreeSet<String> {
+    let read = || -> Option<BTreeSet<String>> {
+        let text = std::fs::read_to_string(kept_file(store, folder)).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        if value.get("folder")?.as_str()? != folder.to_str()? {
+            return None;
+        }
+        value.get("no_pictures_left_out")?;
+        let names = value.get("names")?.as_array()?.iter();
+        Some(
+            names
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect(),
+        )
+    };
+    read().unwrap_or_default()
+}
+
+/// `looked`: the files that only say there is no picture are left out.
+fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String], looked: bool) {
     let Some(folder_text) = folder.to_str() else {
         return;
     };
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "folder": folder_text,
         "seconds": changed.0,
         "nanos": changed.1,
         "names": names,
     });
+    if looked {
+        value["no_pictures_left_out"] = true.into();
+    }
     if std::fs::create_dir_all(store).is_ok()
         && let Ok(bytes) = serde_json::to_vec(&value)
     {
@@ -623,6 +700,9 @@ impl BesideGames {
                 self.unlooked.insert(folder.to_path_buf());
                 continue;
             }
+            // Looked through for covers only: they decide whether a game still
+            // needs one, and every file looked at costs a read.
+            let covers = kind == AssetKind::CoverFront;
             let changed = changed_at(&media);
             let kept = match (&self.store, changed) {
                 (Some(store), Some(changed)) => {
@@ -631,22 +711,39 @@ impl BesideGames {
                 }
                 _ => None,
             };
-            let names = if let Some(names) = kept {
+            let names = if let Some((mut names, looked)) = kept {
                 self.reused += 1;
+                // A listing an older version kept: looked through once.
+                let looked_now = covers
+                    && !looked
+                    && self.list_now
+                    && leave_out_no_pictures(
+                        &media,
+                        &mut names,
+                        &BTreeSet::new(),
+                        self.stop.as_deref(),
+                    );
                 // Folded into the kept listing, so the record of renames can
                 // be emptied at the end of this pass.
                 if self.list_now
-                    && self.own.contains_key(&media)
+                    && (looked_now || looked && self.own.contains_key(&media))
                     && let (Some(store), Some(changed)) = (&self.store, changed)
                 {
-                    keep(store, &media, changed, &names);
+                    keep(store, &media, changed, &names, looked || looked_now);
                 }
                 names
             } else if !self.list_now {
                 self.waiting += 1;
                 continue;
             } else {
-                let (names, truncated) = list(&media, self.stop.as_deref());
+                let (mut names, mut truncated) = list(&media, self.stop.as_deref());
+                if covers {
+                    let pictures = (self.store.as_deref())
+                        .map(|store| looked_through(store, &media))
+                        .unwrap_or_default();
+                    truncated |=
+                        !leave_out_no_pictures(&media, &mut names, &pictures, self.stop.as_deref());
+                }
                 self.listed += 1;
                 self.truncated |= truncated;
                 // Kept only when the folder did not change while it was read.
@@ -657,7 +754,7 @@ impl BesideGames {
                     && crate::identity_source::hashing::storage_shows_every_change(&media)
                     && changed_at(&media) == Some(before)
                 {
-                    keep(store, &media, before, &names);
+                    keep(store, &media, before, &names, covers);
                 }
                 names
             };
@@ -779,6 +876,68 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_only_says_there_is_none_is_no_picture() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("arcade");
+        let names = ["one.png", "two.png"].map(str::to_owned);
+        for name in &names {
+            touch(&system.join("covers").join(name));
+        }
+        // Of another length or with other contents a file is a picture.
+        let same_length = vec![0u8; NO_PICTURES[0].0 as usize];
+        std::fs::write(system.join("covers/two.png"), same_length).unwrap();
+        let mut left = names.to_vec();
+        let none = BTreeSet::new();
+        assert!(leave_out_no_pictures(
+            &system.join("covers"),
+            &mut left,
+            &none,
+            None
+        ));
+        assert_eq!(left, names);
+        // A listing kept by a version that did not look is looked through once.
+        let store = folder.path().join("store");
+        let covers = system.join("covers");
+        let changed = changed_at(&covers).unwrap();
+        let old = serde_json::json!({
+            "folder": covers.to_str().unwrap(),
+            "seconds": changed.0, "nanos": changed.1, "names": names,
+        });
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(kept_file(&store, &covers), old.to_string()).unwrap();
+        assert!(!read_kept(&store, &covers, changed, &[]).unwrap().1);
+        let mut beside = BesideGames::with_store(Some(store.clone()));
+        assert_eq!(beside.for_game(&system.join("one.zip")).len(), 1);
+        let (kept, looked) = read_kept(&store, &covers, changed, &[]).unwrap();
+        assert!(looked && kept == names);
+        // Known for the next listing, also after the folder changed.
+        assert_eq!(looked_through(&store, &covers), names.into_iter().collect());
+    }
+
+    #[test]
+    fn a_cover_that_says_there_is_none_gives_way_to_a_real_one_or_to_none() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("arcade");
+        touch(&system.join("assets/covers/one.png"));
+        touch(&system.join("covers/three.png"));
+        touch(&system.join("screenshots/two.png"));
+        for name in ["one", "two"] {
+            std::fs::write(system.join(format!("covers/{name}.png")), b"none").unwrap();
+        }
+        let mut beside = BesideGames::with_store(Some(folder.path().join("store")));
+        let mut cover = |game: &str| {
+            (beside.for_game(&system.join(game)).into_iter())
+                .find(|picture| picture.kind == AssetKind::CoverFront)
+                .map(|picture| picture.path)
+        };
+        assert_eq!(cover("one.zip"), Some(system.join("assets/covers/one.png")));
+        assert_eq!(cover("two.zip"), None);
+        assert_eq!(cover("three.zip"), Some(system.join("covers/three.png")));
+        // The files themselves are left alone.
+        assert!(system.join("covers/two.png").is_file());
     }
 
     #[test]

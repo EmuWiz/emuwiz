@@ -15,6 +15,11 @@ fn body(n: usize) -> Vec<u8> {
     format!("synthetic tape number {n:04}").into_bytes()
 }
 
+/// For tests of a set that did not end in time after a stop.
+fn give_sets_up_at_once() {
+    crate::dat::reaudit::FINISH_SET_FOR_TEST.set(std::time::Duration::ZERO);
+}
+
 impl Fixture {
     /// A catalogue listing `games` tapes; game `n` is `body(n)`.
     fn write_games_dat(&self, games: usize, version: &str) {
@@ -200,6 +205,7 @@ fn a_stopped_run_keeps_finished_sets_and_resumes_with_the_rest() {
 
 #[test]
 fn a_stop_during_hashing_saves_nothing_from_that_set() {
+    give_sets_up_at_once();
     let f = Fixture::legacy_library(4);
     let before = f.dat_rows();
     let cancel = AtomicBool::new(false);
@@ -772,7 +778,11 @@ fn a_second_run_on_the_same_library_is_refused_while_one_is_running() {
         })
         .unwrap();
     let refused = refused.take().unwrap().unwrap_err();
-    assert!(refused.contains("already running"), "{refused}");
+    assert!(refused.starts_with("Not started"), "{refused}");
+    assert!(
+        refused.contains("ZX Spectrum is being checked now"),
+        "{refused}"
+    );
     assert_eq!(report.verified, 2);
 }
 
@@ -873,35 +883,56 @@ fn a_run_only_touches_rows_in_its_plan() {
 }
 
 #[test]
-fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
-    // A game the set would save leaves the library under the run. Which step
-    // notices first (the catalogue check or the save guard) does not matter:
-    // the run stops and nothing is saved. (Games added elsewhere in the
-    // library do not stop it: see the next test.)
-    let f = Fixture::legacy_library(2);
+fn a_game_that_leaves_the_library_under_a_set_is_not_saved_and_the_others_are() {
+    // Three sets of two games. While the second set is read, its first game
+    // leaves the library. Nothing is saved for it, everything else is saved
+    // under its own id, and the third set still gets its turn.
+    let f = Fixture::legacy_library(6);
     let report = f
-        .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
-            if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
+        .reaudit_with(&f.plan(), 2, &AtomicBool::new(false), &|p| {
+            if matches!(&p, ReauditProgress::Audit(DatAuditProgress::Hashing { file_name, .. }) if file_name.contains("g0002"))
+            {
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
                     .execute_batch(
-                        "DELETE FROM screenscraper_enrichments WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM library_dat_identities WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM verified_identity_facts WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM platform_assignments WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM archive_scan_observations WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM archives WHERE id = (SELECT MIN(id) FROM archives);",
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = 3;
+                         DELETE FROM library_dat_identities WHERE archive_id = 3;
+                         DELETE FROM verified_identity_facts WHERE archive_id = 3;
+                         DELETE FROM platform_assignments WHERE archive_id = 3;
+                         DELETE FROM archive_scan_observations WHERE archive_id = 3;
+                         DELETE FROM archives WHERE id = 3;",
                     )
                     .unwrap();
             }
         })
         .unwrap();
+    assert!(report.stopped.is_none(), "{report:?}");
+    assert_eq!((report.verified, report.saved), (5, 5), "{report:?}");
     assert!(
-        matches!(&report.stopped, Some(ReauditStop::Interrupted(_))),
+        report.not_checked.iter().all(|note| note.archive_id == 3),
         "{report:?}"
     );
-    assert_eq!(report.saved, 0, "{report:?}");
-    assert!(f.statuses().values().all(|s| *s == Status::MissingProof));
+    assert!(f.notes().iter().all(|note| note.archive_id == 3));
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let saved: Vec<(i64, String)> = conn
+        .prepare("SELECT archive_id, facts_json FROM library_dat_identities ORDER BY archive_id")
+        .unwrap()
+        .query_map([], |r| {
+            let facts: Vec<u8> = r.get(1)?;
+            Ok((r.get(0)?, String::from_utf8(facts).unwrap()))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let ids: Vec<i64> = saved.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids, [1, 2, 4, 5, 6]);
+    for (id, facts) in &saved {
+        for other in 1..=6 {
+            let name = format!("Game {:04}", other - 1);
+            assert_eq!(facts.contains(&name), other == *id, "{id}: {facts}");
+        }
+    }
+    assert!(f.statuses().values().all(|s| *s != Status::MissingProof));
 }
 
 /// Games added to the library outside the set during a run cannot harm what
@@ -1736,6 +1767,7 @@ fn gate_a_whole_platform_check_marks_an_import_only_when_it_saves_a_row_for_that
 
 #[test]
 fn gate_a_recheck_stopped_while_hashing_marks_no_import_at_all() {
+    give_sets_up_at_once();
     let f = Fixture::legacy_library(3);
     f.add(
         50,
@@ -3899,6 +3931,65 @@ mod first_matching {
             );
         }
 
+        /// A check of one game against one list reads the file. When it holds
+        /// something else than another list's saved match says, that match is
+        /// no longer proof, though size and times show no change.
+        #[test]
+        fn a_read_that_finds_other_content_withdraws_what_other_lists_proved() {
+            let c = c64();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let proven = |source: &str| -> bool {
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT json_extract(CAST(facts_json AS TEXT), '$.audit_file') IS NOT NULL \
+                         FROM library_dat_identities WHERE archive_id = 2 AND dat_source_id = ?1",
+                        [source],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            let check_arcade = || {
+                let registry = c.registry();
+                let arcade = crate::dat::configured_catalogues::resolve_configured_catalogue(
+                    "c64-arcade",
+                    inputs_for(&registry, &c.f),
+                )
+                .unwrap();
+                let path = c.f.root.join("shared.tap");
+                preview_game_verification(arcade, c.f.db.clone(), C64.into(), 2, path)
+                    .unwrap()
+                    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+                    .unwrap()
+                    .verified
+            };
+            assert!(proven("c64-adventure"));
+            assert_eq!(check_arcade(), 1);
+            assert!(proven("c64-adventure"), "the same content");
+            // As if the other list's result came from other content.
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            let facts: Vec<u8> = conn
+                .query_row(
+                    "SELECT facts_json FROM library_dat_identities \
+                     WHERE archive_id = 2 AND dat_source_id = 'c64-adventure'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+            facts["audited_hashes"]["sha1"] = sha1(&tape("Something else")).into();
+            conn.execute(
+                "UPDATE library_dat_identities SET facts_json = ?1 \
+                 WHERE archive_id = 2 AND dat_source_id = 'c64-adventure'",
+                [serde_json::to_vec(&facts).unwrap()],
+            )
+            .unwrap();
+            drop(conn);
+            assert_eq!(check_arcade(), 1);
+            assert!(!proven("c64-adventure"), "it says something else");
+            assert!(proven("c64-arcade"));
+        }
+
         /// Whether a drive or the zip is at fault is found out by reading the
         /// file once for all lists, and only for a zip that looks damaged:
         /// never for a locked one or one a list knows.
@@ -4175,6 +4266,7 @@ mod first_matching {
         /// is what stays when EmuWiz ends in the middle of it. The read itself
         /// is stopped in good order, as for a pause or a started game.
         fn stopped_in_the_middle(c: &C64Library) -> crate::database::DatRecheckAttempt {
+            give_sets_up_at_once();
             use crate::dat::archive::ArchiveMemberSourceError;
             use crate::dat::sources::archive_reads::{LONG_IN_TESTS, PRETEND};
             let before = note_of(c, 51).map(|note| note.reason);
@@ -5723,6 +5815,105 @@ mod first_matching {
             }
         }
 
+        /// After the lists of a system changed, its games are taken in this
+        /// order: those a saved checksum answers, those never checked, those
+        /// that have to be read a second time, and last those an older
+        /// revision verified. What the page calls "awaiting first check" is
+        /// what goes second, a game only another system's list was asked
+        /// about included.
+        #[test]
+        fn games_never_checked_come_before_those_read_a_second_time() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            use crate::identity_source::hashing::{FILESYSTEM_TYPE, FileFingerprint};
+            FILESYSTEM_TYPE.set(Some(0xef53));
+            let mut c = c64();
+            c.dats.truncate(2);
+            c.f.add(8, "saved.tap", Some(&tape("Saved")), Some(C64));
+            c.f.zip("saved.zip", "saved.tap", &tape("In a ZIP"));
+            c.f.add(51, "saved.zip", None, Some(C64));
+            let_files_settle();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            // Game 5 as it was recorded before the date of a read was kept.
+            let undated = conn
+                .execute(
+                    "UPDATE dat_catalogue_set_no_matches SET facts_json = \
+                     CAST(json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') AS BLOB) \
+                     WHERE archive_id = 5",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(undated, 1);
+
+            // Packed games with a saved checksum, which is the pack's own:
+            // 52 was asked of a list of the C64, 63 of a Spectrum list only.
+            for (id, name) in [(52, "before.7z"), (63, "elsewhere.7z")] {
+                c.f.add(id, name, Some(&tape(name)), Some(C64));
+                let path = c.f.root.join(name);
+                let file = FileFingerprint::observe(&path).unwrap();
+                let mut facts: serde_json::Value = serde_json::from_slice(
+                    &conn
+                        .query_row(
+                            "SELECT facts_json FROM dat_catalogue_set_no_matches \
+                             WHERE archive_id = 8",
+                            [],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+                facts["source"] = c.f.facts(1)["source"].clone();
+                let source = if id == 63 {
+                    facts["source"]["catalogue_names"] =
+                        serde_json::json!(["Sinclair ZX Spectrum - Games - [TAP]"]);
+                    "zx-list"
+                } else {
+                    "c64-adventure"
+                };
+                facts["source"]["source_id"] = source.into();
+                facts["audited_hashes"]["size_bytes"] = file.size_bytes.into();
+                facts["audit_file"] = serde_json::to_value(&file).unwrap();
+                conn.execute_batch(
+                    "CREATE TEMP TABLE other AS SELECT * FROM library_dat_identities \
+                     WHERE archive_id = 1;",
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE other SET id = NULL, archive_id = ?1, dat_source_id = ?2, \
+                     verification_state = 'no_match', facts_json = ?3",
+                    rusqlite::params![id, source, serde_json::to_vec(&facts).unwrap()],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "INSERT INTO library_dat_identities SELECT * FROM other; DROP TABLE other;",
+                )
+                .unwrap();
+            }
+            c.f.add(61, "never.tap", Some(&tape("Never")), Some(C64));
+            c.f.zip("never.zip", "never.tap", &tape("Never, in a ZIP"));
+            c.f.add(62, "never.zip", None, Some(C64));
+
+            // The list that verified game 1 has a new revision, and one joins.
+            c.dats[0].2.push(("Newly Listed".into(), tape("Newly")));
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Puzzle",
+                ("Another Game", tape("A game none of the others is")),
+            );
+            let mut plan = c.plan();
+            plan.saved_checksums_first();
+            plan.older_revisions_last();
+            let order: Vec<i64> = (plan.plan.groups.iter())
+                .flat_map(|group| group.items.iter().map(|item| item.archive_id))
+                .filter(|id| [1, 5, 8].contains(id) || *id > 50)
+                .collect();
+            let awaiting = counts_of(&c).ready_to_check;
+            FILESYSTEM_TYPE.set(None);
+            assert_eq!(order, [8, 51, 61, 62, 63, 5, 52, 1]);
+            assert_eq!(awaiting, 3, "the page says the same of 61, 62 and 63");
+        }
+
         /// Owner, 2027-01-02: "Automatically reconsider affected games using
         /// saved identification evidence when catalogues are added or
         /// improved", without reading the games again. A list that joins or
@@ -5857,6 +6048,7 @@ mod first_matching {
 
         #[test]
         fn a_stopped_or_failed_run_never_records_not_listed() {
+            give_sets_up_at_once();
             // Stopped while reading the second list.
             let c = c64();
             let cancel = AtomicBool::new(false);
@@ -6063,6 +6255,7 @@ mod first_matching {
         /// Review B3: a stop during the saves records no "listed in none".
         #[test]
         fn a_stop_during_the_saves_records_no_not_listed() {
+            give_sets_up_at_once();
             let c = c64();
             let plan = c.plan();
             let cancel = AtomicBool::new(false);
@@ -6081,6 +6274,91 @@ mod first_matching {
             let next = c.plan();
             assert_eq!(next.not_listed, 0);
             assert_eq!(next.plan.games() + next.already_checked, 6);
+        }
+
+        /// The other side of the two tests above (owner, 2027-01-02: "Normal
+        /// Stop ... must preserve all successfully completed results"): with
+        /// time to finish its games a stopped check ends as one that was never
+        /// stopped. "In no list" is recorded for the game every list was
+        /// asked about, and for no other.
+        #[test]
+        fn a_stop_that_lets_the_games_finish_records_what_every_list_answered() {
+            let undisturbed = c64();
+            undisturbed.run(&undisturbed.plan().plan, &AtomicBool::new(false), &|_| {});
+            let not_listed = undisturbed.not_listed_rows();
+            assert_eq!(
+                not_listed.iter().map(|row| row.0).collect::<Vec<_>>(),
+                vec![5]
+            );
+            for stop_at in [1, 2, 4] {
+                let c = c64();
+                let plan = c.plan().plan;
+                let lists = plan.groups[0].pool.len();
+                assert_eq!(not_listed[0].2, lists as i64, "every list was asked");
+                let asked = std::cell::RefCell::new(BTreeSet::new());
+                let cancel = AtomicBool::new(false);
+                let report = c.run(&plan, &cancel, &|p| {
+                    if let ReauditProgress::CatalogueOfSet { index, .. } = p {
+                        asked.borrow_mut().insert(index);
+                        if index == stop_at {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                assert!(cancel.load(Ordering::Relaxed));
+                assert_eq!(asked.borrow().len(), lists, "stopped at list {stop_at}");
+                assert_eq!(report.no_match, 1, "{report:#?}");
+                assert_eq!(c.not_listed_rows(), not_listed);
+                assert_eq!(c.identity_rows(), undisturbed.identity_rows());
+                assert_eq!(c.plan().plan.games(), undisturbed.plan().plan.games());
+            }
+        }
+
+        /// A save that fails in the middle: the game it was for is not "in no
+        /// list" and has no result; it is checked again. What every list
+        /// answered about the others stands.
+        #[test]
+        fn a_game_whose_save_failed_is_never_not_listed_and_is_checked_again() {
+            let c = c64();
+            c.f.add(7, "arcade.tap", Some(&tape("Arcade Only")), Some(C64));
+            let sql = |text: &str| {
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .execute_batch(text)
+                    .unwrap();
+            };
+            sql(
+                "CREATE TRIGGER no_arcade BEFORE INSERT ON library_dat_identities \
+                 WHEN NEW.dat_source_id = 'c64-arcade' \
+                 BEGIN SELECT RAISE(ABORT, 'synthetic: the save fails'); END;",
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let about_seven = |c: &C64Library| {
+                c.identity_rows().iter().any(|row| row.0 == 7)
+                    || c.not_listed_rows().iter().any(|row| row.0 == 7)
+            };
+            assert!(!about_seven(&c), "{:#?}", c.identity_rows());
+            assert!(c.not_listed_rows().iter().all(|row| row.0 == 5));
+            assert!(
+                c.identity_rows().iter().any(|row| row.0 == 1),
+                "the other lists' results are kept"
+            );
+            sql("DROP TRIGGER no_arcade;");
+            let again = c.plan().plan;
+            assert!(
+                again
+                    .groups
+                    .iter()
+                    .flat_map(|group| &group.items)
+                    .any(|item| item.archive_id == 7),
+                "it is planned again"
+            );
+            c.run(&again, &AtomicBool::new(false), &|_| {});
+            assert!(
+                c.identity_rows()
+                    .iter()
+                    .any(|row| row.0 == 7 && row.1 == "c64-arcade")
+            );
         }
 
         #[test]
@@ -6193,6 +6471,10 @@ mod auto_pass;
 mod bulk;
 #[path = "reaudit/counts.rs"]
 mod counts;
+#[path = "reaudit/kept.rs"]
+mod kept;
+#[path = "reaudit/linked_folders.rs"]
+mod linked_folders;
 #[path = "reaudit/remote.rs"]
 mod remote;
 
