@@ -22240,8 +22240,11 @@ echo "$out"
         fs::write(unknown.join("unknown.scummvm"), b"kyra1").unwrap();
         let config = config_for(&source, &root.join("mount"));
         let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        // Beside the games, whose folder has the name the stand-in would take.
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
         crate::scummvm_detection::TEST_EXECUTABLE
-            .with(|c| *c.borrow_mut() = Some(fake_scummvm(&root)));
+            .with(|c| *c.borrow_mut() = Some(fake_scummvm(&bin)));
         let summary = scan_and_persist(&mut database, &config, "test").unwrap();
         crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
         let said = summary.scummvm.marker_without_game;
