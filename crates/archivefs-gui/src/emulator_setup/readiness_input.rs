@@ -222,36 +222,118 @@ pub(crate) fn disc_zip_roots(
     if system.eq_ignore_ascii_case(archivefs_core::launch::DOLPHIN_SUPPORTED_PLATFORM_ID)
         || system.eq_ignore_ascii_case("Wii")
     {
-        return dolphin_archive_setup(readiness)
+        return dolphin_archive_setup(readiness, system, None)
+            .ok()
             .map(|setup| DiscZipRoots::Dolphin(Box::new(setup)));
     }
     None
 }
 
-/// The Dolphin a disc unpacked from an archive is started with: the already
-/// scanned profile, only when exactly one can be started. Never a guess
-/// between two; `None` then, and the Launch page says what to choose.
-fn dolphin_archive_setup(
+/// The Dolphin a disc in an archive is started with: the already scanned
+/// profile the player's saved choice names (for the game, when `game_key` is
+/// known, else for the system), or with nothing chosen the only one that can
+/// be started. Never a guess between two, and never another one in place of
+/// the chosen one; `Err` says why, and nothing is unpacked.
+pub(crate) fn dolphin_archive_setup(
     readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
-) -> Option<launch_readiness_page::disc_zip::DolphinZipSetup> {
+    system: &str,
+    game_key: Option<&str>,
+) -> Result<launch_readiness_page::disc_zip::DolphinZipSetup, String> {
     let crate::emulator_setup::state::DolphinLocalProfilesState::Ready(ready) =
         &readiness.dolphin_local_profiles
     else {
-        return None;
+        return Err(NO_ONE_DOLPHIN.into());
     };
-    let mut startable = ready.discovery.profiles.iter().filter(|profile| {
-        archivefs_core::patch_manager::resolve_dolphin_native_launch_binding(profile, &ready.roots)
+    let startable: Vec<_> = ready
+        .discovery
+        .profiles
+        .iter()
+        .filter(|profile| {
+            archivefs_core::patch_manager::resolve_dolphin_native_launch_binding(
+                profile,
+                &ready.roots,
+            )
             .is_ok()
-    });
-    let profile = startable.next()?.clone();
-    if startable.next().is_some() {
-        return None;
-    }
-    Some(launch_readiness_page::disc_zip::DolphinZipSetup {
+        })
+        .collect();
+    let choice = archivefs_core::launch::launch_choice::effective_choice(
+        if system.eq_ignore_ascii_case("Wii") {
+            "Wii"
+        } else {
+            archivefs_core::launch::DOLPHIN_SUPPORTED_PLATFORM_ID
+        },
+        game_key,
+        readiness.launch_choices.inputs(),
+    )
+    .map(|choice| choice.map(|(_, option)| option));
+    let ids: Vec<&str> = startable
+        .iter()
+        .map(|profile| profile.profile_id.as_str())
+        .collect();
+    let at = dolphin_for_archive(&ids, choice)?;
+    Ok(launch_readiness_page::disc_zip::DolphinZipSetup {
         roots: ready.roots.clone(),
-        profile,
+        profile: startable[at].clone(),
         known_game_id: None,
     })
+}
+
+const NO_ONE_DOLPHIN: &str = "EmuWiz cannot tell which Dolphin to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked.";
+
+/// Which of the `startable` Dolphin profiles plays a disc in an archive.
+fn dolphin_for_archive(
+    startable: &[&str],
+    choice: Result<Option<&str>, String>,
+) -> Result<usize, String> {
+    let choice = choice.map_err(|why| {
+        format!(
+            "EmuWiz could not read your saved emulator choices ({why}), so it will not guess which Dolphin to start. Nothing was unpacked."
+        )
+    })?;
+    match choice {
+        Some(option) => startable
+            .iter()
+            .position(|id| option.strip_prefix("standalone/dolphin/") == Some(*id))
+            .ok_or_else(|| {
+                format!(
+                    "You chose {} for this game or its system, and it cannot start a game from an archive now. EmuWiz starts no other emulator in its place. Choose a Dolphin that is ready, or unpack the game, then press Play again. Nothing was unpacked.",
+                    archivefs_core::launch::launch_choice::describe_option_id(option)
+                )
+            }),
+        None if startable.len() == 1 => Ok(0),
+        None => Err(NO_ONE_DOLPHIN.into()),
+    }
+}
+
+#[cfg(test)]
+mod dolphin_archive_choice_tests {
+    use super::{NO_ONE_DOLPHIN, dolphin_for_archive};
+
+    const TWO: [&str; 2] = ["dolphin:/home/user/a/User", "dolphin:/home/user/b/User"];
+
+    #[test]
+    fn with_nothing_chosen_only_a_single_dolphin_is_started() {
+        assert_eq!(dolphin_for_archive(&TWO[..1], Ok(None)), Ok(0));
+        for none_or_two in [&TWO[..0], &TWO[..]] {
+            assert_eq!(
+                dolphin_for_archive(none_or_two, Ok(None)),
+                Err(NO_ONE_DOLPHIN.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn the_chosen_dolphin_is_started_and_no_other_in_its_place() {
+        let second = format!("standalone/dolphin/{}", TWO[1]);
+        assert_eq!(dolphin_for_archive(&TWO, Ok(Some(&second))), Ok(1));
+        // The chosen one is not ready: the only other one is not taken.
+        let refused = dolphin_for_archive(&TWO[..1], Ok(Some(&second))).unwrap_err();
+        assert!(refused.contains("/home/user/b/User"), "{refused}");
+        let core = "retroarch/native/user/dolphin_libretro";
+        let refused = dolphin_for_archive(&TWO[..1], Ok(Some(core))).unwrap_err();
+        assert!(refused.contains("RetroArch core"), "{refused}");
+        assert!(dolphin_for_archive(&TWO[..1], Err("damaged".into())).is_err());
+    }
 }
 
 /// The xemu setup the player's saved choice for the Xbox system names (a

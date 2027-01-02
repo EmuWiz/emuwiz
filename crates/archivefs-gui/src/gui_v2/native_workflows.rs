@@ -2663,18 +2663,38 @@ impl NativeWorkflows {
         } else {
             ("xemu", "xemu")
         };
-        let Some(mut roots) = crate::emulator_setup::readiness_input::disc_zip_roots(
-            &self.app.emulator_readiness,
-            &system,
-        ) else {
-            let why = format!(
+        // The game's own saved choice counts where the card knows its key.
+        let game_key = match input {
+            launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => {
+                plan.game_key.as_deref()
+            }
+            _ => None,
+        };
+        let found = if adapter == "dolphin" {
+            crate::emulator_setup::readiness_input::dolphin_archive_setup(
+                &self.app.emulator_readiness,
+                &system,
+                game_key,
+            )
+            .map(|setup| launch_readiness_page::disc_zip::DiscZipRoots::Dolphin(Box::new(setup)))
+        } else {
+            crate::emulator_setup::readiness_input::disc_zip_roots(
+                &self.app.emulator_readiness,
+                &system,
+            )
+            .ok_or_else(|| format!(
                 "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
-            );
-            self.disc_play_refused = Some((zip.clone(), why.clone()));
-            self.app
-                .launch_standalone
-                .refuse_disc_zip(zip, adapter, why);
-            return PlayOutcome::Blocked;
+            ))
+        };
+        let mut roots = match found {
+            Ok(roots) => roots,
+            Err(why) => {
+                self.disc_play_refused = Some((zip.clone(), why.clone()));
+                self.app
+                    .launch_standalone
+                    .refuse_disc_zip(zip, adapter, why);
+                return PlayOutcome::Blocked;
+            }
         };
         if ps2 {
             match launch_readiness_page::zip_pcsx2_firmware(input) {
@@ -2694,7 +2714,13 @@ impl NativeWorkflows {
             roots
         };
         let claim = zip_once_claim(
-            self.app.emulator_readiness.launch_choices.once.as_ref(),
+            self.app
+                .emulator_readiness
+                .launch_choices
+                .once
+                .as_ref()
+                // Dolphin's one-time choice counts for its own game only.
+                .filter(|once| adapter != "dolphin" || Some(once.game_key.as_str()) == game_key),
             &system,
         );
         self.app.launch_standalone.start_disc_zip(
@@ -10784,6 +10810,8 @@ fn zip_once_claim(
         "duckstation"
     } else if system.eq_ignore_ascii_case("PSP") {
         "ppsspp"
+    } else if system.eq_ignore_ascii_case("GameCube") || system.eq_ignore_ascii_case("Wii") {
+        "dolphin"
     } else {
         return None;
     };
