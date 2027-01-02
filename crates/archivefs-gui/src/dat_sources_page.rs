@@ -5164,6 +5164,7 @@ impl DatSourcesPageState {
         changed |= self.poll_pack_detect();
         changed |= self.poll_pack_reconcile();
         self.take_in_a_folder();
+        changed |= self.poll_import_use();
         if !self.pack_detect_pending.is_empty() && !self.is_busy() {
             let pending = std::mem::take(&mut self.pack_detect_pending);
             changed |= self.act_on_detected_packs(pending);

@@ -15,9 +15,14 @@ use sha2::{Digest, Sha256};
 
 use super::catalogue_overview::catalogue_date;
 use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
+use super::catalogue_selection::CatalogueInventoryInputs;
+use super::consulted_lists::consulted_lists;
 use super::limits::DatLimits;
 use super::model::{DatEcosystem, DatSource};
-use super::sources::{DatSourceEntry, DatSourceKind, DatSourceRegistry, sniff_dat_format};
+use super::sources::{
+    DatSourceEntry, DatSourceHealth, DatSourceKind, DatSourceRegistry, sniff_dat_format,
+    validate_dat_source,
+};
 use crate::identity_source::managed_snapshot::{
     ManagedSourceDescriptor, ManagedSourceKind, ManagedSourceMetadata, ManagedSourceReference,
     ManagedSourceStore, ManagedSourceTrust, ValidationReport,
@@ -42,9 +47,6 @@ pub struct ImportReport {
     pub not_supported: Vec<(String, String)>,
     /// With what is wrong with each one.
     pub invalid: Vec<(String, String)>,
-    /// Of the imported and updated ones, those no system is known for: they
-    /// are there for checking files against, and name no game by themselves.
-    pub no_system: Vec<String>,
     /// Lists that stay as they were, with why.
     pub kept: Vec<(String, String)>,
 }
@@ -59,6 +61,8 @@ pub struct ListToEnter {
     pub origin: String,
     /// Off when the library has no game of its system.
     pub wanted: bool,
+    /// What the check of the kept file found.
+    pub health: DatSourceHealth,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,6 +71,8 @@ pub struct ListsRead {
     pub report: ImportReport,
     /// Lists left to the No-Intro pack import.
     pub no_intro: usize,
+    /// The entries of the lists that stay as they are.
+    pub there: Vec<String>,
 }
 
 /// Which of two revisions is newer, by the dates or version numbers in them.
@@ -110,12 +116,58 @@ pub fn why_not_supported(name: &str, ecosystem: Option<DatEcosystem>) -> Option<
     }
 }
 
-/// Whether EmuWiz knows no system for a list with this header.
-pub fn no_system_known(name: &str, ecosystem: Option<DatEcosystem>) -> bool {
-    matches!(
-        recognise_catalogue(Some(name), ecosystem),
-        CatalogueRecognition::NotRecognised { .. } | CatalogueRecognition::NoName
-    )
+/// Which of these entries identification really asks, by its own rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Use {
+    pub used: usize,
+    /// They fit more than one system: the person chooses.
+    pub waiting: Vec<(String, String)>,
+    /// The others, with why.
+    pub not_used: Vec<(String, String)>,
+}
+
+pub fn how_used(inputs: CatalogueInventoryInputs<'_>, ids: &BTreeSet<String>) -> Use {
+    let all = consulted_lists(inputs);
+    let asked: BTreeSet<&str> = all
+        .systems
+        .values()
+        .flat_map(|lists| &lists.asked)
+        .map(|list| &*list.name)
+        .collect();
+    let left_out: BTreeMap<&str, &str> = all
+        .systems
+        .values()
+        .flat_map(|lists| &lists.left_out)
+        .chain(&all.no_system)
+        .map(|(why, name)| (&**name, why.words()))
+        .collect();
+    let mut found = Use::default();
+    for entry in ids.iter().filter_map(|id| inputs.local_registry.get(id)) {
+        let name = &*entry.display_name;
+        let header = entry.health.current_header();
+        let recognised =
+            header.map(|header| recognise_catalogue(header.name.as_deref(), header.ecosystem));
+        let unset = entry.platform.is_none();
+        let why = if !entry.enabled {
+            "Off: your library has no games of its system yet, or you turned it off."
+        } else if asked.contains(name) {
+            found.used += 1;
+            continue;
+        } else if let Some(
+            open @ (CatalogueRecognition::Ambiguous { .. }
+            | CatalogueRecognition::NeedsReview { .. }),
+        ) = recognised.as_ref().filter(|_| unset)
+        {
+            found.waiting.push((name.to_string(), open.describe()));
+            continue;
+        } else if unset && matches!(recognised, Some(CatalogueRecognition::NotRecognised { .. })) {
+            "No system known: EmuWiz has none of this name. Files can still be checked against it."
+        } else {
+            left_out.get(name).copied().unwrap_or("Not checked yet.")
+        };
+        found.not_used.push((name.to_string(), why.to_string()));
+    }
+    found
 }
 
 /// Whether the library has games a list could be for. As for a No-Intro pack:
@@ -156,9 +208,17 @@ fn prefix(ecosystem: DatEcosystem) -> String {
 
 /// The header and the number of entries.
 fn read(path: &Path) -> Result<DatSource, String> {
-    super::parsers::visit_dat_file_raw(path, DatLimits::default(), &mut |_| Ok(()))
-        .map(|summary| summary.source)
-        .map_err(|error| error.to_string())
+    let read = super::parsers::visit_dat_file_raw(path, DatLimits::default(), &mut |_| Ok(()))
+        .map_err(|error| error.to_string())?;
+    // Cut off between two games, it reads without an error.
+    if read
+        .warnings
+        .iter()
+        .any(|one| one.code == "document_truncated")
+    {
+        return Err("it ends in the middle".into());
+    }
+    Ok(read.source)
 }
 
 fn in_a_file(bytes: &[u8]) -> Result<tempfile::NamedTempFile, String> {
@@ -378,6 +438,24 @@ fn newer(one: &Found, than: Option<&str>) -> Option<Ordering> {
     compare_revisions(one.version.as_deref()?, than?)
 }
 
+/// What a list names: every file by its strongest checksum and size.
+fn contents(path: &Path) -> Result<BTreeSet<[u8; 32]>, String> {
+    let mut all = BTreeSet::new();
+    super::parsers::visit_dat_file_raw(path, DatLimits::default(), &mut |game| {
+        for rom in &game.roms {
+            let sum = rom.strongest_checksum().map(|sum| sum.value);
+            let mut digest = Sha256::new();
+            digest.update(sum.as_deref().unwrap_or(&rom.name));
+            digest.update(rom.size_bytes.unwrap_or_default().to_le_bytes());
+            digest.update(&game.name);
+            all.insert(digest.finalize().into());
+        }
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(all)
+}
+
 fn enter_or_leave(
     one: Found,
     source: &Path,
@@ -390,32 +468,56 @@ fn enter_or_leave(
     let report = &mut done.report;
     let mut replaces = None;
     for there in same_list(registry, &one.name, one.ecosystem) {
-        // One whose file is gone cannot be compared, and is of no use.
         let Ok(header) = read(&there.path) else {
-            replaces = Some(there);
-            continue;
+            // Gone or damaged, it is of no use. A drive that is away, or a
+            // file that cannot be opened just now, proves neither.
+            let of_no_use = match std::fs::File::open(&there.path) {
+                Ok(_) => true,
+                Err(error) => {
+                    error.kind() == std::io::ErrorKind::NotFound
+                        && there.path.parent().is_some_and(Path::is_dir)
+                }
+            };
+            if of_no_use {
+                replaces = Some(there);
+                continue;
+            }
+            let why = "yours cannot be read just now, so the two could not be compared";
+            report.kept.push((one.name, why.to_string()));
+            done.there.push(there.id.clone());
+            return;
         };
         if sha256_file(&there.path).is_ok_and(|sha| sha == one.sha256) {
             report.unchanged.push(one.name);
+            done.there.push(there.id.clone());
             return;
         }
-        match newer(&one, header.version.as_deref()) {
-            Some(Ordering::Greater) => replaces = Some(there),
-            Some(Ordering::Equal) => {
-                report.unchanged.push(one.name);
-                return;
+        let why = match newer(&one, header.version.as_deref()) {
+            Some(Ordering::Greater) => {
+                replaces = Some(there);
+                continue;
             }
-            Some(Ordering::Less) => {
-                let why = "yours is newer".to_string();
-                report.kept.push((one.name, why));
-                return;
+            Some(Ordering::Less) => "yours is newer",
+            // The date does not say which one is newer. What they list does,
+            // when one of them has everything the other has.
+            Some(Ordering::Equal) | None => {
+                match (contents(one.file.path()), contents(&there.path)) {
+                    (Ok(new), Ok(mine)) if new.is_subset(&mine) => {
+                        report.unchanged.push(one.name);
+                        done.there.push(there.id.clone());
+                        return;
+                    }
+                    (Ok(new), Ok(mine)) if mine.is_subset(&new) => {
+                        replaces = Some(there);
+                        continue;
+                    }
+                    _ => "it cannot be said which one is newer, so yours stays",
+                }
             }
-            None => {
-                let why = "it does not say which one is newer, so yours stays".to_string();
-                report.kept.push((one.name, why));
-                return;
-            }
-        }
+        };
+        report.kept.push((one.name, why.to_string()));
+        done.there.push(there.id.clone());
+        return;
     }
     // A TOSEC release is replaced as a whole; a newer list stands beside it.
     let replaces = replaces
@@ -430,40 +532,61 @@ fn enter_or_leave(
         }
     };
     let from = source.file_name().unwrap_or_default().to_string_lossy();
+    let name = format!("{}{}", prefix(one.ecosystem), one.name);
+    let entry = DatSourceEntry::new(
+        "new".into(),
+        name.clone(),
+        path.clone(),
+        DatSourceKind::File,
+    );
+    let (checked, _) = validate_dat_source(&entry, DatLimits::default());
     done.lists.push(ListToEnter {
-        name: format!("{}{}", prefix(one.ecosystem), one.name),
+        name,
+        health: checked.to_health(&path, DatSourceKind::File),
         path,
         origin: format!("{IMPORT_ORIGIN}{from}: {}", one.member),
         wanted: wanted(&one.name, one.ecosystem, owned),
         replaces: replaces.clone(),
     });
-    if no_system_known(&one.name, Some(one.ecosystem)) {
-        report.no_system.push(one.name.clone());
-    }
     match replaces {
         Some(_) => report.updated.push(one.name),
         None => report.imported.push(one.name),
     }
 }
 
-/// Enters the lists that were read. An entry that gets a newer file keeps its
-/// system, its place and whether it is on; what it was is recorded under
-/// `batch`. Returns the new ones that are left off, whose system the library
-/// does not have.
+/// The entries an import made or renewed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Entered {
+    pub ids: Vec<String>,
+    /// New ones that are left off: the library does not have their system.
+    pub left_off: Vec<String>,
+}
+
+/// Enters the lists that were read, checked and with the system that is
+/// certain, so that one save makes them ready. An entry that gets a newer file
+/// keeps its system, its place and whether it is on; what it was is recorded
+/// under `batch`.
 pub fn enter(
     registry: &mut DatSourceRegistry,
     lists: &[ListToEnter],
     batch: &str,
     unix_seconds: u64,
     source: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<Entered, String> {
     let replaced: Vec<_> = lists
         .iter()
         .filter_map(|list| Some((list.replaces.clone()?, list.path.clone(), &*list.origin)))
         .collect();
     registry.replace_recorded(&replaced, batch, unix_seconds, source);
-    let mut left_off = Vec::new();
-    for list in lists.iter().filter(|list| list.replaces.is_none()) {
+    let mut entered = Entered::default();
+    for list in lists {
+        if let Some(id) = &list.replaces {
+            if let Some(entry) = registry.get_mut(id) {
+                entry.set_health(list.health.clone());
+                entered.ids.push(id.clone());
+            }
+            continue;
+        }
         let id = registry.suggest_id(Path::new(&format!("{}.dat", list.name)));
         let mut entry = DatSourceEntry {
             origin: Some(list.origin.clone()),
@@ -475,12 +598,15 @@ pub fn enter(
             )
         };
         entry.enabled = list.wanted;
+        entry.set_health(list.health.clone());
         registry.add(entry).map_err(|error| error.to_string())?;
         if !list.wanted {
-            left_off.push(id);
+            entered.left_off.push(id.clone());
         }
+        entered.ids.push(id);
     }
-    Ok(left_off)
+    super::sources::recognition::set_certain_systems(registry, &entered.ids, batch);
+    Ok(entered)
 }
 
 /// Switches off the entries that stand for the whole folder `source`: its

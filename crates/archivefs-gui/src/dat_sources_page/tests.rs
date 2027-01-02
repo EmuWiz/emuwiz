@@ -12011,6 +12011,19 @@ fn a_mame_cartridge_list_is_valid_and_has_no_disc_order() {
     assert_eq!(row.audit_readiness, None);
 }
 
+fn import_with_its_use(page: &mut DatSourcesPageState) -> Arc<super::import_lists::ListsImport> {
+    let deadline = Instant::now() + JOB_TIMEOUT;
+    loop {
+        page.poll();
+        let import = page.view().lists_import.expect("a report");
+        if import.used.is_some() {
+            return import;
+        }
+        assert!(Instant::now() < deadline, "its use was not counted");
+        std::thread::yield_now();
+    }
+}
+
 /// A folder of lists in one press: each its own entry, checked and saved, and
 /// the page says what became of every one.
 #[test]
@@ -12030,10 +12043,10 @@ fn a_folder_of_lists_is_added_in_one_press_and_accounted_for() {
     let mut page = fixture.page();
     page.add_catalogues(folder);
     run_to_completion(&mut page);
-    let import = page.view().lists_import.expect("a report");
+    let import = import_with_its_use(&mut page);
     assert_eq!(
         super::import_lists::sentence(&import),
-        "Catalogues in lists: 2 imported, 1 invalid."
+        "Catalogues in lists: 2 new, 1 invalid. 2 are used to identify your games now, 0 are not."
     );
     assert!(!page.is_dirty(), "{:?}", page.save_state);
     let (saved, _) =
@@ -12118,9 +12131,10 @@ fn a_folder_added_as_one_entry_is_taken_in_once_by_itself() {
     page.poll();
     assert!(page.is_busy());
     run_to_completion(&mut page);
-    let import = page.view().lists_import.expect("a report");
+    let import = import_with_its_use(&mut page);
     assert_eq!(import.report.imported.len(), 2, "{:?}", import.report);
-    assert_eq!(import.report.no_system, ["Arcade - Sega - Naomi"]);
+    let used = import.used.as_ref().unwrap();
+    assert_eq!((used.used, used.not_used.len()), (1, 1), "{used:?}");
     assert!(!page.is_dirty(), "{:?}", page.save_state);
     assert_eq!(page.saved.entries().len(), 3089 + 1 + 2);
     assert!(!page.saved.get("redump").unwrap().enabled);

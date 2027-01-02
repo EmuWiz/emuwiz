@@ -1228,7 +1228,7 @@ fn build_staged_snapshot(
 /// How deep below a chosen folder lists are looked for.
 const FOLDER_DEPTH: usize = 6;
 
-/// The .dat and .xml files below `folder`, by their path in it. Links are not
+/// The .dat, .xml and .zip files below `folder`, by their path in it. Links are not
 /// followed.
 fn files_in_folder(folder: &Path) -> Result<Vec<(String, PathBuf)>, NoIntroPackImportError> {
     let mut files = Vec::new();
@@ -1247,7 +1247,7 @@ fn files_in_folder(folder: &Path) -> Result<Vec<(String, PathBuf)>, NoIntroPackI
             let kind = entry.file_type().map_err(|error| io_error(&path, error))?;
             if kind.is_dir() && depth < FOLDER_DEPTH {
                 folders.push((path, depth + 1));
-            } else if kind.is_file() && is_list_name(&path.to_string_lossy()) {
+            } else if kind.is_file() && in_a_folder(&path.to_string_lossy()) {
                 let member = path.strip_prefix(folder).unwrap_or(&path);
                 files.push((member.to_string_lossy().into_owned(), path.clone()));
             }
@@ -1255,6 +1255,14 @@ fn files_in_folder(folder: &Path) -> Result<Vec<(String, PathBuf)>, NoIntroPackI
     }
     files.sort();
     Ok(files)
+}
+
+fn is_zip_name(member: &str) -> bool {
+    member.to_ascii_lowercase().ends_with(".zip")
+}
+
+fn in_a_folder(name: &str) -> bool {
+    is_list_name(name) || is_zip_name(name)
 }
 
 fn is_list_name(member: &str) -> bool {
@@ -1303,13 +1311,43 @@ pub(crate) fn each_list(
     let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
     if metadata.is_dir() {
         for (member, path) in files_in_folder(source)? {
-            let file = crate::launch::process_spawn::open_regular_file_nonblocking(&path);
             let size = fs::symlink_metadata(&path).map_or(0, |file| file.len());
+            if is_zip_name(&member) {
+                // Redump hands out each list in a ZIP of its own. One that
+                // cannot be used is named, and the others follow.
+                let mut lists = Vec::new();
+                let read = lists_in_zip(&path, size, &mut |inside, list| {
+                    lists.push((format!("{member}/{inside}"), list));
+                    let held = lists.iter().filter_map(|(_, list)| list.as_ref().ok());
+                    validate_total_dat_bytes(held.map(|list| list.len() as u64).sum())
+                });
+                match read {
+                    Ok(()) => {
+                        for (member, list) in lists {
+                            take(member, list)?;
+                        }
+                    }
+                    Err(why) => take(member, Err(why.to_string()))?,
+                }
+                continue;
+            }
+            let file = crate::launch::process_spawn::open_regular_file_nonblocking(&path);
             take(member, read_list(size, file))?;
         }
         return Ok(());
     }
-    PackLimits.validate_archive(source, metadata.len())?;
+    lists_in_zip(source, metadata.len(), &mut take)
+}
+
+type TakeList<'a> =
+    &'a mut dyn FnMut(String, Result<Vec<u8>, String>) -> Result<(), NoIntroPackImportError>;
+
+fn lists_in_zip(
+    source: &Path,
+    size: u64,
+    take: TakeList<'_>,
+) -> Result<(), NoIntroPackImportError> {
+    PackLimits.validate_archive(source, size)?;
     let file = File::open(source).map_err(|error| io_error(source, error))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| NoIntroPackImportError::InvalidArchive {

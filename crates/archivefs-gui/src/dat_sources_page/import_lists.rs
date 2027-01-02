@@ -4,7 +4,7 @@
 use super::add_any::PackVerdict;
 use super::*;
 use archivefs_core::dat::catalogue_import::{
-    self, ImportReport, ListsRead, read_lists, why_not_supported,
+    self, ImportReport, ListsRead, Use, how_used, read_lists, why_not_supported,
 };
 
 /// What the last import brought, for the page.
@@ -15,6 +15,12 @@ pub(crate) struct ListsImport {
     pub(crate) report: ImportReport,
     /// No-Intro lists that are still being read, or wait for an answer.
     pub(crate) no_intro_open: usize,
+    /// The entries of the lists, but for No-Intro's.
+    ids: BTreeSet<String>,
+    /// No-Intro's lists were among them, and are entries now.
+    no_intro: bool,
+    /// Which of them identification asks; `None` until that is known.
+    pub(crate) used: Option<Use>,
 }
 
 impl DatSourcesPageState {
@@ -92,16 +98,23 @@ impl DatSourcesPageState {
             return;
         }
         let whole_folder = catalogue_import::folder_taken_in(&mut self.saved.clone(), &path) > 0;
-        if (!read.lists.is_empty() || whole_folder)
-            && let Err(why) = self.enter_lists(&path, &read)
-        {
-            self.action_error = Some(format!("Nothing was added from {from}: {why}"));
-            return;
+        let mut ids: BTreeSet<String> = read.there.iter().cloned().collect();
+        if !read.lists.is_empty() || whole_folder {
+            match self.enter_lists(&path, &read) {
+                Ok(entered) => ids.extend(entered),
+                Err(why) => {
+                    self.action_error = Some(format!("Nothing was added from {from}: {why}"));
+                    return;
+                }
+            }
         }
         self.update_all.lists_import = Some(Arc::new(ListsImport {
             from,
             report: read.report,
             no_intro_open: read.no_intro,
+            ids,
+            no_intro: false,
+            used: None,
         }));
         if read.no_intro > 0 {
             self.apply(DatSourcesPageAction::ChooseNoIntroPack { path });
@@ -114,7 +127,7 @@ impl DatSourcesPageState {
         self.check_imported_lists();
     }
 
-    fn enter_lists(&mut self, path: &Path, read: &ListsRead) -> Result<(), String> {
+    fn enter_lists(&mut self, path: &Path, read: &ListsRead) -> Result<Vec<String>, String> {
         if self.is_dirty() {
             return Err("the list was changed meanwhile. Save it and add them again.".into());
         }
@@ -122,7 +135,7 @@ impl DatSourcesPageState {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let mut next = self.saved.clone();
-        let left_off = catalogue_import::enter(
+        let entered = catalogue_import::enter(
             &mut next,
             &read.lists,
             &now.as_nanos().to_string(),
@@ -143,16 +156,81 @@ impl DatSourcesPageState {
             self.coverage_cache.remove(id);
         }
         self.draft = next;
-        self.remember_left_off_pack_catalogues(&left_off);
-        Ok(())
+        self.update_all.import_changed |= !read.lists.is_empty();
+        self.remember_left_off_pack_catalogues(&entered.left_off);
+        Ok(entered.ids)
+    }
+
+    /// Once the lists are checked and have their systems, counts which of them
+    /// identification asks. Until then the page does not say they are used.
+    pub(super) fn poll_import_use(&mut self) -> bool {
+        if let Some(receiver) = self.update_all.import_use.as_ref() {
+            let found = match receiver.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                found => found.ok(),
+            };
+            self.update_all.import_use = None;
+            if let (Some(import), Some(found)) = (self.update_all.lists_import.as_mut(), found) {
+                Arc::make_mut(import).used = Some(found);
+            }
+            return true;
+        }
+        let Some(import) = self.update_all.lists_import.as_ref() else {
+            return false;
+        };
+        if import.used.is_some()
+            || self.is_busy()
+            || self.is_dirty()
+            || self.pack_reconcile.is_some()
+            || self.pack_detect.is_some()
+            || self.pack_reconcile_seen != self.identity_enrichment_generation
+        {
+            return false;
+        }
+        let mut ids = import.ids.clone();
+        if import.no_intro {
+            ids.extend(
+                self.saved
+                    .entries()
+                    .iter()
+                    .filter(|entry| {
+                        let origin = entry.origin.as_deref().unwrap_or_default();
+                        origin.contains("No-Intro pack import")
+                    })
+                    .map(|entry| entry.id.clone()),
+            );
+        }
+        let registry = self.saved.clone();
+        let managed_sources = self.managed_sources.clone();
+        let managed_root = self.managed_root.clone();
+        let limits = self.limits;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let inputs = archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs {
+                local_registry: &registry,
+                managed_sources: &managed_sources,
+                managed_root: &managed_root,
+                limits,
+            };
+            let _ = sender.send(how_used(inputs, &ids));
+        });
+        self.update_all.import_use = Some(receiver);
+        false
     }
 
     /// Checks the lists that were added, and saves that, so that the systems
     /// that are certain are set.
     pub(super) fn check_imported_lists(&mut self) {
         let clean = !self.is_dirty();
+        let signalled = self.identity_enrichment_generation;
         self.start_validate_matching(true);
         self.pack_checks_autosave = clean && self.job.is_some();
+        let changed = std::mem::take(&mut self.update_all.import_changed);
+        if changed && self.job.is_none() {
+            // Nothing is left to check: the games are looked at again now,
+            // once for the whole import.
+            self.signal_identification_since(signalled);
+        }
     }
 
     /// Adds the No-Intro lists to what the import says, once it is settled what
@@ -178,6 +256,8 @@ impl DatSourcesPageState {
             .as_ref()
             .map_or(&[][..], |mine| mine.accepted.as_slice());
         let left = std::mem::take(&mut import.no_intro_open);
+        import.no_intro = true;
+        import.used = None;
         // The lists of yours that are not in the pack stay, and were not in
         // what was chosen; they come last.
         for list in staged.accepted.iter().take(left) {
@@ -186,9 +266,6 @@ impl DatSourcesPageState {
                 |one: &&archivefs_core::identity_source::no_intro::NoIntroPackMemberInspection| {
                     one.system_name == list.system_name && one.variant == list.variant
                 };
-            if catalogue_import::no_system_known(&name, None) {
-                report.no_system.push(name.clone());
-            }
             if let Some(why) = why_not_supported(&name, None) {
                 report.not_supported.push((name, why));
             } else if mine
@@ -210,7 +287,7 @@ impl DatSourcesPageState {
 pub(super) fn sentence(import: &ListsImport) -> String {
     let report = &import.report;
     let counts = [
-        (report.imported.len(), "imported"),
+        (report.imported.len(), "new"),
         (report.updated.len(), "updated"),
         (report.unchanged.len(), "unchanged"),
         (report.kept.len(), "left as you have them"),
@@ -226,11 +303,21 @@ pub(super) fn sentence(import: &ListsImport) -> String {
     if said.is_empty() {
         text = format!("Catalogues in {}.", import.from);
     }
-    if !report.no_system.is_empty() {
-        text.push_str(&format!(
-            " For {} of them no system is known: files can be checked against them, but they name no game by themselves.",
-            report.no_system.len()
-        ));
+    match &import.used {
+        Some(found) => {
+            text.push_str(&format!(
+                " {} are used to identify your games now, {} are not.",
+                found.used,
+                found.not_used.len()
+            ));
+            if !found.waiting.is_empty() {
+                text.push_str(&format!(
+                    " {} are waiting for you to choose their system.",
+                    found.waiting.len()
+                ));
+            }
+        }
+        None => text.push_str(" Finding out which of them can identify your games\u{2026}"),
     }
     if import.no_intro_open > 0 {
         text.push_str(&format!(
@@ -251,7 +338,12 @@ pub(super) fn show(ui: &mut egui::Ui, import: &ListsImport) {
                 .id_salt("lists-import-names")
                 .max_height(260.0)
                 .show(ui, |ui| {
+                    let none = Vec::new();
+                    let not_used = import.used.as_ref().map_or(&none, |found| &found.not_used);
+                    let waiting = import.used.as_ref().map_or(&none, |found| &found.waiting);
                     for (heading, names) in [
+                        ("Waiting for your choice of system", waiting),
+                        ("Not used to identify games", not_used),
                         ("Invalid", &report.invalid),
                         ("Not supported", &report.not_supported),
                         ("Left as you have them", &report.kept),
@@ -264,7 +356,6 @@ pub(super) fn show(ui: &mut egui::Ui, import: &ListsImport) {
                         }
                     }
                     for (heading, names) in [
-                        ("No system known", &report.no_system),
                         ("Updated", &report.updated),
                         ("Imported", &report.imported),
                         ("Unchanged", &report.unchanged),

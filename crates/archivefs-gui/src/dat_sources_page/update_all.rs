@@ -43,6 +43,10 @@ pub(super) struct Coordinator {
     pub(super) pack_undo_available: bool,
     /// What the last folder or ZIP of lists brought.
     pub(super) lists_import: Option<std::sync::Arc<import_lists::ListsImport>>,
+    /// The import under way changed the list.
+    pub(super) import_changed: bool,
+    /// Counts which of the imported lists identification asks.
+    pub(super) import_use: Option<Receiver<archivefs_core::dat::catalogue_import::Use>>,
     /// Registered folders whose lists were asked for since the start.
     pub(super) folders_looked_at: std::collections::BTreeSet<PathBuf>,
     /// The folder EmuWiz is taking in by itself.

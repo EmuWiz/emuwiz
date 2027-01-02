@@ -165,7 +165,6 @@ fn a_damaged_an_empty_and_an_unknown_list_are_named_and_the_rest_goes_in() {
     let source = bench.zip_of("mixed.zip", &files);
     let report = bench.import("1", &source).report;
     assert_eq!(report.imported, ["Quibblefax Z9", "Sony - PlayStation"]);
-    assert_eq!(report.no_system, ["Quibblefax Z9"]);
     assert_eq!(report.invalid.len(), 3, "{report:?}");
 }
 
@@ -276,7 +275,7 @@ fn the_mirrors_list_is_replaced_and_returns_only_when_newer() {
         DatSourceKind::File,
     );
     entry.origin = Some("Redump, from libretro-database".into());
-    let (report, _) = crate::dat::sources::validate_dat_source(&entry, DatLimits::default());
+    let (report, _) = validate_dat_source(&entry, DatLimits::default());
     entry.set_health(report.to_health(&old, DatSourceKind::File));
     bench.registry.add(entry).unwrap();
     let source = bench.folder_of(
@@ -297,7 +296,10 @@ fn redumps_lists_are_recognised_by_their_names() {
     let unknown: Vec<_> = include_str!("redump_names.txt")
         .lines()
         .filter(|name| !name.starts_with("Arcade - "))
-        .filter(|name| no_system_known(name, Some(DatEcosystem::Redump)))
+        .filter(|name| {
+            let known = recognise_catalogue(Some(name), Some(DatEcosystem::Redump));
+            matches!(known, CatalogueRecognition::NotRecognised { .. })
+        })
         .collect();
     assert_eq!(
         unknown,
@@ -360,9 +362,7 @@ fn redumps_lists_are_recognised_by_their_names() {
 /// names the games of Arcade.
 #[test]
 fn mames_list_stays_the_only_one_for_arcade() {
-    use crate::dat::catalogue_selection::{
-        CatalogueInventoryInputs, resolve_catalogue_for_platform,
-    };
+    use crate::dat::catalogue_selection::resolve_catalogue_for_platform;
     use crate::dat::managed_sources::ManagedDatSources;
     let boards: Vec<_> = include_str!("redump_names.txt")
         .lines()
@@ -391,19 +391,10 @@ fn mames_list_stays_the_only_one_for_arcade() {
     let source = bench.folder_of("boards", &files);
     let read = bench.import("1", &source);
     assert_eq!(read.report.imported.len(), 36);
-    assert_eq!(read.report.no_system.len(), 36);
-    let ids: Vec<_> = bench
-        .registry
-        .entries()
-        .iter()
-        .map(|e| e.id.clone())
-        .collect();
-    for id in ids {
-        let entry = bench.registry.get_mut(&id).unwrap();
-        let (report, _) = crate::dat::sources::validate_dat_source(entry, DatLimits::default());
-        let health = report.to_health(&entry.path, DatSourceKind::File);
-        entry.set_health(health);
-    }
+    let entry = bench.registry.get_mut("mame").unwrap();
+    let (report, _) = validate_dat_source(entry, DatLimits::default());
+    let health = report.to_health(&entry.path, DatSourceKind::File);
+    entry.set_health(health);
     let resolved = resolve_catalogue_for_platform(
         "Arcade",
         CatalogueInventoryInputs {
@@ -416,4 +407,141 @@ fn mames_list_stays_the_only_one_for_arcade() {
     let shown = format!("{resolved:?}");
     assert!(resolved.is_ok(), "{shown}");
     assert!(!shown.contains("Redump"), "{shown}");
+}
+
+fn used(bench: &Bench) -> Use {
+    let ids = bench.registry.entries().iter().map(|e| e.id.clone());
+    how_used(
+        CatalogueInventoryInputs {
+            local_registry: &bench.registry,
+            managed_sources: &crate::dat::managed_sources::ManagedDatSources::default(),
+            managed_root: Path::new("/nonexistent"),
+            limits: DatLimits::default(),
+        },
+        &ids.collect(),
+    )
+}
+
+/// As Redump hands them out: one ZIP per list, all in one folder. They are in
+/// the set identification asks as soon as they are entered.
+#[test]
+fn a_folder_of_zips_with_one_list_each_is_used_at_once() {
+    let mut bench = Bench::new();
+    let folder = bench.folder.path().join("redump");
+    fs::create_dir_all(&folder).unwrap();
+    for (n, name) in [
+        "Sony - PlayStation",
+        "Sega - Mega CD & Sega CD",
+        "Hasbro - VideoNow",
+        "IBM - PC compatible",
+    ]
+    .iter()
+    .enumerate()
+    {
+        // With SHA-1, as Redump's are: lists without are not asked alone.
+        let name = name.replace('&', "&amp;");
+        let text = redump(&name, "2026-12-01 01-02-03")
+            .replace("crc=", &format!("sha1=\"{}\" crc=", "a".repeat(40)));
+        bench.zip_of(&format!("redump/{n}.zip"), &[("list.dat", text)]);
+    }
+    fs::write(folder.join("broken.zip"), "no zip").unwrap();
+    let read = bench.import("1", &folder);
+    assert_eq!(read.report.imported.len(), 4, "{:?}", read.report);
+    assert_eq!(read.report.invalid.len(), 1, "{:?}", read.report);
+    let found = used(&bench);
+    assert_eq!(found.used, 2, "{found:?}");
+    assert_eq!(found.waiting.len(), 1, "{found:?}");
+    assert_eq!(found.not_used.len(), 1, "{found:?}");
+    assert!(found.not_used[0].1.starts_with("No system known"));
+    let systems: BTreeSet<_> = bench
+        .registry
+        .entries()
+        .iter()
+        .filter_map(|entry| entry.platform.as_deref())
+        .collect();
+    assert_eq!(systems, ["PSX", "Sega CD"].into());
+
+    // The same again changes nothing at all.
+    let before = bench.registry.clone();
+    let again = bench.import("2", &folder);
+    assert_eq!(again.report.unchanged.len(), 4, "{:?}", again.report);
+    assert!(again.lists.is_empty());
+    assert_eq!(bench.registry, before);
+}
+
+#[test]
+fn equal_dates_are_settled_by_what_the_lists_name() {
+    let date = "2026-12-01 01-02-03";
+    let of = |games| list("Sony - PlayStation", date, "redump.info", games);
+    for (first, second, updated, unchanged, kept) in [
+        (of(2), of(3), 1, 0, 0),
+        (of(3), of(2), 0, 1, 0),
+        (of(2), format!("{}\n", of(2)), 0, 1, 0),
+        (of(2), of(2).replace("00000001", "000000ff"), 0, 0, 1),
+    ] {
+        let mut bench = Bench::new();
+        let one = bench.folder_of("one", &[("a.dat", first)]);
+        let two = bench.folder_of("two", &[("a.dat", second)]);
+        bench.import("1", &one);
+        let report = bench.import("2", &two).report;
+        assert_eq!(
+            (
+                report.updated.len(),
+                report.unchanged.len(),
+                report.kept.len()
+            ),
+            (updated, unchanged, kept),
+            "{report:?}"
+        );
+    }
+}
+
+/// Cut off right after a game, a list reads without an error.
+#[test]
+fn a_newer_list_that_was_cut_off_never_replaces_a_whole_one() {
+    let mut bench = Bench::new();
+    let old = bench.folder_of(
+        "old",
+        &[("a.dat", redump("Sony - PlayStation", "2026-12-01"))],
+    );
+    bench.import("1", &old);
+    let before = bench.registry.clone();
+    let whole = redump("Sony - PlayStation", "2027-01-01");
+    let cut = whole.find("</game>").unwrap() + "</game>".len();
+    let new = bench.folder_of("new", &[("a.dat", whole[..cut].to_string())]);
+    let report = bench.import("2", &new).report;
+    assert_eq!(report.invalid.len(), 1, "{report:?}");
+    assert_eq!(bench.registry, before);
+}
+
+/// A drive that is away proves nothing about the list on it.
+#[test]
+fn a_list_that_cannot_be_read_just_now_is_not_replaced() {
+    let mut bench = Bench::new();
+    let old = bench.folder_of(
+        "old",
+        &[("a.dat", redump("Sony - PlayStation", "2027-01-01"))],
+    );
+    bench.import("1", &old);
+    let id = bench.registry.entries()[0].id.clone();
+    let here = bench.registry.entries()[0].path.clone();
+    let older = bench.folder_of(
+        "older",
+        &[("a.dat", redump("Sony - PlayStation", "2026-12-01"))],
+    );
+
+    let away = bench.folder.path().join("away/a.dat");
+    bench.registry.get_mut(&id).unwrap().path = away.clone();
+    let report = bench.import("2", &older).report;
+    assert_eq!(
+        (report.kept.len(), report.updated.len()),
+        (1, 0),
+        "{report:?}"
+    );
+    assert_eq!(bench.registry.get(&id).unwrap().path, away);
+
+    // Its folder is there and the file is not: it is gone.
+    bench.registry.get_mut(&id).unwrap().path = here.with_file_name("gone");
+    let report = bench.import("3", &older).report;
+    assert_eq!(report.updated.len(), 1, "{report:?}");
 }
