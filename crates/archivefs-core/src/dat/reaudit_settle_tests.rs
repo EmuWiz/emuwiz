@@ -447,3 +447,39 @@ fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
         );
     }
 }
+
+/// A list of unofficial releases is asked like any other, and its name is kept
+/// beside the match, but an official list names the game, in either order.
+#[test]
+fn an_aftermarket_homebrew_or_translation_list_never_goes_before_an_official_one() {
+    use DatEcosystem::{NoIntro, Tosec};
+    for (unofficial, by) in [
+        ("Synthetic System (Aftermarket)", NoIntro),
+        ("Synthetic System - Aftermarket", NoIntro),
+        ("Synthetic System - Homebrew - Games", Tosec),
+        ("Synthetic System [T-En] Translations", Tosec),
+    ] {
+        for (official, from) in [
+            ("Synthetic System", NoIntro),
+            ("Synthetic System (Headered)", NoIntro),
+            ("Synthetic System - Games", Tosec),
+            ("Synthetic System - Games (Flux)", Tosec),
+        ] {
+            let low = naming_rank(by, unofficial);
+            let high = naming_rank(from, official);
+            assert!(high < low, "{official} goes before {unofficial}");
+            let official_answer = || verified(from, "Official Name (Europe)");
+            let other = || verified(by, "Another Name (World) (Aftermarket)");
+            let names = ["one".to_string(), "two".to_string()];
+            for (seen, ranks, first) in [
+                ([official_answer(), other()], [high, low], 0),
+                ([other(), official_answer()], [low, high], 1),
+            ] {
+                match settle(&seen, &names, &ranks) {
+                    Settled::Match(indexes) => assert_eq!(indexes[0], first, "{unofficial}"),
+                    other => panic!("{unofficial}: {}", describe(&other)),
+                }
+            }
+        }
+    }
+}

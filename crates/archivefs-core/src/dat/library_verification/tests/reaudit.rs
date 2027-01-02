@@ -5116,6 +5116,26 @@ mod first_matching {
                     "Puzzle",
                     ("Nobody Lists Me", tape("Nobody lists me")),
                 );
+                // Its checksum is saved, so it is asked before every game
+                // that has to be read; without the date it has to be read too.
+                let mut ordered = c.plan();
+                let asked = |plan: &FirstMatchPlan| -> Vec<i64> {
+                    let groups = plan.plan.groups.iter();
+                    groups
+                        .flat_map(|group| group.items.iter().map(|item| item.archive_id))
+                        .collect()
+                };
+                let before = asked(&ordered);
+                assert!(before.len() > 1 && before[0] != 5, "{before:?}");
+                assert_eq!(ordered.checksum_saved.contains(&5), dated);
+                ordered.saved_checksums_first();
+                let after = asked(&ordered);
+                assert_eq!(after.len(), before.len(), "no game is lost");
+                if dated {
+                    assert_eq!(after[0], 5, "{after:?}");
+                    let one = asked(&ordered.truncated(1));
+                    assert_eq!(one, vec![5], "the first of a limited run");
+                }
                 FILES_HASHED.with_borrow_mut(Vec::clear);
                 c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
                 // (Counted for this file: loose files are not in `full_reads`.)

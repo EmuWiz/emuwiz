@@ -682,6 +682,11 @@ pub struct FirstMatchPlan {
     /// that would be used (or that cannot be planned now and have any saved
     /// result). Left alone here; [`plan_reaudit`] is what checks those again.
     pub already_checked: usize,
+    /// Planned games that a check against several lists can settle without
+    /// reading them: EmuWiz's own checksum of the unchanged file is saved
+    /// ([`super::saved_checksum`]). They are looked up first
+    /// ([`Self::saved_checksums_first`]).
+    pub checksum_saved: BTreeSet<i64>,
     /// Planned games whose only saved results are from other catalogues
     /// (another system's, or one since removed). Those rows are kept as they
     /// are; the game is matched against its own system's catalogue.
@@ -729,6 +734,21 @@ pub struct FirstMatchPlan {
 impl FirstMatchPlan {
     pub fn waiting_games(&self) -> usize {
         self.waiting.iter().map(|waiting| waiting.games).sum()
+    }
+
+    /// Puts the games before all others that are only looked up, not read: when
+    /// lists were added or replaced, every game the earlier lists did not name
+    /// gets its answer at once, for the cost of a look. Nothing has to ask for
+    /// it: a changed set of lists makes the earlier answers lapse, and the
+    /// next plan has those games again.
+    pub fn saved_checksums_first(&mut self) {
+        let mut rest = ReauditPlan {
+            groups: std::mem::take(&mut self.plan.groups),
+            ..Default::default()
+        };
+        let saved = &self.checksum_saved;
+        rest.last(|_, id| !saved.contains(&id));
+        self.plan.groups = rest.groups;
     }
 
     /// Keeps at most `limit` games to check; the rest wait for a later run
@@ -783,6 +803,7 @@ impl FirstMatchPlan {
         self.checked_before_catalogues_changed
             .retain(|id| planned.contains(id));
         self.retry_later.retain(|id| planned.contains(id));
+        self.checksum_saved.retain(|id| planned.contains(id));
         self
     }
 
@@ -1155,6 +1176,21 @@ pub fn plan_first_matching_in(
         }
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
+        }
+        // Only a check against several lists looks a saved checksum up.
+        if !pool.is_empty() {
+            let usable = |saved: &PersistedLibraryDatIdentity| {
+                super::saved_checksum::reason_to_read(&archive.absolute_path, saved).is_none()
+            };
+            let in_no_list = not_listed.get(&archive.id);
+            if in_no_list.is_some_and(|record| usable(&record.facts))
+                || (saved_here.is_some()
+                    && db
+                        .library_dat_identities_for_item(archive.id)
+                        .is_ok_and(|saved| saved.iter().any(usable)))
+            {
+                first.checksum_saved.insert(archive.id);
+            }
         }
         let note = tried.get(&(archive.id, source_id.clone()));
         let digest = note.map(|_| {
