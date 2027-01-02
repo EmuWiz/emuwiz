@@ -81,6 +81,13 @@ mod collections_tests;
 mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
+mod inside_titles;
+pub use inside_titles::{
+    InsideTitlesRun, SavedInsideTitle, inside_titles_path, read_inside_titles,
+};
+#[cfg(test)]
+#[path = "database/inside_titles_tests.rs"]
+mod inside_titles_tests;
 mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
@@ -12917,6 +12924,33 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     })
 }
 
+/// A finished scan spends at most a minute on titles inside Amiga images; the
+/// rest is read by later scans and by background identification. Never fails
+/// the scan.
+fn read_inside_titles_after_scan(library: &Path, control: &mut crate::ScanControl<'_>) {
+    let cancel = control.cancel;
+    let run = inside_titles::read_inside_titles(
+        library,
+        cancel,
+        &|| false,
+        Duration::from_secs(60),
+        &mut |done, total| {
+            control.report(
+                crate::job_progress::JobProgress::new(
+                    "Reading the titles inside Amiga disk images",
+                    "files",
+                )
+                .with_total(total)
+                .at(done),
+            );
+        },
+    );
+    match run {
+        Ok(run) => info!("titles inside Amiga images: {run:?}"),
+        Err(error) => warn!("titles inside Amiga images were not read: {error}"),
+    }
+}
+
 /// [`scan_and_persist_folders_with_skipped`] that reports each source as it
 /// starts and stops before the next source once `control` asks: the sources
 /// already scanned are saved, the ones not reached are left exactly as they
@@ -12945,7 +12979,7 @@ pub(crate) fn scan_and_persist_folders_controlled(
     // From here until the commit or rollback below: a closing EmuWiz does
     // not end the process once this transaction has written into the
     // library file (see `exit_hold`).
-    let _unfinished = crate::exit_hold::unfinished_write(database.path());
+    let unfinished = crate::exit_hold::unfinished_write(database.path());
     let result = scan_and_persist_folders_transaction(
         database,
         folders,
@@ -12996,6 +13030,10 @@ pub(crate) fn scan_and_persist_folders_controlled(
             {
                 eprintln!("emuwiz: what the scan found about links was not kept: {error}");
             }
+            // The library is saved: a closing EmuWiz need not wait for the
+            // titles, which are an extra and carry on at the next run.
+            drop(unfinished);
+            read_inside_titles_after_scan(database.path(), control);
             Ok(summary)
         }
         Err(error) => {

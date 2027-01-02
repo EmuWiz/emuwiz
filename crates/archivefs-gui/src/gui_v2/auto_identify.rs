@@ -2222,6 +2222,18 @@ fn production_pass(
     if let Ok(mut plans) = plans.lock() {
         plans.put_back(kept, generation);
     }
+    // The titles inside Amiga images that the scan's own minute did not
+    // reach. Gives way like the pass does; the next pass carries on.
+    if report.as_ref().is_ok_and(|report| report.held.is_none()) {
+        let run = archivefs_core::read_inside_titles(
+            &database,
+            cancel,
+            &|| others.load(Ordering::Relaxed) || person_stop.load(Ordering::Relaxed),
+            std::time::Duration::from_secs(5 * 60),
+            &mut |_, _| {},
+        );
+        log::info!("titles inside Amiga images: {run:?}");
+    }
     report
 }
 

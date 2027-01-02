@@ -329,6 +329,13 @@ fn on_network_filesystem(path: &Path) -> bool {
     filesystem_type(path).is_some_and(is_network_type)
 }
 
+/// Whether `path` is on a network or FUSE filesystem by the type it reports.
+/// Unlike [`is_remote`] it asks nothing about proof of unchanged content.
+pub(crate) fn on_network_or_fuse(path: &Path) -> bool {
+    const FUSE: u32 = 0x6573_5546;
+    filesystem_type(path).is_some_and(|kind| is_network_type(kind) || kind == FUSE)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only: the filesystem type every path is on (no test can plug in a

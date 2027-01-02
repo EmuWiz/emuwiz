@@ -3546,6 +3546,25 @@ pub(super) fn library_add_the_rest(
         }
         Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
     }
+    // What the files say about themselves, where no list names them: saved
+    // earlier, no game file is read here.
+    match database.all_inside_titles() {
+        Ok(titles) => {
+            for saved in titles {
+                if let Some(index) = library.by_id.get(&saved.archive_id).copied()
+                    && library.games[index].dat_exact.is_none()
+                    && library.games[index].title_without_read.is_none()
+                {
+                    library.games[index].know_title_without_read(
+                        archivefs_core::dat::title_without_read::TitleWithoutRead::from_inside(
+                            &saved.inside,
+                        ),
+                    );
+                }
+            }
+        }
+        Err(error) => log::warn!("gui_v2 library: titles inside files were not read: {error}"),
+    }
     for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);
