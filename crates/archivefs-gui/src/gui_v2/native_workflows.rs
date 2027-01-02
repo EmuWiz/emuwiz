@@ -2332,7 +2332,7 @@ impl NativeWorkflows {
                     .on_hover_text(launch_readiness_summary::PLAY_ONCE_HINT)
                     .clicked();
             }
-            if why.contains("cannot tell which") || why.starts_with("You chose ") {
+            if refusal_offers_the_emulator_page(&why) {
                 choose = ui.button("Choose the emulator").clicked();
             }
         });
@@ -7798,6 +7798,30 @@ mod tests {
         );
     }
 
+    /// Seen in the window on 29c6c91c: the refusal said "press Choose the
+    /// emulator", and the button was not there.
+    #[test]
+    fn a_refusal_that_names_the_emulator_button_shows_it() {
+        use crate::emulator_setup::readiness_input::{NO_DOLPHIN_READY, SEVERAL_DOLPHINS};
+        for why in [NO_DOLPHIN_READY, SEVERAL_DOLPHINS] {
+            assert!(refusal_offers_the_emulator_page(why), "{why}");
+        }
+        let mut readiness = crate::EmulatorReadinessState::default();
+        let refusal = |readiness: &crate::EmulatorReadinessState| {
+            crate::emulator_setup::readiness_input::dolphin_archive_setup(
+                readiness, "GameCube", None,
+            )
+            .err()
+            .map(|refused| refused.why)
+            .unwrap()
+        };
+        readiness.dolphin_local_profiles = DolphinLocalProfilesState::Error("none".into());
+        assert!(refusal_offers_the_emulator_page(&refusal(&readiness)));
+        // Nothing to choose while the search is still running.
+        readiness.dolphin_local_profiles = DolphinLocalProfilesState::NotScanned;
+        assert!(!refusal_offers_the_emulator_page(&refusal(&readiness)));
+    }
+
     #[test]
     fn check_again_looks_for_dolphin_and_pcsx2_once_more() {
         let ctx = egui::Context::default();
@@ -10894,6 +10918,15 @@ const CHECKING_BIOS: &str =
 
 /// How soon a waiting Play is looked at again.
 const PLAY_WAIT_REPAINT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Whether a refused disc shows "Choose the emulator": every refusal the
+/// emulator page can put right, and always one whose words name the button.
+fn refusal_offers_the_emulator_page(why: &str) -> bool {
+    why.contains("cannot tell which")
+        || why.starts_with("You chose ")
+        || why.contains("Choose the emulator")
+        || why.contains("in Emulator Setup")
+}
 
 /// Only checks still running keep a pending Play waiting. Anything that needs
 /// the player (a choice, "Try anyway", setup) or refuses is a definite answer:

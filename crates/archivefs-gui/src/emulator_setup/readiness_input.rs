@@ -305,9 +305,9 @@ impl NoArchiveDolphin {
     }
 }
 
-const NO_DOLPHIN_READY: &str = "No Dolphin is ready to start yet. A new Dolphin has to be started once by itself first. Then press Choose the emulator, Check again, and play the game again. Nothing was unpacked.";
+pub(crate) const NO_DOLPHIN_READY: &str = "No Dolphin is ready to start yet. A new Dolphin has to be started once by itself first. Then press Choose the emulator, Check again, and play the game again. Nothing was unpacked.";
 
-const SEVERAL_DOLPHINS: &str = "More than one Dolphin could start this disc, and EmuWiz does not pick one for you. Choose one in Emulator Setup, then press Play again. Nothing was unpacked.";
+pub(crate) const SEVERAL_DOLPHINS: &str = "More than one Dolphin could start this disc, and EmuWiz does not pick one for you. Choose one in Emulator Setup, then press Play again. Nothing was unpacked.";
 
 /// Which of the `startable` Dolphin profiles plays a disc in an archive.
 fn dolphin_for_archive(
