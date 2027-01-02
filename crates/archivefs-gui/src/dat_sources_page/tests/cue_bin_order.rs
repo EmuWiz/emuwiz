@@ -1264,6 +1264,27 @@ fn a_list_switched_off_or_removed_leaves_no_match_that_stands() {
     }
 }
 
+/// EmuWiz updated a catalogue by itself, and one disc's entry changed in it:
+/// both discs stay verified, at once and at the next start.
+#[test]
+fn an_updated_catalogue_keeps_its_verified_discs() {
+    let (fixture, _games, database_path) = audited_from(true);
+    let newer = dat().replace(DISCS[0].3[1], &"7".repeat(40));
+    let (id, sha256) = install_managed(&fixture, &newer);
+    let updated = Ok(ManagedDatUpdateOutcome::Updated {
+        upstream_revision: "newer".into(),
+        sha256,
+    });
+    for _ in 0..2 {
+        mark_stale_after_managed_update(&database_path, &id, &updated).unwrap();
+        let evidence = archivefs_core::Database::open_read_only(&database_path)
+            .unwrap()
+            .current_library_dat_evidence(&catalogues(&fixture))
+            .unwrap();
+        assert_eq!(evidence.exact.len(), 2);
+    }
+}
+
 /// EmuWiz was closed before the results of a switched-off list were looked at:
 /// the next start still knows that none of them stands.
 #[test]

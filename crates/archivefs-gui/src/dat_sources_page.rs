@@ -1461,32 +1461,28 @@ fn catalogues_in_use(registry: &DatSourceRegistry) -> Vec<(&str, &Path, Option<&
 /// managed catalogue's audit results are persisted under (see
 /// [`archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id`]),
 /// never `ManagedDatSourceId`'s own `Display`.
-/// Marks the saved identity and set-audit results checked against
-/// `source_id` stale unless they were checked against `current_revision`:
-/// what a person's own Update does after a catalogue changes.
+/// After a catalogue EmuWiz looks after got a new revision: what it had not
+/// verified is marked for another check. What it had verified stands by the
+/// older revision, as after an import, until all lists have answered.
 fn mark_dat_source_stale(
     database_path: &std::path::Path,
     source_id: &str,
-    current_revision: Option<&str>,
 ) -> archivefs_core::Result<()> {
-    let mut database = archivefs_core::Database::open_or_create(database_path)?;
-    database.mark_library_dat_identity_stale_for_source_revision(source_id, current_revision)?;
-    database.mark_dat_set_results_stale(source_id, current_revision)?;
+    archivefs_core::Database::open_or_create(database_path)?
+        .mark_results_of_other_content(&[(source_id.to_string(), None)], &Default::default())?;
     Ok(())
 }
 
 /// After an update of managed source `source_id` (manual or automatic):
 /// when it installed a new revision, the results saved against the old one
-/// are marked stale, exactly as the DAT page does.
+/// are treated exactly as the DAT page does.
 pub(crate) fn mark_stale_after_managed_update(
     database_path: &std::path::Path,
     source_id: &ManagedDatSourceId,
     result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
 ) -> archivefs_core::Result<()> {
     match managed_update_stale_mark_target(source_id, result) {
-        Some((dat_source_id, revision)) => {
-            mark_dat_source_stale(database_path, &dat_source_id, Some(&revision))
-        }
+        Some((dat_source_id, _)) => mark_dat_source_stale(database_path, &dat_source_id),
         None => Ok(()),
     }
 }
@@ -7746,13 +7742,10 @@ impl DatSourcesPageState {
         };
         match job.messages.try_recv() {
             Ok(message) => {
-                if let Some((dat_source_id, upstream_revision)) =
+                if let Some((dat_source_id, _)) =
                     managed_update_stale_mark_target(&message.source_id, &message.result)
                 {
-                    self.mark_dat_source_stale_after_update(
-                        &dat_source_id,
-                        Some(&upstream_revision),
-                    );
+                    self.mark_dat_source_stale_after_update(&dat_source_id);
                 }
                 let status = match message.result {
                     Ok(outcome) => managed_dat_status_from_outcome(outcome),
@@ -7780,15 +7773,11 @@ impl DatSourcesPageState {
         }
     }
 
-    fn mark_dat_source_stale_after_update(
-        &mut self,
-        source_id: &str,
-        current_revision: Option<&str>,
-    ) {
+    fn mark_dat_source_stale_after_update(&mut self, source_id: &str) {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
-        if let Err(error) = mark_dat_source_stale(&database_path, source_id, current_revision) {
+        if let Err(error) = mark_dat_source_stale(&database_path, source_id) {
             self.managed_action_error = Some(format!(
                 "Managed DAT updated, but existing audit results could not be marked stale: {error}"
             ));

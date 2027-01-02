@@ -592,6 +592,54 @@ fn a_changed_catalogue_keeps_its_verified_games_until_their_new_check_is_saved()
     assert_eq!(verified_now(&f), 2);
 }
 
+/// A list EmuWiz updates by itself got new contents: what was verified, a whole
+/// set too, goes on counting; only what was not verified waits for a check.
+#[test]
+fn a_list_that_was_updated_takes_no_verification_away() {
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    f.add(4, "other.tap", Some(&body(9)), Some("ZX Spectrum"));
+    f.run();
+    let sql = |text: &str| {
+        let connection = rusqlite::Connection::open(&f.db).unwrap();
+        connection.execute_batch(text).unwrap();
+    };
+    for (number, state) in ["complete", "incomplete"].iter().enumerate() {
+        sql(&format!(
+            "INSERT INTO dat_set_audit_results (archive_id, archive_path, source_id, \
+               game_name, set_state_json, dependency_state_json, audited_at, stale, exhaustive) \
+             VALUES ({}, X'0{number}', 'synthetic', '{state}', '\"{state}\"', \
+               '\"satisfied\"', 'now', 0, 1);",
+            number + 1
+        ));
+    }
+    f.write_games_dat(2, "v2");
+    for _ in 0..2 {
+        Database::open_or_create(&f.db)
+            .unwrap()
+            .mark_results_of_other_content(&[("synthetic".into(), None)], &Default::default())
+            .unwrap();
+        assert_eq!(verified_now(&f), 3);
+        let connection = rusqlite::Connection::open(&f.db).unwrap();
+        let marked = |sql: &str| -> String {
+            connection
+                .query_row(sql, [], |row| row.get(0))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            marked(
+                "SELECT group_concat(archive_id) FROM library_dat_identities \
+                    WHERE revision_marked_stale"
+            ),
+            "4"
+        );
+        assert_eq!(
+            marked("SELECT group_concat(game_name) FROM dat_set_audit_results WHERE stale"),
+            "incomplete"
+        );
+    }
+}
+
 /// A game's own change, and a list the person took off, end the result as
 /// before.
 #[test]
