@@ -933,7 +933,11 @@ fn numbers() -> std::sync::MutexGuard<'static, Option<Numbers>> {
 impl Numbers {
     fn words(&self) -> String {
         let thousands = super::browse_play::thousands;
-        let games = if self.without == 1 { "game" } else { "games" };
+        let games = if self.without == 1 {
+            "verified game"
+        } else {
+            "verified games"
+        };
         let mut said = format!(
             "Covers: {} {games} still without one",
             thousands(self.without)
@@ -1595,17 +1599,20 @@ mod tests {
         };
         assert_eq!(
             numbers.words(),
-            "Covers: 12,345 games still without one, at most 2,000 requests a day."
+            "Covers: 12,345 verified games still without one, at most 2,000 requests a day."
         );
         numbers.looked = 100;
         numbers.requests = 400;
         assert_eq!(
             numbers.words(),
-            "Covers: 12,345 games still without one, about 500 a day."
+            "Covers: 12,345 verified games still without one, about 500 a day."
         );
         numbers.daily_total = None;
         numbers.without = 1;
-        assert_eq!(numbers.words(), "Covers: 1 game still without one.");
+        assert_eq!(
+            numbers.words(),
+            "Covers: 1 verified game still without one."
+        );
     }
 
     #[test]
