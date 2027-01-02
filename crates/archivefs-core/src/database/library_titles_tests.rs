@@ -286,3 +286,85 @@ fn a_friendly_title_on_a_laserdisc_arcade_game_changes_nothing_a_launch_keys_off
     );
     assert_eq!(fs::read(&game).unwrap(), b"set bytes");
 }
+
+/// An Undo that cannot be remembered is not done: the titles stay, and it
+/// says so.
+#[test]
+fn an_undo_that_cannot_be_noted_puts_nothing_back() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let done = f
+        .database
+        .apply_title_changes(&receipts, &[f.request(0, "Changed")])
+        .unwrap();
+    let mut receipt = title_receipts(&receipts).remove(0);
+    assert_eq!(done.receipt_id.as_deref(), Some(receipt.id.as_str()));
+    // Its own file cannot be written again: a file stands where a folder is
+    // needed.
+    fs::write(receipts.join("blocked"), b"").unwrap();
+    let file = receipt_path(&receipts, &receipt.id);
+    receipt.id = "blocked/titles".into();
+    fs::write(&file, serde_json::to_string(&receipt).unwrap()).unwrap();
+    let why = f
+        .database
+        .undo_title_changes(&receipts, "blocked/titles")
+        .unwrap_err();
+    assert!(why.starts_with("Nothing was put back."), "{why}");
+    assert_eq!(f.title(0), "Changed");
+    assert_eq!(title_receipts(&receipts)[0].state, TitleState::Applied);
+}
+
+/// EmuWiz was closed after an Undo was noted and before the old titles were
+/// saved: it is finished later, but never over a title set since.
+#[test]
+fn an_undo_that_was_cut_off_is_finished_and_overwrites_nothing_newer() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let before = f.title(0);
+    f.database
+        .apply_title_changes(
+            &receipts,
+            &[f.request(0, "New One"), f.request(1, "New Two")],
+        )
+        .unwrap();
+    let mut noted = title_receipts(&receipts).remove(0);
+    // Meanwhile somebody set the second title once more.
+    f.database
+        .apply_title_changes(&receipts, &[f.request(1, "Mine")])
+        .unwrap();
+    noted.state = TitleState::Undone;
+    noted.unfinished = true;
+    save_receipt(&receipts, &noted).unwrap();
+
+    assert_eq!(f.database.settle_title_receipts(&receipts), 1);
+    assert_eq!((f.title(0), f.title(1)), (before, "Mine".into()));
+    let of = |id: &str| {
+        let all = title_receipts(&receipts);
+        all.into_iter().find(|receipt| receipt.id == id).unwrap()
+    };
+    assert_eq!(of(&noted.id).state, TitleState::Undone);
+    assert!(!of(&noted.id).unfinished);
+    assert_eq!(f.database.settle_title_receipts(&receipts), 0, "once");
+}
+
+/// A damaged record is set aside, not deleted, and no other one is touched.
+#[test]
+fn a_damaged_record_is_set_aside_and_kept() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    f.database
+        .apply_title_changes(&receipts, &[f.request(0, "Changed")])
+        .unwrap();
+    for _ in 0..2 {
+        let broken = receipts.join("titles-1.json");
+        fs::write(&broken, "{ cut off").unwrap();
+        assert_eq!(damaged_title_records(&receipts), [broken]);
+        assert_eq!(set_damaged_title_records_aside(&receipts), Ok(1));
+        assert!(all_title_receipts(&receipts).1, "all can be read again");
+    }
+    for kept in ["titles-1.json.damaged", "titles-1.json.damaged-1"] {
+        let text = fs::read_to_string(receipts.join(kept)).unwrap();
+        assert_eq!(text, "{ cut off");
+    }
+    assert_eq!(title_receipts(&receipts).len(), 1);
+}

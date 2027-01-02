@@ -372,7 +372,16 @@ fn apply_swaps(
                 control.step.store(now.step, Relaxed);
                 control.block_end.store(now.block_end, Relaxed);
                 control.renamed_now.store(now.games_done, Relaxed);
-                control.set_at_work(now.games);
+                control.step_moves.store(now.moves, Relaxed);
+                control.step_checked.store(now.checked, Relaxed);
+                if let Ok(mut moved) = control.step_moved.lock() {
+                    *moved = now.moved.clone();
+                }
+                // Told once per game while they are checked: their list is the
+                // same then.
+                if now.checked == 0 || now.stage != Stage::Preparing {
+                    control.set_at_work(now.games);
+                }
                 control.phase.store(
                     match now.stage {
                         Stage::Preparing => 1,
@@ -477,6 +486,8 @@ fn apply_parts(
     use archivefs_core::dat::rom_organisation::game_rename::{ApprovalSurface, approve_preview};
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 
+    // A folder that stays as it is between two parts is listed once.
+    let _listings = archivefs_core::dat::rom_organisation::game_rename::keep_operation_folders();
     let mut earlier = earlier;
     let mut done = std::mem::take(&mut earlier.done);
     done.reserve(previews.len());
@@ -492,10 +503,15 @@ fn apply_parts(
     let mut stopped_part_way = false;
     // Games renamed by the parts that finished; the part under way adds its
     // own as each record checkpoint is written.
-    let mut renamed_before = 0usize;
+    // Those that traded names in this same Apply stay counted.
+    let mut renamed_before = if earlier.swap_ids.is_empty() {
+        0
+    } else {
+        done.iter().filter(|(_, result)| result.is_ok()).count()
+    };
     control
         .renamed_now
-        .store(0, std::sync::atomic::Ordering::Relaxed);
+        .store(renamed_before, std::sync::atomic::Ordering::Relaxed);
     for (step, batch) in previews.chunks(chunk).enumerate() {
         control
             .step
@@ -798,6 +814,8 @@ pub(super) enum RowFilter {
     /// A game that is read in place (a collection archive, a 7z or RAR) with a
     /// new library title ready: the file keeps its name.
     Titles,
+    /// Also has a title on offer that EmuWiz does not use by itself.
+    TitlesToCheck,
     /// Already named as the rule would name them.
     Unchanged,
     /// The file name stays: a verified game whose catalogue names no files, a
@@ -1161,6 +1179,9 @@ pub(super) struct RuleState {
     pub(super) moved_system: std::collections::HashMap<std::path::PathBuf, &'static str>,
     /// The list being downloaded for this system at the person's request.
     getting: Option<(String, Receiver<super::dat_auto_update::CatalogueRun>)>,
+    /// Games whose system rests on more than their folder: a folder's name is
+    /// no reason to offer them another one.
+    system_from_the_game: std::collections::HashSet<std::path::PathBuf>,
     /// Each game's library id, for its cover.
     art_ids: std::collections::HashMap<std::path::PathBuf, i64>,
     pub find: String,
@@ -2049,12 +2070,15 @@ impl RuleState {
     /// parts (MORPHEUS/ORACLE 2026-12-25).
     pub fn apply_progress(&self) -> Option<(usize, usize)> {
         self.apply_control.as_ref().map(|control| {
-            (
+            let swapping = control.snapshot(self.apply_total);
+            let done = if swapping.active {
+                swapping.games_done
+            } else {
                 control
                     .renamed_now
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                self.apply_total,
-            )
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            (done, self.apply_total)
         })
     }
 
@@ -2245,6 +2269,11 @@ impl RuleState {
     }
 
     /// The rows the two filters leave on show.
+    /// Whether the row is of the system chosen beside the list, if one is.
+    fn in_chosen_system(&self, row: &RuleRow) -> bool {
+        self.system.is_empty() || self.platform_of(&row.source) == self.system
+    }
+
     fn listed(&self) -> Vec<usize> {
         let name = format!("listed:{:?}:{}", self.filter, self.system);
         self.memoised(name, || self.listed_now())
@@ -2258,7 +2287,7 @@ impl RuleState {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                (self.system.is_empty() || self.platform_of(&row.source) == self.system)
+                self.in_chosen_system(row)
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
@@ -2266,6 +2295,7 @@ impl RuleState {
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Titles => self.title_ready(row),
+                        RowFilter::TitlesToCheck => titles::open_offer(self, row).is_some(),
                         part => unchanged_rows
                             .as_ref()
                             .is_some_and(|index| part_of(self, row, index) == part),
@@ -2398,6 +2428,33 @@ impl App {
             .collect()
     }
 
+    fn rule_games_doubts(
+        &self,
+    ) -> (
+        std::collections::HashMap<std::path::PathBuf, &'static str>,
+        std::sync::Arc<archivefs_core::automatic_titles::TitleFacts>,
+    ) {
+        let doubts = (self.library.games.iter())
+            .filter_map(|game| {
+                let why = game.title_doubt?.words();
+                Some((game.archive.absolute_path.clone(), why))
+            })
+            .collect();
+        (doubts, std::sync::Arc::clone(&self.library.title_facts))
+    }
+
+    fn rule_games_known_by_themselves(&self) -> std::collections::HashSet<std::path::PathBuf> {
+        self.rule_game_ids()
+            .into_iter()
+            .filter(|(_, id)| {
+                self.library
+                    .game(*id)
+                    .is_some_and(other_system::from_the_game)
+            })
+            .map(|(path, _)| path)
+            .collect()
+    }
+
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
         split_gone(
             self.rule_game_ids()
@@ -2426,9 +2483,11 @@ impl App {
         let games = self.rule_games();
         if !games.is_empty() {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.system_from_the_game = self.rule_games_known_by_themselves();
             self.rename_rule.gone = self.rule_games_gone();
             titles::set_scummvm(self.rule_games_scummvm());
             titles::set_detected(self.rule_games_detected());
+            titles::set_doubts(self.rule_games_doubts());
             self.rename_rule.titles.detected_unread = self.library.checks_pending();
             self.rename_rule.start_preview(games);
         }
@@ -2442,6 +2501,7 @@ impl App {
         if self.rename_rule.titles.detected_unread && !self.library.checks_pending() {
             self.rename_rule.titles.detected_unread = false;
             titles::set_detected(self.rule_games_detected());
+            titles::set_doubts(self.rule_games_doubts());
         }
         let finished = self.rename_rule.poll();
         self.note_games_out_of_reach();
@@ -2686,6 +2746,7 @@ impl App {
         }
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.system_from_the_game = self.rule_games_known_by_themselves();
             let games = self.rule_games();
             self.rename_rule.start_preview(games);
         }

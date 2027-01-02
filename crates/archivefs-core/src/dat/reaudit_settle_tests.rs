@@ -69,10 +69,13 @@ fn settle_of(seen: &[(Seen, DatEcosystem)]) -> Settled {
     let ranks: Vec<u8> = seen
         .iter()
         .map(|(answer, ecosystem)| match answer {
-            Seen::Verified(identity) => naming_rank(
-                *ecosystem,
-                identity.canonical.canonical_dat_name.as_deref().unwrap(),
-            ),
+            // The list's name decides a rank, never the game's: here only
+            // whether the list is a variant, taken from a bracket in the game.
+            Seen::Verified(identity) => {
+                let game = identity.canonical.canonical_dat_name.as_deref().unwrap();
+                let variant = if game.contains('(') { "(Variant)" } else { "" };
+                naming_rank(*ecosystem, variant)
+            }
             _ => naming_rank(*ecosystem, ""),
         })
         .collect();
@@ -444,6 +447,154 @@ fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
         assert!(
             matches!(settle_of(&seen), Settled::Ambiguous(_)),
             "{other} {algorithm}"
+        );
+    }
+}
+
+/// A list of unofficial releases is asked like any other, and its name is kept
+/// beside the match, but an official list names the game, in either order.
+#[test]
+fn an_aftermarket_homebrew_or_translation_list_never_goes_before_an_official_one() {
+    use DatEcosystem::{NoIntro, Tosec};
+    for (unofficial, by) in [
+        ("Synthetic System (Aftermarket)", NoIntro),
+        ("Synthetic System - Aftermarket", NoIntro),
+        ("Synthetic System - Homebrew - Games", Tosec),
+        ("Synthetic System [T-En] Translations", Tosec),
+    ] {
+        for (official, from) in [
+            ("Synthetic System", NoIntro),
+            ("Synthetic System (Headered)", NoIntro),
+            ("Synthetic System - Games", Tosec),
+            ("Synthetic System - Games (Flux)", Tosec),
+        ] {
+            let low = naming_rank(by, unofficial);
+            let high = naming_rank(from, official);
+            assert!(high < low, "{official} goes before {unofficial}");
+            let official_answer = || verified(from, "Official Name (Europe)");
+            let other = || verified(by, "Another Name (World) (Aftermarket)");
+            let names = ["one".to_string(), "two".to_string()];
+            for (seen, ranks, first) in [
+                ([official_answer(), other()], [high, low], 0),
+                ([other(), official_answer()], [low, high], 1),
+            ] {
+                match settle(&seen, &names, &ranks) {
+                    Settled::Match(indexes) => assert_eq!(indexes[0], first, "{unofficial}"),
+                    other => panic!("{unofficial}: {}", describe(&other)),
+                }
+            }
+        }
+    }
+}
+
+/// List names as No-Intro and TOSEC publish them. No installed list or pack
+/// says "translation"; that one name is made up.
+#[test]
+fn published_list_names_are_told_apart_as_official_or_not() {
+    use crate::dat::release_names::lists_unofficial_releases;
+    for unofficial in [
+        "Atari - Atari 7800 (A78) (Aftermarket)",
+        "Amstrad - CPC (Flux) (Aftermarket)",
+        "NEC - PC Engine - TurboGrafx-16 (Aftermarket)",
+        "Atari Lynx - Homebrew - Games - [LNX]",
+        "SNK Neo-Geo CD - Homebrew - Games",
+        "Commodore Amiga - Games - [Unofficial IPF]",
+        "Unofficial - Sony - PlayStation 4 (PSN)",
+        "Synthetic System - Translations",
+        "Non-Redump - Sega - Dreamcast",
+        "Unofficial - Nintendo - Wii (Digital) (Deprecated) (WAD)",
+    ] {
+        assert!(lists_unofficial_releases(unofficial), "{unofficial}");
+    }
+    for official in [
+        // "Shack" is no hack.
+        "Tandy Radio Shack TRS-80 Model III - Applications - [DCT]",
+        "Tandy Radio Shack TRS-80 Model 4 - Applications - [FIX]",
+        "Commodore C64 - Public Domain - [G64]",
+        "Atari - Atari 7800 (A78)",
+        "NEC - PC Engine - TurboGrafx-16",
+        "Commodore - Amiga CD - Datfile (607)",
+        "Sega - Dreamcast",
+        "Nintendo - GameCube - NKit RVZ [zstd-19-128k]",
+    ] {
+        assert!(!lists_unofficial_releases(official), "{official}");
+    }
+}
+
+/// An official match by full checksum stands, whatever an unofficial list is
+/// unsure of: the same bytes twice, a part of the game, a CRC under another
+/// name, or another name for a file matched without its header.
+#[test]
+fn an_unofficial_list_never_makes_an_official_match_doubtful() {
+    let official = naming_rank(DatEcosystem::NoIntro, "Synthetic System (Headered)");
+    let low = naming_rank(DatEcosystem::NoIntro, "Synthetic System (Aftermarket)");
+    let names = ["official".to_string(), "aftermarket".to_string()];
+    let good = || verified(DatEcosystem::NoIntro, "Real Game (Europe)");
+    let other = || verified(DatEcosystem::NoIntro, "Other Game (World) (Aftermarket)");
+    let crc = || Seen::Probable(Some("Other Game (World) (Aftermarket)".into()));
+    for doubt in [Seen::Ambiguous, Seen::NotWhole, crc(), other()] {
+        match settle(&[good(), doubt.clone()], &names, &[official, low]) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+            settled => panic!("{}", describe(&settled)),
+        }
+        // Between two official lists nothing changes, and an unofficial list
+        // on its own is as unsure as any other.
+        if !matches!(doubt, Seen::Verified(_)) {
+            let both = settle(&[good(), doubt.clone()], &names, &[official, official]);
+            assert!(!matches!(both, Settled::Match(_)), "{}", describe(&both));
+            let alone = settle(&[doubt], &names[1..], &[low]);
+            assert!(!matches!(alone, Settled::Match(_)), "{}", describe(&alone));
+        }
+    }
+    // Without its header: names that differ in region blocked each other.
+    let header = super::super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL[0];
+    let (real, _) = with_algorithm((good(), DatEcosystem::NoIntro), header);
+    let (after, _) = with_algorithm((other(), DatEcosystem::NoIntro), header);
+    match settle(&[real, after], &names, &[official, low]) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+        settled => panic!("{}", describe(&settled)),
+    }
+    // An official CRC match is no proof: it sets nothing aside.
+    let guess = Seen::Probable(Some("Real Game (Europe)".into()));
+    let unsure = settle(&[guess, Seen::Ambiguous], &names, &[official, low]);
+    assert!(
+        !matches!(unsure, Settled::Match(_)),
+        "{}",
+        describe(&unsure)
+    );
+}
+
+/// A laserdisc game is looked up in Arcade's lists, also when there are two
+/// of them (MAME's and FinalBurn Neo's): that used to be "no catalogue".
+#[test]
+fn laserdisc_games_use_the_arcade_lists_when_there_are_several() {
+    let none = |platform: &str| {
+        Err(CatalogueResolveError::NoCatalogueForPlatform {
+            platform: platform.into(),
+        })
+    };
+    let several = |platform: &str| match platform {
+        "Arcade" => Err(CatalogueResolveError::MultipleCandidates {
+            platform: platform.into(),
+            candidates: Vec::new(),
+        }),
+        _ => none(platform),
+    };
+    assert!(matches!(
+        with_the_arcade_lists("Daphne", &several),
+        Err(CatalogueResolveError::MultipleCandidates { .. })
+    ));
+    // Not for other systems, and nothing is made up without any list.
+    for (platform, lists) in [
+        ("SNES", &several as &dyn Fn(&str) -> _),
+        ("Daphne", &none as &dyn Fn(&str) -> _),
+    ] {
+        assert!(
+            matches!(
+                with_the_arcade_lists(platform, lists),
+                Err(CatalogueResolveError::NoCatalogueForPlatform { platform: of }) if of == platform
+            ),
+            "{platform}"
         );
     }
 }

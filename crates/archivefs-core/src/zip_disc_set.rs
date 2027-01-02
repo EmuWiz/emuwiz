@@ -19,7 +19,7 @@ use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::game_identity::{StableFileMetadata, open_read_only_regular, still_same_file};
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 use crate::zip_cartridge_stage::StagedCartridge;
 
 /// Space left free after unpacking.
@@ -107,7 +107,7 @@ impl DiscSetInZip {
 /// disc. More than one: an error that names them (the person is never given
 /// the first by silence). Nothing usable: the first sheet's own reason.
 pub fn disc_set_in_zip(zip: &Path) -> Result<DiscSetInZip, String> {
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let mut sets = disc_sets_in(file)?;
     let usable: Vec<&DiscSetInZip> = sets.iter().filter_map(|set| set.as_ref().ok()).collect();
     match usable.len() {
@@ -259,7 +259,7 @@ pub fn stage_set_for_play(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
     drop(file);
     if cancel.load(Ordering::Relaxed) {
@@ -288,7 +288,7 @@ pub fn stage_set_for_play(
         }
         done = unpack_member(zip, name, *size, &path, cancel, progress, done, total)?;
     }
-    if !still_same_file(zip, &TrustedRoots::none(), &before) {
+    if !still_same_file(zip, &library_link_roots(zip), &before) {
         return Err("the ZIP changed while it was unpacked".into());
     }
     let cue = dir.path().join(&set.cue);
@@ -311,7 +311,7 @@ fn unpack_member(
         .create_new(true)
         .open(path)
         .map_err(|error| format!("the copy could not be created: {error}"))?;
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let mut archive = crate::zip_open::open_zip_for_use(file)
         .map_err(|error| format!("the ZIP could not be read: {error}"))?;
     let mut member = archive

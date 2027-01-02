@@ -23,7 +23,7 @@
 //! at the next set through `cancel` when other work begins. The worker thread
 //! lowers its own CPU and disk priority first, so games and the interface keep
 //! theirs.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,6 +162,9 @@ pub struct AutoPassReport {
     pub catalogues_changed: bool,
     /// Titles read from inside files beside the pass (set by the caller).
     pub titles_read: u64,
+    /// Switch packages read beside the pass that state what they are (set by
+    /// the caller).
+    pub switch_contents_read: u64,
     /// The line logged when the pass ended: why, what it read and settled,
     /// and whether its plan was kept.
     pub end_line: String,
@@ -346,6 +349,9 @@ pub struct AutoPassPlans {
     retry_later: usize,
     /// The catalogues it was planned with.
     catalogues: HashMap<String, ConfiguredCatalogue>,
+    /// Once asked: the planned packages a list names by their saved checksum
+    /// ([`super::title_without_read`]), which lack only a dated read.
+    sure: Option<BTreeSet<i64>>,
 }
 
 /// The games without a result that a count of the collection planned for, on
@@ -382,6 +388,40 @@ impl AutoPassPlans {
         Self::with_first(database_path, configured, cancel, || Ok(planned.first)).ok()
     }
 
+    /// The plans for the games of one system only (`system`: its id or a
+    /// known other name), for a person who asked for that system to be
+    /// checked. Everything else is as an automatic pass plans it.
+    pub fn for_system(
+        database_path: &Path,
+        inputs: &AutoPassInputs<'_>,
+        system: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let only = crate::canonical_platform_for_alias(system)
+            .ok_or_else(|| format!("EmuWiz does not know the system \"{system}\""))?;
+        let stop = inputs.planning_stop.unwrap_or(cancel);
+        let mut plans = Self::with_first(database_path, inputs.configured, stop, || {
+            plan_first_matching_in(
+                database_path,
+                inputs.configured,
+                inputs.for_platform,
+                inputs.resolve,
+                FirstMatchScope {
+                    platform: Some(only),
+                    archive_mounts: inputs.include_local_archives,
+                    include_remote: inputs.include_remote,
+                    stop: Some(stop),
+                    ..Default::default()
+                },
+            )
+        })?;
+        plans
+            .recheck
+            .groups
+            .retain(|group| crate::canonical_platform_for_alias(&group.platform) == Some(only));
+        Ok(plans)
+    }
+
     fn with_first(
         database_path: &Path,
         configured: &HashMap<String, ConfiguredCatalogue>,
@@ -398,6 +438,7 @@ impl AutoPassPlans {
             settled_before: settled + first_settled,
             retry_later: later + first_later,
             catalogues: configured.clone(),
+            sure: None,
         })
     }
 
@@ -595,7 +636,12 @@ pub fn run_background_pass_reusing(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    order_by_yield(&mut all.first.plan, &yields);
+    let sure = all
+        .sure
+        .get_or_insert_with(|| named_but_for_a_read(database_path, inputs, &all.first.plan));
+    apart(&mut all.first.plan, sure);
+    order_by_yield(&mut all.first.plan, &yields, sure);
+    all.first.saved_checksums_first();
     log::info!(
         "pass: systems in order of expected names per GB read: {}",
         all.first
@@ -703,11 +749,67 @@ pub fn expected_rate((verified, checked): (u64, u64)) -> f64 {
     (verified as f64 + 1.0) / (checked as f64 + 2.0)
 }
 
+/// The packages in `plan` that a list names by a checksum saved without its
+/// date: one read settles them, as good as certainly. Reads no game.
+fn named_but_for_a_read(
+    database_path: &Path,
+    inputs: &AutoPassInputs<'_>,
+    plan: &ReauditPlan,
+) -> BTreeSet<i64> {
+    let has_packages = plan.groups.iter().any(|group| {
+        (group.items.iter())
+            .any(|item| super::reaudit::asks_package_lists(&group.platform, &item.path))
+    });
+    if !has_packages {
+        return BTreeSet::new();
+    }
+    let gate = crate::bounded_paths::PathGate::new();
+    crate::Database::open_read_only(database_path)
+        .and_then(|db| {
+            super::title_without_read::titles_without_read(
+                &db,
+                inputs.configured,
+                inputs.resolve,
+                &gate,
+            )
+        })
+        .map(|titles| titles.into_keys().collect())
+        .unwrap_or_default()
+}
+
+/// Puts the `sure` games in groups of their own, so that they are ordered by
+/// what they give and not by what their system gave so far.
+fn apart(plan: &mut ReauditPlan, sure: &BTreeSet<i64>) {
+    if sure.is_empty() {
+        return;
+    }
+    let mut groups = Vec::new();
+    for mut group in std::mem::take(&mut plan.groups) {
+        let (named, others): (Vec<_>, Vec<_>) = std::mem::take(&mut group.items)
+            .into_iter()
+            .partition(|item| sure.contains(&item.archive_id));
+        for items in [named, others] {
+            if !items.is_empty() {
+                groups.push(super::reaudit::ReauditGroup {
+                    items,
+                    ..group.clone()
+                });
+            }
+        }
+    }
+    plan.groups = groups;
+}
+
 /// Orders the systems of a plan by the names they are expected to give per
 /// gigabyte read (their own [`expected_rate`] times their games, over the
 /// size the library recorded), and within a system the small files first.
-/// Nothing is added or left out.
-pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64)>) {
+/// Nothing is added or left out. A group of `sure` games ([`apart`]) is
+/// expected to give a name for each.
+pub fn order_by_yield(
+    plan: &mut ReauditPlan,
+    yields: &HashMap<String, (u64, u64)>,
+    sure: &BTreeSet<i64>,
+) {
     /// A file smaller than this costs about as much to open as to read.
     const SMALLEST: u64 = 64 * 1024;
     let mut scored: Vec<(f64, super::reaudit::ReauditGroup)> = std::mem::take(&mut plan.groups)
@@ -721,7 +823,11 @@ pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64
                 .iter()
                 .map(|item| item.size_bytes.unwrap_or(1 << 30).max(SMALLEST))
                 .sum();
-            let rate = expected_rate(yields.get(&group.platform).copied().unwrap_or((0, 0)));
+            let rate = if (group.items.iter()).all(|item| sure.contains(&item.archive_id)) {
+                1.0
+            } else {
+                expected_rate(yields.get(&group.platform).copied().unwrap_or((0, 0)))
+            };
             let per_gigabyte = rate * group.items.len() as f64 / (bytes.max(1) as f64 / 1e9);
             (per_gigabyte, group)
         })
@@ -760,19 +866,60 @@ fn log_end(report: &mut AutoPassReport, when: &str, began: &PassStart) {
 /// The `purpose` of the backup taken before the first automatic pass.
 pub const FIRST_RUN_BACKUP_PURPOSE: &str = "before-auto-identify";
 
-fn backup_record_path(database_path: &Path) -> std::path::PathBuf {
+/// What the record of that backup is called, beside the library.
+const FIRST_RUN_RECORD: &str = "auto-identify-backup";
+
+fn backup_record_path(database_path: &Path, record: &str, ending: &str) -> std::path::PathBuf {
     let mut name = database_path.as_os_str().to_os_string();
-    name.push(".auto-identify-backup.json");
+    name.push(format!(".{record}.{ending}"));
     std::path::PathBuf::from(name)
 }
 
 /// The recorded first-run backup, when its file is still there at its
 /// recorded size. `None` means a pass that would save takes one first.
 pub fn recorded_first_run_backup(database_path: &Path) -> Option<crate::VerifiedLibraryBackup> {
-    let text = std::fs::read(backup_record_path(database_path)).ok()?;
+    recorded_backup(database_path, FIRST_RUN_RECORD)
+}
+
+fn recorded_backup(database_path: &Path, record: &str) -> Option<crate::VerifiedLibraryBackup> {
+    let text = std::fs::read(backup_record_path(database_path, record, "json")).ok()?;
     let backup: crate::VerifiedLibraryBackup = serde_json::from_slice(&text).ok()?;
     let on_disk = std::fs::symlink_metadata(&backup.backup_path).ok()?;
     (on_disk.is_file() && on_disk.len() == backup.size_bytes).then_some(backup)
+}
+
+/// The same one backup for other work that saves by itself, recorded under
+/// its own name: taken once, however often that work is put off or begun
+/// again. The error says why there is none; nothing may be saved then.
+pub fn ensure_one_backup(
+    database_path: &Path,
+    record: &str,
+    make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
+) -> Result<Option<crate::VerifiedLibraryBackup>, String> {
+    ensure_recorded_backup(database_path, record, make).map_err(|held| match held {
+        AutoPassHeld::Backup(why) => why,
+        _ => "another EmuWiz is making the library backup".to_string(),
+    })
+}
+
+fn ensure_first_run_backup(
+    database_path: &Path,
+    make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
+) -> Result<Option<crate::VerifiedLibraryBackup>, AutoPassHeld> {
+    ensure_recorded_backup(database_path, FIRST_RUN_RECORD, make)
+}
+
+/// An exclusive lock, given back when this goes. Closing the file alone does
+/// not give it back while a program being started still holds a copy of the
+/// descriptor: the next look would find the lock taken by nobody.
+struct BackupLock(std::fs::File);
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: flock on a descriptor this value owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Makes sure one verified backup exists before anything is saved; takes it
@@ -786,16 +933,16 @@ pub fn recorded_first_run_backup(database_path: &Path) -> Option<crate::Verified
 /// record's file is claimed before the copy is made, so a record that cannot
 /// be written never leaves a new copy behind on every retry, and an exclusive
 /// lock stops two EmuWiz processes each taking one at the same time.
-fn ensure_first_run_backup(
+fn ensure_recorded_backup(
     database_path: &Path,
+    record: &str,
     make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
 ) -> Result<Option<crate::VerifiedLibraryBackup>, AutoPassHeld> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
     let refuse = |why: String| AutoPassHeld::Backup(why);
-    let mut lock_path = database_path.as_os_str().to_os_string();
-    lock_path.push(".auto-identify-backup.lock");
+    let lock_path = backup_record_path(database_path, record, "lock");
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -803,17 +950,18 @@ fn ensure_first_run_backup(
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(std::path::PathBuf::from(lock_path))
+        .open(lock_path)
         .map_err(|error| refuse(format!("could not open the backup lock: {error}")))?;
     // SAFETY: flock on a descriptor this function owns; released on close.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         // Another EmuWiz is taking (or checking) the backup right now.
         return Err(AutoPassHeld::Busy);
     }
-    if recorded_first_run_backup(database_path).is_some() {
+    let lock = BackupLock(lock);
+    if recorded_backup(database_path, record).is_some() {
         return Ok(None);
     }
-    let record = backup_record_path(database_path);
+    let record = backup_record_path(database_path, record, "json");
     let mut temporary = record.as_os_str().to_os_string();
     temporary.push(".new");
     let temporary = std::path::PathBuf::from(temporary);
@@ -1199,7 +1347,7 @@ mod order_by_yield_tests {
         ]
         .into();
         let mut first = plan();
-        order_by_yield(&mut first, &yields);
+        order_by_yield(&mut first, &yields, &BTreeSet::new());
         assert_eq!(order(&first), ["NES", "PC-8801", "GBA", "GameCube"]);
         let sizes: Vec<_> = first.groups[0].items.iter().map(|i| i.size_bytes).collect();
         assert_eq!(sizes, [Some(30_000), Some(40_000), Some(200_000)]);
@@ -1207,14 +1355,30 @@ mod order_by_yield_tests {
         // PC-8801 reads find nothing for a while: it drops below GBA.
         yields.insert("PC-8801".to_string(), (800, 60_000));
         let mut later = plan();
-        order_by_yield(&mut later, &yields);
+        order_by_yield(&mut later, &yields, &BTreeSet::new());
         assert_eq!(order(&later), ["NES", "GBA", "PC-8801", "GameCube"]);
         // A system whose checks found nothing at all is read last, never dropped.
         assert!(expected_rate((0, 300)) > 0.0);
         yields.insert("GBA".to_string(), (0, 3000));
         let mut none = plan();
-        order_by_yield(&mut none, &yields);
+        order_by_yield(&mut none, &yields, &BTreeSet::new());
         assert_eq!(order(&none).last(), Some(&"GBA"));
+        // Games of it that a list names already, but for a read, do not wait
+        // behind it: they go by what they give.
+        let mut named = plan();
+        let gba = |plan: &ReauditPlan| {
+            let groups = plan.groups.iter().filter(|group| group.platform == "GBA");
+            groups.map(|group| group.items.len()).collect::<Vec<_>>()
+        };
+        let whole = gba(&named)[0];
+        // (The other systems here use the same small numbers.)
+        named.groups[3].items[0].archive_id = 99;
+        let sure = BTreeSet::from([99]);
+        apart(&mut named, &sure);
+        order_by_yield(&mut named, &yields, &sure);
+        assert_eq!(named.games(), plan().games(), "nothing is left out");
+        assert_eq!(gba(&named), [1, whole - 1], "the named one first");
+        assert_eq!(order(&named).last(), Some(&"GBA"));
     }
 
     /// r15 (owner: "Measure actual disk reads, CPU usage and identification

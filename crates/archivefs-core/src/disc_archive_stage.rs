@@ -180,7 +180,7 @@ fn stage_disc_archive_mounted(
 ) -> Result<StagedCartridge, String> {
     use crate::game_identity::{StableFileMetadata, open_read_only_regular};
     let disc = disc_in_archive(archive)?;
-    let file = open_read_only_regular(archive, &crate::safe_read::TrustedRoots::none())?;
+    let file = open_read_only_regular(archive, &crate::scan_links::library_link_roots(archive))?;
     let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
     drop(file);
     let mount = crate::archive_mount_stage::mount_briefly(archive, &before)?;

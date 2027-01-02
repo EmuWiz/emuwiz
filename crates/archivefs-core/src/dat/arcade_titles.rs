@@ -89,6 +89,20 @@ fn lists_mark(configured: &HashMap<String, ConfiguredCatalogue>) -> Vec<(String,
     mark
 }
 
+/// What the lists in use are, as text to keep.
+pub fn lists_key(configured: &HashMap<String, ConfiguredCatalogue>) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for (list, sha256) in lists_mark(configured) {
+        digest.update(format!("{list}\0{}\n", sha256.unwrap_or_default()));
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// What was read for one system: the lists in use then, its titles, and for a
 /// system with no one usable list, when that was found.
 type Kept = HashMap<

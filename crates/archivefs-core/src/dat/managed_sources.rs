@@ -60,6 +60,21 @@ pub fn mame_list_system(list: &str) -> Option<&'static str> {
         .map(|(system, _)| *system)
 }
 
+/// The system a MAME list is about, for showing it under that system's name.
+///
+/// This is for display only. Matching ties a list to its system through
+/// [`mame_list_system`] and the system's own aliases, which do not know every
+/// short name here ("gbcolor", "megadriv").
+pub fn mame_list_shown_system(list: &str) -> Option<&'static str> {
+    mame_list_system(list)
+        .or_else(|| super::catalogue_selection::canonical_platform_id(list))
+        .or(match list {
+            "gbcolor" => Some("Game Boy Color"),
+            "megadriv" => Some("MegaDrive"),
+            _ => None,
+        })
+}
+
 /// Names of the lists [`add_lists_for_owned_systems`] has already added once.
 /// Kept apart from `managed_dat_sources.toml`, which an older version reads
 /// strictly: a list the person removed or turned off is never added again.

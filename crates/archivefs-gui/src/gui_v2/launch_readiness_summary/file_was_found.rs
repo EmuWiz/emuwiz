@@ -212,6 +212,29 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
             told.fix = Some(ReadinessAction::RecheckReadiness);
             told.technical.push(format!("Inside the archive: {why}"));
         }
+        // Dolphin plays an archive with one disc: no setup helps with another.
+        Checked::Known(None) if archive && matches!(system, "GameCube" | "Wii") => {
+            told.title = "This game is still inside its archive";
+            told.why = "Your archive was found, but EmuWiz can't start this game from it. EmuWiz plays a GameCube or Wii game from an archive it can read that holds exactly one disc image. Unpack a copy into your games folder, then search for games again.";
+            told.fix = Some(ReadinessAction::CheckGamesFolder);
+            // Said only of a ZIP whose list of files was read.
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                match media_checks::unplayable(path) {
+                    Checked::Checking => {
+                        told.title = STILL_LOOKING;
+                        told.why = "The archive was found. EmuWiz is reading its list of files.";
+                        told.fix = None;
+                    }
+                    Checked::Known(None) => {
+                        told.title = "This ZIP doesn't hold exactly one disc EmuWiz can start";
+                    }
+                    Checked::Known(Some(_)) | Checked::Failed(_) => {}
+                }
+            }
+        }
         Checked::Known(None) if archive => {
             told.title = "This game is still inside its archive";
             told.why = "Your archive was found. None of the emulators set up here can start a game from this kind of archive. Another emulator may, or you can unpack a copy into your games folder.";

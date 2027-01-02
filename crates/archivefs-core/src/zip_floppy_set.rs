@@ -253,18 +253,18 @@ pub fn select_amiga_ipf_disk_set(
 /// drawing, and never on storage that cannot show a replaced file.
 pub(crate) fn ipf_set_shows_amiga(path: &std::path::Path) -> bool {
     use crate::game_identity::{StableFileMetadata, open_read_only_regular};
-    use crate::safe_read::TrustedRoots;
+    use crate::scan_links::library_link_roots;
     if crate::identity_source::hashing::storage_is_weak(path) {
         return false;
     }
     let observe = || {
-        open_read_only_regular(path, &TrustedRoots::none())
+        open_read_only_regular(path, &library_link_roots(path))
             .ok()
             .and_then(|file| StableFileMetadata::from_file(&file).ok())
     };
     let before = observe();
     let shows = (|| {
-        let file = open_read_only_regular(path, &TrustedRoots::none()).ok()?;
+        let file = open_read_only_regular(path, &library_link_roots(path)).ok()?;
         let mut archive = crate::zip_open::open_zip(file).ok()?;
         let disks = select_amiga_ipf_disk_set(&mut archive, &mut 0).ok()?;
         for disk in &disks {

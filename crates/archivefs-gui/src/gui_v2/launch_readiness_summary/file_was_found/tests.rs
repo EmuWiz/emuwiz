@@ -83,6 +83,25 @@ fn a_disc_zip_that_is_there_is_never_called_missing_on_two_systems() {
 }
 
 #[test]
+fn a_gamecube_archive_without_one_disc_never_sends_to_emulator_setup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Two Discs (Example).zip");
+    zip_at(&path, &[("Disc 1.rvz", b"one"), ("Disc 2.rvz", b"two")]);
+    for system in ["GameCube", "Wii"] {
+        let summary = shown(&path, system, &[Kind::ContentNotResolved]);
+        assert_eq!(
+            summary.headline,
+            "This ZIP doesn't hold exactly one disc EmuWiz can start"
+        );
+        assert_eq!(
+            summary.primary_action,
+            Some(ReadinessAction::CheckGamesFolder)
+        );
+        assert!(!says_missing(&summary), "{summary:?}");
+    }
+}
+
+#[test]
 fn a_zip_that_went_away_is_not_called_found() {
     let dir = tempfile::tempdir().unwrap();
     let summary = shown(

@@ -191,6 +191,9 @@ pub(super) struct NativeWorkflows {
     /// A disc Play that was refused before anything was unpacked: the file and
     /// the plain reason, shown on the card and the details page it was pressed on.
     disc_play_refused: Option<(PathBuf, String)>,
+    /// What "Play once with Dolphin" beside that refusal would use, where
+    /// another emulator is the saved choice and one Dolphin is ready.
+    disc_play_once: Option<archivefs_core::launch::launch_choice::LaunchOnceChoice>,
     /// The game whose Play was cancelled at the save question: nothing was started.
     choice_cancelled: Option<(i64, std::time::Instant)>,
     /// The game whose "Use … instead" saved nothing, because the copies
@@ -1018,6 +1021,7 @@ impl NativeWorkflows {
             disc_choice: None,
             play_check_failed: None,
             disc_play_refused: None,
+            disc_play_once: None,
             choice_cancelled: None,
             copies_changed: None,
             plain_next: false,
@@ -2319,7 +2323,22 @@ impl NativeWorkflows {
             &why,
             crate::ui::components::StatusTone::Warning,
         );
-        if why.contains("cannot tell which") && ui.button("Choose the emulator").clicked() {
+        let mut choose = false;
+        let mut once = false;
+        ui.horizontal_wrapped(|ui| {
+            if self.disc_play_once.is_some() {
+                once = ui
+                    .button("Play once with Dolphin")
+                    .on_hover_text(launch_readiness_summary::PLAY_ONCE_HINT)
+                    .clicked();
+            }
+            if why.contains("cannot tell which") || why.starts_with("You chose ") {
+                choose = ui.button("Choose the emulator").clicked();
+            }
+        });
+        if once {
+            self.play_archive_once(&ui.ctx().clone(), game_id);
+        } else if choose {
             return self.readiness_action_route(ui.ctx(), ReadinessAction::SetUpEmulator, game_id);
         }
         None
@@ -2587,6 +2606,24 @@ impl NativeWorkflows {
         true
     }
 
+    /// "Play once with Dolphin" beside a refused archive: the same in-memory
+    /// one-time choice as "Play once using …", then the archive's own Play.
+    /// Nothing saved is read anew or written.
+    fn play_archive_once(&mut self, context: &egui::Context, game_id: i64) {
+        if self.selected_game != Some(game_id) {
+            return;
+        }
+        let Some(once) = self.disc_play_once.take() else {
+            return;
+        };
+        self.app
+            .emulator_readiness
+            .launch_choices
+            .handle(launch_readiness_page::launch_choice::LaunchChoiceAction::UseOnce(once));
+        self.play_once_for = Some(game_id);
+        self.press_play_from_zip(context, game_id);
+    }
+
     /// Drops the one-time choice "Play once using …" set, once its Play has
     /// started, was refused or stopped waiting: the next Play asks again.
     fn end_play_once(&mut self) {
@@ -2642,6 +2679,7 @@ impl NativeWorkflows {
         self.play_asked = None;
         self.play_shown_firmware = None;
         self.disc_play_refused = None;
+        self.disc_play_once = None;
         let Some(zip) = self.selected.clone() else {
             return PlayOutcome::Blocked;
         };
@@ -2663,18 +2701,52 @@ impl NativeWorkflows {
         } else {
             ("xemu", "xemu")
         };
-        let Some(mut roots) = crate::emulator_setup::readiness_input::disc_zip_roots(
-            &self.app.emulator_readiness,
-            &system,
-        ) else {
-            let why = format!(
+        // The game's own saved choice counts where the card knows its key. A
+        // game not identified yet goes by its file, for a one-time choice.
+        let game_key = match input {
+            launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } => plan.game_key.clone(),
+            _ => None,
+        }
+        .unwrap_or_else(|| format!("archive:{}", zip.display()));
+        let found = if adapter == "dolphin" {
+            crate::emulator_setup::readiness_input::dolphin_archive_setup(
+                &self.app.emulator_readiness,
+                &system,
+                Some(&game_key),
+            )
+            .map_err(|refused| {
+                self.disc_play_once = refused.play_once.map(|option_id| {
+                    archivefs_core::launch::launch_choice::LaunchOnceChoice {
+                        platform_id: if system.eq_ignore_ascii_case("Wii") {
+                            "Wii".into()
+                        } else {
+                            archivefs_core::launch::DOLPHIN_SUPPORTED_PLATFORM_ID.into()
+                        },
+                        game_key: game_key.clone(),
+                        option_id,
+                    }
+                });
+                refused.why
+            })
+            .map(|setup| launch_readiness_page::disc_zip::DiscZipRoots::Dolphin(Box::new(setup)))
+        } else {
+            crate::emulator_setup::readiness_input::disc_zip_roots(
+                &self.app.emulator_readiness,
+                &system,
+            )
+            .ok_or_else(|| format!(
                 "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
-            );
-            self.disc_play_refused = Some((zip.clone(), why.clone()));
-            self.app
-                .launch_standalone
-                .refuse_disc_zip(zip, adapter, why);
-            return PlayOutcome::Blocked;
+            ))
+        };
+        let mut roots = match found {
+            Ok(roots) => roots,
+            Err(why) => {
+                self.disc_play_refused = Some((zip.clone(), why.clone()));
+                self.app
+                    .launch_standalone
+                    .refuse_disc_zip(zip, adapter, why);
+                return PlayOutcome::Blocked;
+            }
         };
         if ps2 {
             match launch_readiness_page::zip_pcsx2_firmware(input) {
@@ -2694,7 +2766,13 @@ impl NativeWorkflows {
             roots
         };
         let claim = zip_once_claim(
-            self.app.emulator_readiness.launch_choices.once.as_ref(),
+            self.app
+                .emulator_readiness
+                .launch_choices
+                .once
+                .as_ref()
+                // Dolphin's one-time choice counts for its own game only.
+                .filter(|once| adapter != "dolphin" || once.game_key == game_key),
             &system,
         );
         self.app.launch_standalone.start_disc_zip(
@@ -6514,6 +6592,14 @@ impl NativeWorkflows {
             };
             overrides.settle_program(which, &keep);
             self.app.emulator_readiness.emulator_setup_overrides = overrides;
+        }
+    }
+
+    /// Reads the open game's own evidence again, and nothing else.
+    pub(super) fn read_game_again(&mut self, context: &egui::Context) {
+        if let Some(path) = self.selected.clone() {
+            self.launch_input_memo.forget();
+            self.app.start_selected_evidence_load(context.clone(), path);
         }
     }
 
@@ -10784,6 +10870,8 @@ fn zip_once_claim(
         "duckstation"
     } else if system.eq_ignore_ascii_case("PSP") {
         "ppsspp"
+    } else if system.eq_ignore_ascii_case("GameCube") || system.eq_ignore_ascii_case("Wii") {
+        "dolphin"
     } else {
         return None;
     };

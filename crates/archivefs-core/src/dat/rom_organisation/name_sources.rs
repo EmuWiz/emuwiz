@@ -399,6 +399,11 @@ pub struct PreviewControl {
     /// nothing of that kind (1 preparing, 2 moving to temporary names, 3 giving
     /// the final names, 4 updating the library and lists).
     pub phase: std::sync::atomic::AtomicU8,
+    /// Files the step under way renames, and how many of them are checked.
+    pub step_moves: std::sync::atomic::AtomicUsize,
+    pub step_checked: std::sync::atomic::AtomicUsize,
+    /// Files the step under way has renamed so far.
+    pub step_moved: std::sync::Mutex<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
     /// When the first step of games that trade names began (for a time left).
     pub swaps_began: std::sync::OnceLock<std::time::Instant>,
     pub cancel: std::sync::atomic::AtomicBool,
@@ -462,14 +467,40 @@ impl PreviewControl {
     pub fn snapshot(&self, games_total: usize) -> RenameProgress {
         use super::swap_groups::Stage;
         use std::sync::atomic::Ordering::Relaxed;
+        let moves = self.step_moves.load(Relaxed);
+        let checked = self.step_checked.load(Relaxed);
+        let moved = (self.step_moved.lock()).map_or(0, |moved| moved.load(Relaxed));
+        // Said while nothing has a new name yet, so a count that stands at 0
+        // is explained: what is being looked at, and how far that is.
+        let counted = |done: usize| match moves {
+            0 => String::new(),
+            _ => format!(" ({} of {moves})", done.min(moves)),
+        };
         let (stage, what) = match self.phase.load(Relaxed) {
+            1 if checked == 0 => (
+                Stage::Preparing,
+                "Checking the games before they are renamed (reading their folder and its saves)"
+                    .to_string(),
+            ),
             1 => (
                 Stage::Preparing,
-                "Preparing the next games (reading the library, folders and saves)",
+                format!(
+                    "Checking the games before they are renamed{}",
+                    counted(checked)
+                ),
             ),
-            2 => (Stage::Parking, "Moving games to free temporary names"),
-            3 => (Stage::Renaming, "Giving the games their new names"),
-            4 => (Stage::Updating, "Updating the library, lists and artwork"),
+            2 => (
+                Stage::Parking,
+                format!("Moving games to free temporary names{}", counted(moved)),
+            ),
+            3 => (
+                Stage::Renaming,
+                format!("Giving the games their new names{}", counted(moved)),
+            ),
+            4 => (
+                Stage::Updating,
+                "Updating the library, lists and artwork".to_string(),
+            ),
             _ => {
                 return RenameProgress {
                     active: false,
@@ -485,7 +516,8 @@ impl PreviewControl {
         };
         let step = self.step.load(Relaxed);
         let of = self.steps.load(Relaxed);
-        let games_done = self.renamed_now.load(Relaxed);
+        let under_way = if stage == Stage::Renaming { moved } else { 0 };
+        let games_done = (self.renamed_now.load(Relaxed) + under_way).min(games_total);
         let left = self
             .swaps_began
             .get()
@@ -1452,6 +1484,11 @@ fn preview_by_rule_streaming_inner(
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
     };
+    // Only a template can put a title into a file name.
+    let automatic = match source {
+        NameSource::Catalogue => Default::default(),
+        _ => crate::automatic_titles::TitleFacts::beside(database.path()),
+    };
     let mut slowest = SlowestGames::default();
     super::game_rename::take_preview_times();
     super::game_rename::take_compared();
@@ -1595,11 +1632,20 @@ fn preview_by_rule_streaming_inner(
             },
             None => source,
         };
+        let own_name = (game.path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let proposed = match catalogue_problem {
             Some(problem) => Err(problem),
             None => source.propose(&NameInput {
                 path: &game.path,
-                title: &game.title,
+                // A title EmuWiz set by itself is only shown: a file name is
+                // never made from it.
+                title: if id.is_some_and(|id| automatic.is_automatic(id, &game.title)) {
+                    own_name.as_str()
+                } else {
+                    &game.title
+                },
                 platform: &game.platform,
                 position: index + 1,
             }),

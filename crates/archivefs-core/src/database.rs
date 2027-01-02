@@ -92,8 +92,10 @@ mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod arrivals;
+pub mod automatic_titles;
 mod cd32_installs;
 mod disc_layout;
+pub use disc_layout::system_is_only_from_a_folder;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
@@ -6603,16 +6605,29 @@ impl Database {
     /// is stable across renders instead of depending on SQLite's
     /// unspecified row order.
     pub fn list_source_folders(&self) -> Result<Vec<SourceFolderRecord>> {
+        self.read_source_folders(
+            "(SELECT COUNT(*) FROM archives a LEFT JOIN platform_assignments pa ON pa.archive_id = a.id \
+              WHERE a.source_folder_id = sf.id AND a.last_verified_missing_at IS NULL AND pa.platform IS NULL)",
+        )
+    }
+
+    /// [`Self::list_source_folders`] without counting the games that have no
+    /// system (`unknown_archive_count` is 0): that count reads every game of
+    /// the library, and a rename only asks which folder a game is in.
+    pub(crate) fn source_folders_uncounted(&self) -> Result<Vec<SourceFolderRecord>> {
+        self.read_source_folders("0")
+    }
+
+    fn read_source_folders(&self, unknown_count: &str) -> Result<Vec<SourceFolderRecord>> {
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT sf.id, sf.path, sf.first_seen_at, sf.last_scan_status, sf.last_scan_error, \
                  sf.last_scan_at, sf.last_successful_scan_at, sf.last_archive_count, sf.assigned_platform, sf.source_role, \
-                 (SELECT COUNT(*) FROM archives a LEFT JOIN platform_assignments pa ON pa.archive_id = a.id \
-                  WHERE a.source_folder_id = sf.id AND a.last_verified_missing_at IS NULL AND pa.platform IS NULL) \
+                 {unknown_count} \
                  FROM source_folders sf WHERE sf.removed_from_config_at IS NULL \
                  ORDER BY sf.first_seen_at ASC, sf.id ASC",
-            )
+            ))
             .map_err(|error| db_error("failed to prepare source folder listing", error))?;
 
         let rows = statement
@@ -8099,6 +8114,16 @@ impl Database {
                 .map_err(|error| db_error("failed to clear archive inspection retry mark", error))?;
         }
         Ok(())
+    }
+
+    fn has_inspection_retry_mark(&self, archive_id: i64) -> Result<bool> {
+        self.connection
+            .query_row(
+                "SELECT last_known_health = ?2 FROM archives WHERE id = ?1",
+                params![archive_id, crate::ArchiveHealth::RetryAvailable.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| db_error("failed to read an inspection retry mark", error))
     }
 
     /// Retires the current platform assignment of `archive_id` when it is
@@ -9713,7 +9738,7 @@ impl Database {
             }
             seen_ids.push(*archive_id);
             seen_paths.insert(key);
-            assign_platform_for_scanned_archive(self, folder, archive, *archive_id, true)?;
+            assign_platform_for_scanned_archive(self, folder, archive, *archive_id, true, false)?;
             // Only an Xbox disc confirmed since the last full scan is read
             // here, after every row is reconciled; every other row stays
             // untouched.
@@ -13131,6 +13156,18 @@ fn read_inside_titles_after_scan(library: &Path, control: &mut crate::ScanContro
     }
 }
 
+/// What the Switch packages a scan listed say about themselves: some small
+/// reads each, for at most half a minute; the rest like the titles above.
+fn read_switch_contents_after_scan(library: &Path, cancel: &AtomicBool) {
+    let found = crate::dat::rom_organisation::switch_contents::read_switch_contents(
+        library,
+        cancel,
+        &|| false,
+        Duration::from_secs(30),
+    );
+    info!("Switch packages read that state what they are: {found}");
+}
+
 /// [`scan_and_persist_folders_with_skipped`] that reports each source as it
 /// starts and stops before the next source once `control` asks: the sources
 /// already scanned are saved, the ones not reached are left exactly as they
@@ -13221,6 +13258,7 @@ pub(crate) fn scan_and_persist_folders_controlled(
             // The library is saved: a closing EmuWiz need not wait for the
             // titles, which are an extra and carry on at the next run.
             drop(unfinished);
+            read_switch_contents_after_scan(database.path(), control.cancel);
             read_inside_titles_after_scan(database.path(), control);
             Ok(summary)
         }
@@ -13854,7 +13892,11 @@ fn scan_and_persist_folders_transaction(
                 control.cancel.load(std::sync::atomic::Ordering::Relaxed)
                     || budget.is_some_and(|limit| budget_started.elapsed() >= limit)
             };
-            let (roots, truncated) = crate::scummvm_detection::discovery_roots_reporting(
+            let crate::scummvm_detection::DiscoverySearches {
+                roots,
+                parents,
+                truncated,
+            } = crate::scummvm_detection::discovery_searches(
                 &folder.path,
                 &catalogued_games,
                 search_deadline,
@@ -13869,7 +13911,21 @@ fn scan_and_persist_folders_transaction(
             // source: copies, the same game in two folders, markers.
             let mut whole: Vec<crate::scummvm_detection::ScummVmDiscovery> = Vec::new();
             let mut not_searched: Vec<PathBuf> = Vec::new();
-            for (searched, detection_root) in roots.iter().cloned().enumerate() {
+            for (searched, detection_root) in roots.iter().chain(&parents).cloned().enumerate() {
+                // A folder that was searched folder by folder is asked about
+                // itself only where that found no game.
+                let itself = searched >= roots.len();
+                if itself
+                    && whole.iter().any(|found| {
+                        found
+                            .games
+                            .iter()
+                            .chain(&found.unknown_variants)
+                            .any(|game| game.path.starts_with(&detection_root))
+                    })
+                {
+                    continue;
+                }
                 // Stopped before the end: the remaining folders are not
                 // searched, so only ScummVM rows are withheld from missing
                 // reconciliation. What was searched is already saved.
@@ -13878,18 +13934,28 @@ fn scan_and_persist_folders_transaction(
                         detection_root.clone(),
                         format!(
                             "the ScummVM search was stopped; {} of {} folders were not searched yet (the finished ones are kept and not searched again)",
-                            roots.len() - searched,
-                            roots.len()
+                            (roots.len() + parents.len()) - searched,
+                            roots.len() + parents.len()
                         ),
                     ));
                     scummvm_incomplete = true;
-                    not_searched.extend_from_slice(&roots[searched..]);
+                    not_searched.extend_from_slice(&roots[searched.min(roots.len())..]);
+                    not_searched.extend(
+                        parents[searched.saturating_sub(roots.len())..]
+                            .iter()
+                            .filter(|parent| {
+                                !whole.iter().any(|found| {
+                                    found.games.iter().any(|game| game.path.starts_with(parent))
+                                })
+                            })
+                            .cloned(),
+                    );
                     break;
                 }
                 (control.progress)(
                     crate::job_progress::JobProgress::new("Looking for ScummVM games", "folders")
                         .with_total(roots.len() as u64)
-                        .at(searched as u64),
+                        .at(searched.min(roots.len()) as u64),
                 );
                 let cache_key = detection_root.display().to_string();
                 let started = std::time::Instant::now();
@@ -13898,6 +13964,7 @@ fn scan_and_persist_folders_transaction(
                     &executable,
                     cache.get(&cache_key),
                     &archive_mounts,
+                    itself,
                 ) {
                     Ok((found, entry)) => {
                         let hit = entry
@@ -14891,7 +14958,11 @@ fn persist_one_folder(
         }
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();
-        database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
+        // A ZIP's mark is decided by the look inside it, just below: without
+        // that look (a link not reached, a partial scan) it stays as it was.
+        if incomplete || archive.kind != ArchiveKind::Zip {
+            database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
+        }
         if !incomplete {
             database.persist_scan_fingerprint(folder.id, &folder.path, archive)?;
         }
@@ -14927,6 +14998,7 @@ fn persist_one_folder(
             archive,
             outcome.archive_id,
             complete,
+            outcome.change != ArchiveChangeKind::Unchanged,
         )?;
 
         // An inspection that did not finish writes no identity report: the
@@ -15115,7 +15187,7 @@ fn look_for_default_xbe(
     xbox.identity.platform = Some(crate::XBOX_PLATFORM.into());
     xbox.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
     database.persist_scan_fingerprint(folder.id, &folder.path, &xbox)?;
-    assign_platform_for_scanned_archive(database, folder, &xbox, archive_id, true)?;
+    assign_platform_for_scanned_archive(database, folder, &xbox, archive_id, true, false)?;
     record_disc_identity(
         database,
         folder,
@@ -15233,7 +15305,9 @@ fn assign_platform_for_scanned_archive(
     archive: &Archive,
     archive_id: i64,
     complete: bool,
+    changed: bool,
 ) -> Result<()> {
+    use crate::archive_platform_members::MemberPlatformObservation;
     // Required precedence: manual > header identity > source assignment
     // > folder alias > filename heuristic > unknown. `archive.identity.platform`/
     // `platform_provenance` already resolved the heuristic/built-in
@@ -15258,34 +15332,46 @@ fn assign_platform_for_scanned_archive(
         .as_deref()
         .filter(|platform| source_assignment_is_compatible(archive, platform));
     let member_observation = if complete && archive.kind == ArchiveKind::Zip {
-        Some(crate::archive_platform_members::observe_zip_platform(
-            &archive.path,
-        ))
+        // Most links lead to another drive or to remote storage: a file there
+        // is looked into when it is new, changed or marked, not at every scan.
+        let settled = !changed
+            && crate::scan_links::runs_through_link(&archive.path)
+            && !database.has_inspection_retry_mark(archive_id)?;
+        Some(if settled {
+            MemberPlatformObservation::NotReached("unchanged since it was looked at".into())
+        } else {
+            crate::archive_platform_members::observe_zip_platform(&archive.path)
+        })
     } else {
         None
     };
-    if member_observation.is_some() {
+    if !matches!(
+        member_observation,
+        None | Some(MemberPlatformObservation::NotReached(_))
+    ) {
         database.set_inspection_retry_mark(
             archive_id,
             !archive.identity.inspection_problems.is_empty()
                 || matches!(
                     member_observation,
-                    Some(crate::archive_platform_members::MemberPlatformObservation::Incomplete(_))
+                    Some(MemberPlatformObservation::Incomplete(_))
                 ),
         )?;
     }
     let member_platform = match &member_observation {
-        Some(crate::archive_platform_members::MemberPlatformObservation::Complete(platform)) => {
-            *platform
-        }
-        Some(crate::archive_platform_members::MemberPlatformObservation::Incomplete(problem)) => {
+        Some(MemberPlatformObservation::Complete(platform)) => *platform,
+        Some(MemberPlatformObservation::Incomplete(problem)) => {
             warn!(
                 "archive member platform inspection incomplete for {}: {problem}",
                 archive.path.display()
             );
             None
         }
-        Some(crate::archive_platform_members::MemberPlatformObservation::OverLimit(limit)) => {
+        Some(MemberPlatformObservation::NotReached(why)) => {
+            log::debug!("not looked inside {}: {why}", archive.path.display());
+            None
+        }
+        Some(MemberPlatformObservation::OverLimit(limit)) => {
             log::debug!(
                 "not looked inside {} for its platform: {limit}",
                 archive.path.display()
@@ -15318,13 +15404,13 @@ fn assign_platform_for_scanned_archive(
     let stronger_folder = folder_named && contradicting.is_none();
     if matches!(
         member_observation,
-        Some(crate::archive_platform_members::MemberPlatformObservation::Complete(_))
+        Some(MemberPlatformObservation::Complete(_))
     ) && member_platform.is_none()
     {
         database.invalidate_archive_member_evidence(archive_id)?;
     } else if matches!(
         member_observation,
-        Some(crate::archive_platform_members::MemberPlatformObservation::Complete(_))
+        Some(MemberPlatformObservation::Complete(_))
     ) && (header_identity
         || stronger_folder
         || compatible_source_platform.is_some()
@@ -22259,6 +22345,97 @@ echo "$out"
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// A recognised game is listed also when ScummVM calls a folder in it an
+    /// unknown variant of the same game, and when it holds so many folders
+    /// that it is searched folder by folder. A folder inside that is the game
+    /// stays the game.
+    #[cfg(unix)]
+    #[test]
+    fn a_recognised_folder_is_listed_whatever_is_inside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("scummvm-parent-listed");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("scummvm");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+for a in "$@"; do case "$a" in --path=*) p="${a#--path=}";; --recursive) rec=1;; --version) echo "ScummVM 2.8.0 (test)"; exit 0;; esac; done
+if [ -n "$rec" ]; then list=$(find "$p" -type d | sort); else list="$p"; fi
+out=$(echo "$list" | while read -r d; do
+  if [ -e "$d/known" ] || [ -e "$d/guess" ]; then printf '%-30s %-58s %s\n' 'toon:toon' 'Toonstruck (DOS/English)' "$d"; fi
+done)
+echo "$list" | while read -r d; do
+  [ -e "$d/guess" ] && echo "The game in '$(basename "$d")' seems to be an unknown game variant."
+done
+if [ -z "$out" ]; then echo "WARNING: ScummVM could not find any game in $p"; exit 0; fi
+printf '%-30s %-58s %s\n' GameID Description 'Full Path'
+printf '%-30s %-58s %s\n' '------------------------------' '----------------------------------------------------------' '---------'
+echo "$out"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let source = root.join("scummvm");
+        let put = |name: &str, bytes: &str| {
+            let path = source.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        put("Inner guess/known", "one");
+        put("Inner guess/MISC/guess", "two");
+        put("Inner game/known", "three");
+        put("Inner game/CD/known", "four");
+        put("Inner marked/known", "five");
+        put("Inner marked/CD/guess", "six");
+        put("Inner marked/CD/toon.scummvm", "toon");
+        put("Many folders/known", "seven");
+        put("Only guess/CD/guess", "eight");
+        for n in 0..31 {
+            fs::create_dir_all(source.join(format!("Many folders/SC{n:02}"))).unwrap();
+            fs::create_dir_all(source.join(format!("nothing {n:02}"))).unwrap();
+        }
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let mut scan = || {
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = Some(exe.clone()));
+            let summary = scan_and_persist(&mut database, &config, "test").unwrap();
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
+            let mut listed: Vec<String> = database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.last_verified_missing_at.is_none())
+                .map(|row| {
+                    let at = row.absolute_path.strip_prefix(&source).unwrap();
+                    at.display().to_string()
+                })
+                .collect();
+            listed.sort();
+            (listed, summary.scummvm)
+        };
+        let (first, said) = scan();
+        assert_eq!(
+            first,
+            [
+                "Inner game/CD",
+                "Inner guess",
+                "Inner marked/CD",
+                "Many folders"
+            ]
+        );
+        assert_eq!(
+            said.unknown_variants,
+            [source.join("Only guess/CD")],
+            "a folder of a listed game is not reported beside it"
+        );
+        let (again, said) = scan();
+        assert_eq!(again, first);
+        assert_eq!(said.detector_runs, 0, "every answer is kept");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A copy found only now keeps the loose rows an earlier scan stored
     /// inside it: they are not replaced by anything, so they stay as recorded.
     #[cfg(unix)]
@@ -27292,12 +27469,12 @@ echo "$out"
             .into_iter()
             .find(|archive| archive.path == x360)
             .unwrap();
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
         let from_folder = archive.identity.platform_provenance;
         archive.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         let (_, platform, from) = system(&database, "Made Up 360 Game.zip");
         assert_eq!(
@@ -27308,12 +27485,12 @@ echo "$out"
         // A withdrawn answer leaves no row behind: clearing the person's own
         // choice restores the newest automatic row, and must not find it.
         archive.identity.platform_provenance = from_folder;
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
         database.set_manual_platform(id, "Xbox").unwrap();
         zip64_with_one_disc(&x360, 7_825_162_240);
-        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true, false)
             .unwrap();
         database.clear_manual_platform(id).unwrap();
         assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");
@@ -28239,7 +28416,9 @@ echo "$out"
                 // FBNeo name arcade machines and are left unassigned, so the
                 // guard's arcade rule is what these tests exercise.
                 configured_platform: match id {
-                    "no-intro-gba" => Some("Game Boy Advance".into()),
+                    "no-intro-gba" | "no-intro-gba-again" | "tosec-gba" => {
+                        Some("Game Boy Advance".into())
+                    }
                     "no-intro-snk" => Some("NeoGeo".into()),
                     id if id == "fbneo" || id == "mame" || id.starts_with("mame:") => None,
                     _ => Some("NES".into()),
@@ -30134,6 +30313,42 @@ echo "$out"
 
             fn assigned(platform: &'static str) -> CoverageSourceScope<'static> {
                 CoverageSourceScope::assigned_to(platform, Some("v1"))
+            }
+
+            /// The No-Intro list registered twice gives one file two saved
+            /// results; it is still one file of the collection.
+            #[test]
+            fn a_file_counts_once_for_each_provider_that_verified_it() {
+                let (root, mut database) = open("cov-by-provider");
+                let a = on_platform(&mut database, "A.gba", "Game Boy Advance");
+                let b = on_platform(&mut database, "B.gba", "Game Boy Advance");
+                on_platform(&mut database, "C.gba", "Game Boy Advance");
+                persist_verified(&mut database, a, "no-intro-gba", "Game A");
+                persist_verified(&mut database, a, "no-intro-gba-again", "Game A");
+                persist_verified(&mut database, b, "no-intro-gba", "Game B");
+                let tosec = database
+                    .persist_library_dat_identity(
+                        a,
+                        &verified(
+                            "tosec-gba",
+                            DatEcosystem::Tosec,
+                            Some("v1"),
+                            "Game A",
+                            DatAuditCompleteness::Exhaustive,
+                        ),
+                    )
+                    .unwrap();
+                // A list set up for another system is refused, not saved.
+                assert_eq!(tosec, LibraryDatIdentityPersistOutcome::Inserted);
+                assert!(summary_for(&database, a, "no-intro-gba-again").is_verified());
+
+                let counts = database.verified_files_by_ecosystem().unwrap();
+                let mut gba = counts["Game Boy Advance"].clone();
+                gba.sort();
+                assert_eq!(gba, [(DatEcosystem::NoIntro, 2), (DatEcosystem::Tosec, 1)]);
+
+                database.close().unwrap();
+                let _ = fs::remove_dir_all(&root);
             }
 
             // --- explicit-platform scope (items 7-11, 15) --------------

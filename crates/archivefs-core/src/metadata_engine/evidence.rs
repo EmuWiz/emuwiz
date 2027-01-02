@@ -38,6 +38,19 @@ impl GameKey {
         Self(format!("path-{}", &hex[..40]))
     }
 
+    pub fn is_by_path(&self) -> bool {
+        self.0.starts_with("path-")
+    }
+
+    /// The key of this place for a game that came after `left` others whose
+    /// records stay under the keys before it. The same key for none.
+    pub fn after(&self, left: u32) -> Self {
+        if left == 0 {
+            return self.clone();
+        }
+        Self::from_path(Path::new(&format!("{}\n{left}", self.0)))
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         let (kind, hex) = value.split_once('-')?;
         (matches!(kind, "sha1" | "path")

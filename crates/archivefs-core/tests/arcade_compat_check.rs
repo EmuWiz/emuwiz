@@ -1,4 +1,6 @@
 //! Synthetic catalogues and ZIPs in a private temp directory only.
+archivefs_core::install_test_environment!();
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -180,15 +182,42 @@ fn unsafe_names_non_zip_and_empty_requests_are_refused() {
 }
 
 #[cfg(unix)]
+/// The child is a link to its ZIP elsewhere; the parent set beside it too.
 #[test]
-fn a_symlinked_game_is_not_followed() {
+fn a_linked_set_is_checked_like_the_file_it_leads_to() {
     let dir = setup(&family());
-    std::fs::rename(dir.path().join("child.zip"), dir.path().join("real.zip")).unwrap();
-    std::os::unix::fs::symlink(dir.path().join("real.zip"), dir.path().join("child.zip")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    for name in ["child.zip", "parent.zip"] {
+        let real = elsewhere.path().join(name);
+        std::fs::rename(dir.path().join(name), &real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join(name)).unwrap();
+    }
+    let report = run(&request(dir.path(), VERSION)).unwrap();
     assert!(matches!(
-        run(&request(dir.path(), VERSION)),
-        Err(ArcadeCheckError::Archive(_))
+        mame_state(&report),
+        Some(
+            MameSetCompatibilityState::Compatible
+                | MameSetCompatibilityState::CompatibleWithWarnings
+        )
     ));
+    // What the game leads to is gone: refused.
+    std::fs::remove_file(elsewhere.path().join("child.zip")).unwrap();
+    assert!(run(&request(dir.path(), VERSION)).is_err());
+}
+
+/// A link into a folder no game is read from stays closed.
+#[test]
+fn a_link_into_a_hidden_home_folder_is_not_followed() {
+    let dir = setup(&family());
+    let hidden = tempfile::Builder::new()
+        .prefix(".made-up-sets-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
+        .unwrap();
+    let real = hidden.path().join("child.zip");
+    std::fs::copy(dir.path().join("child.zip"), &real).unwrap();
+    std::fs::remove_file(dir.path().join("child.zip")).unwrap();
+    std::os::unix::fs::symlink(&real, dir.path().join("child.zip")).unwrap();
+    assert!(run(&request(dir.path(), VERSION)).is_err());
 }
 
 #[test]

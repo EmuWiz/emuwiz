@@ -284,3 +284,58 @@ fn the_game_page_scrolls_so_verify_this_game_clears_the_status_bar() {
         "no scroll position brings Verify this game clear of the status bar"
     );
 }
+
+/// With automatic identification off, one press of "Identify these games"
+/// starts the check and stays on the page; it used to lead to another page
+/// that wanted a preview and a confirmation first.
+#[test]
+fn identify_these_games_checks_them_where_it_is_pressed() {
+    use super::super::auto_identify::SystemCheck;
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.auto_identify.enabled = false;
+    app.check_platform("SNES".into());
+    app.verification = None;
+    click_text(
+        &context,
+        &mut app,
+        DESKTOP,
+        super::super::identify_games_page::IDENTIFY,
+    );
+    assert_eq!(app.router.current, Route::Section(Section::Check));
+    assert!(matches!(
+        app.auto_identify.system_check("SNES"),
+        Some(SystemCheck::Waiting(_) | SystemCheck::Running { .. })
+    ));
+    assert_eq!(app.auto_identify.system_check("NES"), None);
+    assert!(!app.auto_identify.enabled, "the setting is not touched");
+    // While it is under way there is a Stop, and no second Identify.
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(strings.iter().any(|line| line == "Stop"), "{strings:?}");
+    assert!(
+        !strings
+            .iter()
+            .any(|line| line == super::super::identify_games_page::IDENTIFY)
+    );
+    // It runs before the first count has ended: the page says why there are
+    // no numbers yet.
+    let follow = super::super::identify_games_page::NUMBERS_FOLLOW;
+    assert!(!strings.iter().any(|line| line == follow), "{strings:?}");
+    app.auto_identify.begin_system();
+    app.auto_identify.start_with(|cancel, _, _| {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(Default::default())
+    });
+    let strings = shown(&context, &mut app, DESKTOP);
+    assert!(strings.iter().any(|line| line == follow), "{strings:?}");
+    // With numbers on the page, it says that they are older than the check.
+    let before = super::super::identify_games_page::NUMBERS_BEFORE;
+    assert!(!strings.iter().any(|line| line == before), "{strings:?}");
+    app.auto_identify.counts = Some(Default::default());
+    let strings = shown(&context, &mut app, DESKTOP);
+    app.auto_identify.stop_system_check();
+    assert!(strings.iter().any(|line| line == before), "{strings:?}");
+    assert!(!strings.iter().any(|line| line == follow), "{strings:?}");
+}

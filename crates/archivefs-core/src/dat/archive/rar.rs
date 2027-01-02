@@ -400,11 +400,21 @@ fn fstat_snapshot(file: &File) -> Result<FstatSnapshot, RarError> {
 }
 
 fn open_pinned(path: &Path) -> Result<File, RarError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC)
-        .open(path)
-        .map_err(io_error)?;
+    // A link is followed by the rules of every other library read.
+    let file = if crate::scan_links::runs_through_link(path) {
+        crate::scan_links::game_file_target(path, &crate::scan_links::library_link_roots(path))
+            .map_err(|refusal| RarError::Io {
+                detail: refusal.detail(),
+            })?
+            .file
+            .into_file()
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC)
+            .open(path)
+            .map_err(io_error)?
+    };
     let metadata = file.metadata().map_err(io_error)?;
     if !metadata.is_file() {
         return Err(RarError::Io {
@@ -1992,6 +2002,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, RarError::UnsupportedArchive { .. }));
+    }
+
+    #[test]
+    fn a_link_is_opened_at_its_file_but_never_in_a_hidden_home_folder() {
+        let library = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let hidden = tempfile::Builder::new()
+            .prefix(".made-up-rars-")
+            .tempdir_in(std::env::var_os("HOME").unwrap())
+            .unwrap();
+        for (folder, allowed) in [(elsewhere.path(), true), (hidden.path(), false)] {
+            let real = folder.join("g.rar");
+            std::fs::copy(fixture("test_read_format_rar5_stored.rar"), &real).unwrap();
+            let link = library.path().join(format!("{allowed}.rar"));
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(open_pinned(&real).is_ok());
+            assert_eq!(open_pinned(&link).is_ok(), allowed);
+        }
     }
 
     #[test]

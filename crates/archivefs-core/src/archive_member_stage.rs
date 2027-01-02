@@ -29,7 +29,7 @@ use sha2::Sha256;
 
 use crate::archive_member::{Confidence, Format, MemberKey, ResolvedMember, safe_member_name};
 use crate::game_identity::{StableFileMetadata, open_read_only_regular, still_same_file};
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 
 /// Marks a folder as this module's cache. [`trim_cache`] refuses any other.
 pub const CACHE_MARKER: &str = ".emuwiz-member-cache";
@@ -162,7 +162,7 @@ pub fn stage_member(
         });
     }
 
-    let trusted = TrustedRoots::none();
+    let trusted = library_link_roots(request.archive);
     let mut archive =
         open_read_only_regular(request.archive, &trusted).map_err(StageError::Unreadable)?;
     let before = StableFileMetadata::from_file(&archive).map_err(unreadable)?;
@@ -383,12 +383,7 @@ fn unpack_sevenz(
     use crate::dat::archive::sevenz::SevenZArchiveSource;
 
     let member = &request.member.member;
-    let parent = request
-        .archive
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .ok_or_else(|| StageError::Unreadable("the archive's folder cannot be read".into()))?;
-    let trusted = TrustedRoots::from_paths([parent]);
+    let trusted = library_link_roots(request.archive);
     let mut source =
         SevenZArchiveSource::open(request.archive, &trusted, ArchiveLimits::default(), cancel)
             .map_err(|error| StageError::Unreadable(plain_7z_error(&error)))?;

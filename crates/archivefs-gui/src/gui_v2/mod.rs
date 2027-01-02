@@ -14,6 +14,7 @@ mod artwork_fill;
 mod ask_wizzy;
 mod ask_wizzy_state;
 mod auto_identify;
+mod automatic_titles;
 pub(crate) mod backend;
 mod backups_panel;
 mod bezel;
@@ -61,6 +62,7 @@ mod environment;
 mod equivalent_duplicates;
 mod error_summary;
 mod fetched_first_start;
+mod file_look;
 mod folder_check;
 mod frame_watch;
 mod free_later;
@@ -1038,6 +1040,7 @@ pub(super) struct App {
     folder_names_running: bool,
     /// The look changed something: the library is read again, quietly.
     folder_names_reload: bool,
+    automatic_titles: automatic_titles::AutomaticTitles,
     /// What the look at folder names just did, shown once on Home and the
     /// Library with Show and Undo, until it is used or hidden.
     folder_names_notice: Option<String>,
@@ -1269,6 +1272,7 @@ impl App {
             folder_systems: Default::default(),
             folder_names_running: false,
             folder_names_reload: false,
+            automatic_titles: Default::default(),
             folder_names_notice: None,
             packages_notice: None,
             library_folders: Default::default(),
@@ -1654,6 +1658,7 @@ impl App {
             self.saved_recheck.results_changed();
         }
         self.look_at_folder_names_if_due();
+        self.titles_are_due();
     }
 
     /// The same reading went well after it had failed: its message goes by
@@ -5338,6 +5343,7 @@ impl eframe::App for App {
         self.catch_up_refresh_if_found();
         self.poll_artwork_fill();
         self.poll_auto_identify(ui.ctx());
+        self.poll_automatic_titles(ui.ctx());
         frame_watch::checkpoint("loop: catch-up and identification");
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
@@ -5413,6 +5419,9 @@ impl eframe::App for App {
         }
         if self.take_folder_names_reload() {
             reasons.push("folder names gave systems");
+        }
+        if self.take_automatic_titles_reload() {
+            reasons.push("games got their real titles");
         }
         // Storage that comes back reads the library again quietly, and never
         // while a review a fresh library would throw away is open.

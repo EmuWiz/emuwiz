@@ -243,6 +243,7 @@ pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 pub use database::ComparedFiles;
+pub use database::automatic_titles;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;
@@ -292,7 +293,8 @@ pub use database::{
     persisted_archive_has_unknown_platform, platform_source_vouches_for_disc_identity,
     platform_source_words, prepare_database_restore, prepare_journal_recovery,
     read_journal_recovery_receipt, restore_database, rollback_database_restore, scan_and_persist,
-    undo_journal_recovery, upgrade_backup_space, upgrade_library_database,
+    system_is_only_from_a_folder, undo_journal_recovery, upgrade_backup_space,
+    upgrade_library_database,
 };
 pub use database::{
     ArchiveReport, BackupRow, KEEP_LATEST_UPGRADE_BACKUPS, archive_folder_for,
