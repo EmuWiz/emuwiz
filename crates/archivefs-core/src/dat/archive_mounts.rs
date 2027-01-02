@@ -51,7 +51,22 @@ struct ArchiveMount {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArchiveMounts {
     mounts: Vec<ArchiveMount>,
+    /// Every mount of the system with its filesystem type, archives or not.
+    all: Vec<(PathBuf, String)>,
 }
+
+/// Where a file seen through an archive mount really is.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MountedOrigin {
+    /// The file on disk: the archive, or the file itself when a mount merely
+    /// shows a folder that holds it.
+    pub file: PathBuf,
+    /// The path inside the archive; `None` when `file` is the file itself.
+    pub member: Option<PathBuf>,
+}
+
+/// Mounts of mounts followed at most (an archive view shown by another).
+const MAX_MOUNTS_DEEP: usize = 4;
 
 /// Mount points whose quick look has not come back: never looked at again
 /// until it does, so a stalled mount costs one parked thread, not one per
@@ -116,7 +131,7 @@ impl ArchiveMounts {
                 }
             })
             .collect();
-        Self { mounts }
+        Self { mounts, all }
     }
 
     /// The archives behind `path`, when it is inside an archive mount that
@@ -129,6 +144,127 @@ impl ArchiveMounts {
             .max_by_key(|mount| mount.point.as_os_str().len())
             .filter(|mount| mount.responsive == Some(true))
             .map(|mount| mount.sources.clone())
+    }
+
+    /// The files on disk that `path`, seen through an archive mount, may come
+    /// from: the archive and the path inside it. Mounts shown through other
+    /// mounts are followed down to the real archive.
+    ///
+    /// Nothing is read but the kind of a few local files; the mount itself is
+    /// never touched, so this also answers while the mount is slow. A mount
+    /// of several archives shows them together and does not say which one a
+    /// file is from, so there may be several answers:
+    /// [`Self::confirmed_origin`] settles that by the archives' own indexes.
+    /// Empty when it cannot be told: not in an archive mount, the mounting
+    /// program is not seen, the archive is gone, or it is on network or other
+    /// FUSE storage, which is never looked at here.
+    pub fn origins(&self, path: &Path) -> Vec<MountedOrigin> {
+        let mut found = Vec::new();
+        self.follow(path, 0, &mut found);
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// The one archive that really holds the file seen at `path`, with its
+    /// entry there (size, and the stored CRC-32 where the format keeps one).
+    /// Reads the index of each archive [`Self::origins`] names, never a
+    /// game's contents. `None` when no archive, or more than one, has it.
+    /// For many files of one archive, group [`Self::origins`] by archive and
+    /// read each index once.
+    pub fn confirmed_origin(
+        &self,
+        path: &Path,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<(MountedOrigin, crate::archive_member::MemberInfo)> {
+        let mut confirmed = None;
+        for origin in self.origins(path) {
+            let Some(name) = origin.member.as_deref().and_then(Path::to_str) else {
+                continue;
+            };
+            let listing = crate::archive_member::list_members(&origin.file, cancel).ok()?;
+            let mut entries = listing
+                .members
+                .into_iter()
+                .filter(|member| !member.is_dir && member.name == name);
+            let Some(entry) = entries.next() else {
+                if listing.truncated {
+                    return None;
+                }
+                continue;
+            };
+            if entries.next().is_some() || confirmed.is_some() {
+                return None;
+            }
+            confirmed = Some((origin, entry));
+        }
+        confirmed
+    }
+
+    fn follow(&self, path: &Path, deep: usize, found: &mut Vec<MountedOrigin>) {
+        if deep >= MAX_MOUNTS_DEEP {
+            return;
+        }
+        let Some(mount) = self
+            .mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.as_os_str().len())
+        else {
+            return;
+        };
+        let Ok(inside) = path.strip_prefix(&mount.point) else {
+            return;
+        };
+        let only_names = inside
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+        if inside.as_os_str().is_empty() || !only_names {
+            return;
+        }
+        for source in &mount.sources {
+            // A mount that serves itself would never end.
+            if source.starts_with(&mount.point) {
+                continue;
+            }
+            if self.covers(source) {
+                self.follow(&source.join(inside), deep + 1, found);
+                continue;
+            }
+            if !self.on_local_disk(source) {
+                continue;
+            }
+            // An archive shows its contents at the mount point. A folder
+            // shows its files, and its archives as folders of their names.
+            let mut file = source.clone();
+            let mut rest = inside.components();
+            loop {
+                match std::fs::metadata(&file) {
+                    Ok(kind) if kind.is_dir() => match rest.next() {
+                        Some(part) => file.push(part),
+                        None => break,
+                    },
+                    Ok(kind) if kind.is_file() => {
+                        let member = rest.as_path();
+                        found.push(MountedOrigin {
+                            file,
+                            member: (!member.as_os_str().is_empty()).then(|| member.to_path_buf()),
+                        });
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    /// Whether the filesystem holding `path` is neither network nor FUSE.
+    fn on_local_disk(&self, path: &Path) -> bool {
+        self.all
+            .iter()
+            .filter(|(point, _)| path.starts_with(point))
+            .max_by_key(|(point, _)| point.as_os_str().len())
+            .is_some_and(|(_, kind)| !is_network_or_fuse(kind))
     }
 
     /// Whether `path` is inside an archive mount.
@@ -322,6 +458,119 @@ mod tests {
 79 36 0:52 / /mnt/cloud rw - fuse rclone rw
 80 36 0:53 / /mnt/share rw - cifs //nas/share rw
 ";
+
+    fn zip_with(path: &Path, names: &[&str]) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for name in names {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(name.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn command(sources: &[&Path], point: &str) -> Vec<String> {
+        let mut line = vec![
+            "/usr/bin/python3".into(),
+            "/usr/local/bin/ratarmount".into(),
+        ];
+        line.extend(["-o".to_string(), "allow_other,ro".to_string()]);
+        line.extend(sources.iter().map(|source| source.display().to_string()));
+        line.push(point.to_string());
+        line
+    }
+
+    const DISK: &str = "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n";
+    fn fuse(point: &str) -> String {
+        format!("77 36 0:50 / {point} rw - fuse FuseMount rw\n")
+    }
+
+    /// The shape of a real collection: a folder of archives shown by one
+    /// mount, and that view shown again, with a folder of loose files, by
+    /// another.
+    #[test]
+    fn a_file_in_a_mount_of_a_mount_is_found_in_its_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let archives = dir.path().join("archives");
+        let launchers = dir.path().join("launchers");
+        std::fs::create_dir_all(&archives).unwrap();
+        std::fs::create_dir_all(&launchers).unwrap();
+        zip_with(&archives.join("Game.zip"), &["GAME/DATA.1", "readme.txt"]);
+        std::fs::write(launchers.join("Game.scummvm"), b"id").unwrap();
+        let mounts = ArchiveMounts::parse_with(
+            &format!("{DISK}{}{}", fuse("/m/view"), fuse("/m/games")),
+            &[
+                command(&[&archives], "/m/view"),
+                command(&[Path::new("/m/view"), &launchers], "/m/games"),
+            ],
+        );
+        let seen = Path::new("/m/games/Game.zip/GAME/DATA.1");
+        let expected = MountedOrigin {
+            file: archives.join("Game.zip"),
+            member: Some("GAME/DATA.1".into()),
+        };
+        assert_eq!(mounts.origins(seen), vec![expected.clone()]);
+        let (origin, entry) = mounts
+            .confirmed_origin(seen, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(origin, expected);
+        assert_eq!(entry.size, Some("GAME/DATA.1".len() as u64));
+        assert!(entry.crc32.is_some(), "the archive's stored checksum");
+        // A loose file the outer mount shows is that file, in no archive.
+        assert_eq!(
+            mounts.origins(Path::new("/m/games/Game.scummvm")),
+            vec![MountedOrigin {
+                file: launchers.join("Game.scummvm"),
+                member: None
+            }]
+        );
+        // Not in a mount, and an archive that is not there: nothing is claimed.
+        assert!(mounts.origins(&archives.join("Game.zip")).is_empty());
+        assert!(mounts.origins(Path::new("/m/games/Gone.zip/A")).is_empty());
+    }
+
+    /// Several archives shown together: both may hold the file, and only
+    /// their indexes say which does.
+    #[test]
+    fn archives_shown_together_are_told_apart_by_their_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("1.zip"), dir.path().join("2.zip"));
+        zip_with(&one, &["A.gba", "Both.gba"]);
+        zip_with(&two, &["B.gba", "Both.gba"]);
+        let mounts = ArchiveMounts::parse_with(
+            &format!("{DISK}{}", fuse("/m/set")),
+            &[command(&[&one, &two], "/m/set")],
+        );
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let found = |name: &str| {
+            mounts
+                .confirmed_origin(&Path::new("/m/set").join(name), &cancel)
+                .map(|(origin, _)| origin.file)
+        };
+        assert_eq!(mounts.origins(Path::new("/m/set/B.gba")).len(), 2);
+        assert_eq!(found("A.gba"), Some(one));
+        assert_eq!(found("B.gba"), Some(two));
+        assert_eq!(found("Both.gba"), None, "in both: not decided");
+        assert_eq!(found("Neither.gba"), None);
+    }
+
+    /// Archives on network or other FUSE storage are never looked at.
+    #[test]
+    fn an_archive_on_remote_storage_is_never_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("Set.zip");
+        zip_with(&archive, &["A.gba"]);
+        let remote = format!(
+            "80 36 0:53 / {} rw - fuse rclone rw\n",
+            dir.path().display()
+        );
+        let mounts = ArchiveMounts::parse_with(
+            &format!("{DISK}{remote}{}", fuse("/m/set")),
+            &[command(&[&archive], "/m/set")],
+        );
+        assert!(mounts.origins(Path::new("/m/set/A.gba")).is_empty());
+    }
 
     #[test]
     fn only_archive_mounts_are_recognised() {
