@@ -1075,6 +1075,42 @@ fn standing_words(standing: Standing) -> (&'static str, Chip) {
     }
 }
 
+/// One screen picture under its caption, in a frame of one fixed size so nothing jumps when it arrives. Answers whether it
+/// is in view; only then is it worth reading.
+fn screen_box(
+    ui: &mut egui::Ui,
+    caption: &str,
+    held: Option<&Option<Result<egui::TextureHandle, String>>>,
+) -> bool {
+    const SIZE: egui::Vec2 = egui::vec2(320.0, 240.0);
+    ui.vertical(|ui| {
+        ui.set_width(SIZE.x);
+        ui.label(egui::RichText::new(caption).size(kit::BODY).strong());
+        let (frame, _) = ui.allocate_exact_size(SIZE, egui::Sense::hover());
+        ui.painter()
+            .rect_filled(frame, 4.0, ui.visuals().extreme_bg_color);
+        match held {
+            Some(Some(Ok(texture))) => {
+                let size = texture.size_vec2();
+                let fit = (SIZE.x / size.x).min(SIZE.y / size.y);
+                let place = egui::Rect::from_center_size(frame.center(), size * fit);
+                egui::Image::new(texture).paint_at(ui, place);
+            }
+            Some(Some(Err(why))) => {
+                ui.put(
+                    frame.shrink(8.0),
+                    egui::Label::new(format!("No picture: {why}.")).wrap(),
+                );
+            }
+            _ => {
+                ui.put(frame, egui::Label::new("Reading the picture…"));
+            }
+        }
+        ui.is_rect_visible(frame)
+    })
+    .inner
+}
+
 /// Whether this page can start the investigation again: only the modes it offers itself. The jobs without a model need
 /// more than the page has (a script, a catalogue entry), so started from here they would end without doing anything.
 fn startable_here(rec: &archivefs_core::research_job::JobRecord) -> bool {
@@ -1236,6 +1272,7 @@ impl App {
         let mut go: Option<(i64, archivefs_core::research_job::JobRecord)> = None;
         let mut confirm: Option<(String, String, bool)> = None;
         let mut evidence: Option<String> = None;
+        let mut pictures: Vec<(String, String)> = Vec::new();
         match scan {
             None => wrapped(ui, "Looking at your investigations…", kit::BODY),
             Some(RecordsScan::Unavailable(why)) => {
@@ -1317,6 +1354,36 @@ impl App {
                                     &format!("Confirmed by you, {date}"),
                                     Chip::Good,
                                 );
+                            }
+                            if let Some(pair) = f.picture_pair() {
+                                if !f.looked_for.is_empty() {
+                                    wrapped(
+                                        ui,
+                                        format!("What the code is said to do: {}", f.looked_for),
+                                        kit::BODY,
+                                    );
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for (caption, name) in
+                                        ["With the code", "Without the code"].into_iter().zip(pair)
+                                    {
+                                        let id = (rec.job_key.clone(), name.to_string());
+                                        let held = self.rosetta.pictures.get(&id);
+                                        if screen_box(ui, caption, held) && held.is_none() {
+                                            pictures.push(id);
+                                        }
+                                    }
+                                });
+                                wrapped(
+                                    ui,
+                                    "Both were taken at the same moment after the same button presses. Only you can say whether the left one shows what the code is said to do.",
+                                    kit::SMALL,
+                                );
+                                if rec.standing(f) == Standing::Experimental
+                                    && !f.verification.is_empty()
+                                {
+                                    wrapped(ui, &f.verification, kit::SMALL);
+                                }
                             }
                             if rec.standing(f) != Standing::Experimental {
                                 if !f.verification.is_empty() {
@@ -1424,6 +1491,9 @@ impl App {
                     ui.add_space(6.0);
                 }
             }
+        }
+        for (key, name) in pictures {
+            self.rosetta.want_picture(ctx, &key, &name);
         }
         if let Some((key, id, yes)) = confirm {
             self.rosetta.confirm_finding(ctx, key, id, yes);

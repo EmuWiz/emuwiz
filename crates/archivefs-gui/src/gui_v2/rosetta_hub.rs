@@ -20,6 +20,24 @@ const KEEP_LINES: usize = 400;
 const POLL_EVERY: Duration = Duration::from_millis(1500);
 
 #[derive(Debug)]
+/// Most screen pictures kept at once.
+const MAX_PICTURES: usize = 40;
+
+/// Decodes an emulator screen; anything of an unexpected size is refused before it is unpacked.
+fn screen_picture(bytes: &[u8]) -> Result<egui::ColorImage, String> {
+    let why = "the picture cannot be read";
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| why.to_string())?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
+}
+
 pub(super) enum Reply {
     Profiles(Vec<Profile>),
     Models(Vec<String>),
@@ -35,6 +53,8 @@ pub(super) enum Reply {
     Results(String, archivefs_core::research_results::ResultsScan),
     /// The job records of one system (resumable investigations).
     Jobs(String, archivefs_core::research_job::RecordsScan),
+    /// One screen picture beside a record: (job key, file name, the picture or why it is not shown).
+    Picture(String, String, Result<egui::ColorImage, String>),
     /// The person's own word on a finding: (job key, finding id, the date now on record or why it was not saved).
     Confirmed(String, String, Result<Option<String>, String>),
     /// The research helper's version was checked; `Err` carries what to tell the person.
@@ -77,6 +97,9 @@ pub(super) struct Rosetta {
     pub jobs_loaded: bool,
     /// What became of the last press of "I have seen this work": (job key, finding id, text), shown beside that finding.
     pub confirm_answer: Option<(String, String, String)>,
+    /// The screen pictures on show, by (job key, file name); `None` while one is being read.
+    pub pictures:
+        std::collections::BTreeMap<(String, String), Option<Result<egui::TextureHandle, String>>>,
     /// What this page last saw of the shared selected game.
     pub(super) seen_game: super::selected_game::Seen,
     status_in_flight: bool,
@@ -119,6 +142,7 @@ impl Default for Rosetta {
             jobs_for: String::new(),
             jobs_loaded: false,
             confirm_answer: None,
+            pictures: Default::default(),
             seen_game: Default::default(),
             status_in_flight: false,
             last_status: None,
@@ -203,6 +227,7 @@ impl Rosetta {
         self.profiles_loaded = false;
         self.results_loaded = false;
         self.jobs_loaded = false;
+        self.pictures.clear();
         self.systems.clear();
     }
 
@@ -253,6 +278,16 @@ impl Rosetta {
                 Ok(Reply::Systems(s)) => self.systems = s,
                 Ok(Reply::Saved) => self.profiles_loaded = false,
                 Ok(Reply::Done(what)) => self.note(what),
+                Ok(Reply::Picture(key, name, answer)) => {
+                    let shown = answer.map(|image| {
+                        ctx.load_texture(
+                            format!("research-{key}-{name}"),
+                            image,
+                            egui::TextureOptions::NEAREST,
+                        )
+                    });
+                    self.pictures.insert((key, name), Some(shown));
+                }
                 Ok(Reply::Confirmed(key, finding, answer)) => {
                     let text = match answer {
                         Ok(Some(_)) => "Saved as your own confirmation.".to_string(),
@@ -328,6 +363,8 @@ impl Rosetta {
                         self.compare_loaded = false;
                         self.results_loaded = false;
                         self.jobs_loaded = false;
+                        // A finished job may have taken its pictures again.
+                        self.pictures.clear();
                         if self.seen_running {
                             self.note("Research finished");
                         }
@@ -391,6 +428,26 @@ impl Rosetta {
         self.spawn(ctx, |b| {
             b.job_stop()
                 .map(|_| Reply::Done("Stopping after the current step"))
+        });
+    }
+    /// Reads one picture beside a record, once, away from the window's thread.
+    pub fn want_picture(&mut self, ctx: &egui::Context, key: &str, name: &str) {
+        let id = (key.to_string(), name.to_string());
+        if self.bridge.is_err() || self.pictures.contains_key(&id) {
+            return;
+        }
+        // A long list scrolled through does not keep every picture for ever.
+        if self.pictures.len() >= MAX_PICTURES {
+            self.pictures.retain(|_, p| p.is_none());
+        }
+        self.pictures.insert(id.clone(), None);
+        self.spawn(ctx, move |b| {
+            let image = b
+                .collection_root()
+                .ok_or_else(|| "the research folder could not be found".to_string())
+                .and_then(|root| archivefs_core::research_job::read_picture(&root, &id.0, &id.1))
+                .and_then(|bytes| screen_picture(&bytes));
+            Ok(Reply::Picture(id.0, id.1, image))
         });
     }
     /// Records or takes back the person's own confirmation; the answer, also a refusal, comes back to that finding.

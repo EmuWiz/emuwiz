@@ -617,6 +617,46 @@ fn archived_games_are_offered_by_kind_and_platform_without_opening_anything() {
 }
 
 #[test]
+fn a_picture_beside_a_record_is_read_once_and_a_missing_one_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    let root = bridge.collection_root().unwrap();
+    let key = "c".repeat(64);
+    let folder = root.join("research/jobs").join(&key);
+    std::fs::create_dir_all(&folder).unwrap();
+    image::RgbaImage::from_pixel(32, 24, image::Rgba([9, 8, 7, 255]))
+        .save(folder.join("with.png"))
+        .unwrap();
+    std::fs::write(folder.join("broken.png"), b"not a picture").unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for name in ["with.png", "with.png", "broken.png", "gone.png"] {
+        app.rosetta.want_picture(&context, &key, name);
+    }
+    assert_eq!(app.rosetta.pictures.len(), 3);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    let held = |name: &str| {
+        app.rosetta.pictures[&(key.clone(), name.to_string())]
+            .as_ref()
+            .expect("answered")
+    };
+    assert_eq!(held("with.png").as_ref().unwrap().size(), [32, 24]);
+    assert_eq!(
+        held("broken.png").as_ref().err().unwrap(),
+        "the picture cannot be read"
+    );
+    assert_eq!(
+        held("gone.png").as_ref().err().unwrap(),
+        "the picture is no longer there"
+    );
+}
+
+#[test]
 fn a_game_inside_an_archive_is_not_called_unsupported_beside_investigate() {
     let context = egui::Context::default();
     let mut app = fixture(&context);

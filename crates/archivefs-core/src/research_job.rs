@@ -176,6 +176,19 @@ pub struct RecordFinding {
     /// The date the person confirmed it while playing. Kept apart from every automatic proof, and never changes one.
     #[serde(default)]
     pub confirmed_by_owner: Option<String>,
+    /// File name beside `job.json`: the game's screen with the code. Read it with [`read_picture`].
+    #[serde(default)]
+    pub picture: Option<String>,
+    /// The same moment without the code.
+    #[serde(default)]
+    pub picture_without: Option<String>,
+}
+
+impl RecordFinding {
+    /// Both pictures, with the code first. One alone shows nothing to compare, so it counts as none.
+    pub fn picture_pair(&self) -> Option<[&str; 2]> {
+        Some([self.picture.as_deref()?, self.picture_without.as_deref()?])
+    }
 }
 
 /// One requirement for a verified finding, with what was done and seen.
@@ -456,6 +469,39 @@ pub enum RecordLookup {
     Found(Box<JobRecord>),
     /// The record exists but cannot be read: never treated as "no earlier job".
     Unreadable(String),
+}
+
+/// Largest picture read from a record folder; an emulator screen is far smaller.
+const MAX_PICTURE: u64 = 4 * 1024 * 1024;
+
+/// Reads one PNG lying directly beside a record. A name that points anywhere else, a link, or a large file is refused.
+/// Blocking file read: call from a worker thread.
+pub fn read_picture(collection: &Path, key: &str, name: &str) -> Result<Vec<u8>, String> {
+    let plain = name.ends_with(".png")
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && name.len() <= 200;
+    if !valid_key(key) || !plain {
+        return Err("the record names no picture of its own".into());
+    }
+    let folder = collection.join("research").join("jobs").join(key);
+    let say = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::NotFound => "the picture is no longer there".to_string(),
+        kind => format!("the picture cannot be read ({kind})"),
+    };
+    if !fs::symlink_metadata(&folder).map_err(say)?.is_dir() {
+        return Err("the record folder is not a folder".into());
+    }
+    let path = folder.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(say)?;
+    if !meta.is_file() || meta.len() > MAX_PICTURE {
+        return Err("the picture is not a normal small file".into());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .and_then(|f| f.take(MAX_PICTURE).read_to_end(&mut bytes))
+        .map_err(say)?;
+    Ok(bytes)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -761,6 +807,49 @@ mod tests {
         assert_eq!(r.standing(&r.findings[0]), Standing::ProvenInEmulator);
         let old = full.replace(r#""check_version":3"#, r#""check_version":2"#);
         assert_eq!(standing(&old), Standing::Experimental);
+    }
+
+    #[test]
+    fn a_picture_is_read_only_from_beside_its_own_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let folder = dir.path().join("research/jobs").join(&key);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("with.png"), b"made-up").unwrap();
+        fs::write(dir.path().join("outside.png"), b"outside").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("outside.png"), folder.join("link.png"))
+            .unwrap();
+        let read = |name: &str| read_picture(dir.path(), &key, name);
+        assert_eq!(read("with.png").unwrap(), b"made-up");
+        for refused in [
+            "link.png",
+            "../../../outside.png",
+            "/etc/hostname.png",
+            "job.json",
+            "..png",
+            "",
+        ] {
+            assert!(read(refused).is_err(), "{refused}");
+        }
+        assert_eq!(
+            read("gone.png").unwrap_err(),
+            "the picture is no longer there"
+        );
+        assert!(read_picture(dir.path(), "../jobs", "with.png").is_err());
+    }
+
+    #[test]
+    fn one_picture_alone_is_no_pair() {
+        let of = |more: &str| {
+            read_back(&finding("experimental", more)).findings[0]
+                .picture_pair()
+                .map(|p| p.map(str::to_string))
+        };
+        assert_eq!(of(r#","picture":"a.png""#), None);
+        assert_eq!(
+            of(r#","picture":"a.png","picture_without":"b.png""#),
+            Some(["a.png".to_string(), "b.png".to_string()])
+        );
     }
 
     #[test]
