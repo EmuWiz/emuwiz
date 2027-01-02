@@ -1480,6 +1480,54 @@ impl VerificationPreview {
             &super::library_identity_summary::PersistedLibraryDatIdentity,
         ) -> bool,
     ) -> Result<VerificationTotals, String> {
+        self.execute_expecting_with(
+            trusted,
+            cancel,
+            progress,
+            expected,
+            AuditCacheConfig::Disabled,
+        )
+    }
+
+    /// [`Self::execute_expecting`] that does not read a game whose saved
+    /// checksum stands in for the read ([`super::saved_checksum`]): loose
+    /// files from `hash_cache`, files inside archives from what is kept
+    /// beside it. Such a result keeps the date of the read and is marked as
+    /// saved without one. Every other game is read as before.
+    pub fn execute_expecting_reusing(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+        expected: &dyn Fn(
+            &Path,
+            &super::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> bool,
+        hash_cache: &Path,
+    ) -> Result<VerificationTotals, String> {
+        let _kept = hash_cache
+            .parent()
+            .map(super::sources::archive_reads::Screening::begin_keeping);
+        self.execute_expecting_with(
+            trusted,
+            cancel,
+            progress,
+            expected,
+            AuditCacheConfig::ForSaving(hash_cache.to_path_buf()),
+        )
+    }
+
+    fn execute_expecting_with(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+        expected: &dyn Fn(
+            &Path,
+            &super::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> bool,
+        cache: AuditCacheConfig,
+    ) -> Result<VerificationTotals, String> {
         if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
@@ -1488,8 +1536,7 @@ impl VerificationPreview {
         // transaction ([`VerificationScope::validate`]), which is the check
         // that counts. Reading the whole library again first only failed
         // earlier, and cost a read of it for every catalogue saved.
-        let evaluated =
-            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, false)?;
+        let evaluated = self.evaluate(trusted, cancel, progress, cache, false)?;
         for path in self.scope.eligible.keys() {
             let read = evaluated
                 .projection
@@ -1693,6 +1740,11 @@ impl VerificationPreview {
                 .map_err(|e| e.to_string())?;
         // (The audit itself saw only the frozen copy.)
         outcome.downloaded_disks = self.downloaded_disks.clone();
+        // Archives whose proof and contents an earlier run kept: unread now.
+        outcome
+            .cache
+            .reused_reads
+            .extend(super::sources::archive_reads::taken_from_earlier_runs());
         // A same-system catalogue may cover only TAP, for example. Decoded ZIP
         // members in other representations cannot authorize a negative identity.
         let incomplete_coverage: BTreeSet<_> = outcome
@@ -1776,8 +1828,33 @@ impl VerificationPreview {
         });
         outcome.dat_path = self.catalogue_path.to_string_lossy().into_owned();
         self.validate_inputs(cancel)?;
-        let projection = project_dat_audit_for_library_identity(&outcome, "preview")
-            .map_err(|e| e.to_string())?;
+        let mut projection = project_dat_audit_for_library_identity(
+            &outcome,
+            crate::dat::saved_checksum::NO_READ_DATE,
+        )
+        .map_err(|e| e.to_string())?;
+        // What a screen keeps about a game (a "listed in none" record) says
+        // when EmuWiz read the file, so that its checksum can stand in for a
+        // read later ([`crate::dat::saved_checksum`]). Only a date this run
+        // or an earlier read recorded; where there is none it stays undated.
+        for item in &mut projection.items {
+            let read = outcome
+                .cache
+                .reused_reads
+                .get(&item.local_path)
+                .cloned()
+                .or_else(|| {
+                    outcome
+                        .cache
+                        .read_dates
+                        .get(&item.local_path)
+                        .cloned()
+                        .flatten()
+                });
+            if let Some(read) = read {
+                item.identity.audited_at = read;
+            }
+        }
         let mut totals = VerificationTotals {
             catalogue: format!(
                 "{} · version {}",

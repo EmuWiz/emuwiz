@@ -34,6 +34,7 @@
 //! - [`engine`]: single-game and bulk scraping.
 
 pub mod assets;
+pub mod beside_games;
 pub mod cache_index;
 pub mod catch_up;
 pub mod engine;

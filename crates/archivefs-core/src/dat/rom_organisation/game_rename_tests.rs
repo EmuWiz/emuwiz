@@ -9393,7 +9393,10 @@ fn a_rename_carries_the_cheat_file_and_the_play_time_log_and_undo_puts_them_back
     for ending in ["cht", "lrtl"] {
         let bench = ByName::new(ending, &["nes"]);
         std::fs::write(bench.file("Zelda"), "mine").unwrap();
+        // History is told, or it would keep what it read just before.
+        let seen = super::by_name_follow::changes();
         let (renamed, said) = bench.rename(false);
+        assert!(super::by_name_follow::changes() > seen);
         assert!(said.unwrap().starts_with("1 RetroArch cheat file"));
         assert_eq!(bench.read("Zelda"), None);
         assert_eq!(bench.read("Zelda (USA)").unwrap(), "mine");

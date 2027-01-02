@@ -150,6 +150,7 @@ mod museum_own;
 mod museum_research;
 mod museum_starts;
 mod page_reads;
+mod playlist_repair_card;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -777,6 +778,10 @@ pub(super) struct App {
     /// Picture totals for this session, shown on one grouped Activity entry.
     artwork_totals: activity::ArtworkTotals,
     index_job: Option<u64>,
+    /// What the library said when the artwork index was last started
+    /// ([`media_sources::inputs_of`]): a library read again that says the
+    /// same keeps the index.
+    artwork_built_from: Option<u64>,
     /// Set by the worker that looked at held matches again when it found something.
     catch_up_done: Arc<std::sync::atomic::AtomicBool>,
     /// Wakes the window when that worker is done.
@@ -1064,6 +1069,7 @@ impl App {
             artwork_job: None,
             artwork_totals: activity::ArtworkTotals::default(),
             index_job: None,
+            artwork_built_from: None,
             catch_up_done: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
@@ -1495,10 +1501,12 @@ impl App {
         }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
-        if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared_large(index);
+        // These rows have no catalogue results yet, so they cannot say
+        // whether the artwork index is still right: the complete library
+        // decides. An index of a library never completed goes now.
+        if self.artwork_built_from.is_none() {
+            self.drop_artwork_index();
         }
-        self.artwork_index_given_up();
     }
 
     /// The rest of the load failed: the rows stay where they are, no longer
@@ -1557,10 +1565,9 @@ impl App {
         // Games that have just become verified: held matches are looked at again, on a worker,
         // using what the old index still says is held.
         self.catch_up_newly_verified(&was_exact);
-        // An index someone asked for meanwhile lacks the ScreenScraper data.
-        if self.artwork.index.is_some() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // An index built from other rows than these is made again when a
+        // page next asks; one built from the same is kept as it is.
+        self.drop_artwork_index_unless_same_library();
     }
 
     /// Applies a finished library load or scan: the catalogue, the
@@ -1727,10 +1734,7 @@ impl App {
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
         self.catch_up_newly_verified(&was_exact);
-        if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared_large(index);
-        }
-        self.artwork_index_given_up();
+        self.drop_artwork_index_unless_same_library();
         // "Find duplicates" pressed while the results were unavailable.
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
@@ -2498,6 +2502,24 @@ impl App {
             );
         }
     }
+    fn drop_artwork_index(&mut self) {
+        self.artwork_built_from = None;
+        if let Some(index) = self.artwork.index.take() {
+            free_later::free_shared_large(index);
+        }
+        self.artwork_index_given_up();
+    }
+    /// The complete library is in. The index, built or under way, stays when
+    /// the library says the same about every game as when it was started:
+    /// reading the library again is then no reason to prepare artwork again.
+    fn drop_artwork_index_unless_same_library(&mut self) {
+        if self.artwork_built_from.is_some()
+            && self.artwork_built_from == Some(media_sources::inputs_of(&self.library))
+        {
+            return;
+        }
+        self.drop_artwork_index();
+    }
     fn refresh_artwork_index(&mut self) {
         self.start_artwork_index("Refreshing metadata and artwork");
     }
@@ -2508,6 +2530,7 @@ impl App {
         if self.artwork.index_loading || self.artwork.index_unavailable() {
             return;
         }
+        self.artwork_built_from = Some(media_sources::inputs_of(&self.library));
         self.artwork.reload(self.library.clone());
         let id = self
             .activity

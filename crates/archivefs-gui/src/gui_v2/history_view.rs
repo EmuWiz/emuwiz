@@ -2507,6 +2507,8 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            // Playlist repairs: one entry for each, with its own Undo.
+            super::playlist_repair_card::history_section(ui);
             if let Some(route) = super::history_emulator_versions::show(ui, self) {
                 go = Some(route);
             }
@@ -3043,7 +3045,8 @@ impl super::App {
             mame: &self.organisation.mame_reconstruction.history,
             evidence: &self.journal_evidence,
         };
-        let key = fingerprint(&sources, self.library.games.len());
+        let key = fingerprint(&sources, self.library.games.len())
+            .wrapping_add(archivefs_core::dat::rom_organisation::by_name_follow::changes());
         if self.history_view.built_for == Some(key)
             && self
                 .history_view

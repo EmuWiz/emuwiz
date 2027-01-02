@@ -56,6 +56,7 @@ fn verified(ecosystem: DatEcosystem, name: &str) -> Seen {
         disc_member_hashes: Vec::new(),
         audit_file: None,
         raw_disks_as_dim: false,
+        saved_without_read_at: None,
         also_listed_as: Vec::new(),
         person_choice: None,
     }))
@@ -325,4 +326,43 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         )),
         Some(PriorAttempt::Settled)
     );
+}
+
+/// Owner, 2027-01-01: "Distinguish unsupported formats from genuinely
+/// unchecked games." A file of a kind no catalogue of the system names (an
+/// Amiga hard-disk image beside lists of floppy images and packages) is set
+/// aside by each before anything is read. That is its answer, in words a
+/// page shows as "its format is not covered": not the general "could not
+/// give a definitive result", which sent it round again for ever. One list
+/// that did compare it decides as before.
+#[test]
+fn a_format_no_catalogue_of_the_system_names_is_said_to_be_that() {
+    use crate::dat::collection_counts::{REASON_FORMAT_NOT_COVERED, plain_unsettled_reason};
+    use crate::dat::library_verification::{MEMBERS_WITHOUT_RESULT, NOT_IN_CATALOGUE_FORMATS};
+    let aside = || {
+        (
+            Seen::of_reason(NOT_IN_CATALOGUE_FORMATS),
+            DatEcosystem::Tosec,
+        )
+    };
+    let none = settle_of(&[aside(), aside(), aside()]);
+    let Settled::Unsettled(why) = &none else {
+        panic!("{}", describe(&none));
+    };
+    assert_eq!(why, NO_LIST_NAMES_FORMAT);
+    assert!(reason_is_definitive(why), "not tried again day after day");
+    assert_eq!(plain_unsettled_reason(why), REASON_FORMAT_NOT_COVERED);
+    // A list that looked inside and found nothing to compare is another
+    // matter: the general answer stays.
+    let mixed = settle_of(&[
+        aside(),
+        (Seen::of_reason(MEMBERS_WITHOUT_RESULT), DatEcosystem::Tosec),
+    ]);
+    let Settled::Unsettled(why) = &mixed else {
+        panic!("{}", describe(&mixed));
+    };
+    assert_eq!(why, NO_CATALOGUE_DEFINITIVE);
+    // And a list that names it verifies it, whatever the others cover.
+    let named = settle_of(&[aside(), v(DatEcosystem::NoIntro, "Game (Europe)")]);
+    assert!(matches!(named, Settled::Match(_)), "{}", describe(&named));
 }

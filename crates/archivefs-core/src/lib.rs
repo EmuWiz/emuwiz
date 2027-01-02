@@ -919,6 +919,7 @@ pub mod moddb;
 /// Legal/open cheat-provider metadata and conservative local projections.
 pub mod open_retro_cheat_providers;
 /// Re-points RetroArch JSON playlists at games EmuWiz moved.
+pub mod playlist_repair;
 pub mod retroarch_playlist_relink;
 pub mod rom_folder_media;
 /// Bounded import of user-supplied local ROM-hack metadata.

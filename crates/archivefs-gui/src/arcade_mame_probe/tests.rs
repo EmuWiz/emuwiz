@@ -1092,3 +1092,33 @@ fn a_start_is_refused_when_a_zip_set_was_exchanged_since_the_answer() {
     let refusal = still_holds(&exe, &zip).unwrap_err();
     assert!(refusal.contains("changed"), "{refusal}");
 }
+
+/// The library's background pass looks at many games. It used to stop the
+/// check of the game that is open each time, so its card stayed on "Checking"
+/// for as long as the pass ran. Opening another game still stops it.
+#[test]
+fn a_background_look_at_another_game_leaves_the_open_games_check_running() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = set_dir(root.path());
+    let slow = root.path().join("slow");
+    write_script(&slow, "#!/bin/sh\nexec sleep 20\n");
+    assert!(matches!(
+        lookup_with(&slow, &dir, &[], &[]),
+        Some(Lookup::Checking)
+    ));
+    let id: Id = (slow.clone(), dir.clone(), Vec::new());
+    let flag = manager().state.lock().unwrap().inflight[&id].cancel.clone();
+    let other = root.path().join("arcade").join("other");
+
+    let worker = AtomicBool::new(false);
+    with_blocking(&worker, || {
+        cancel_foreground_except(Some(&other));
+        cancel_foreground_except(None);
+    });
+    assert!(!flag.load(Ordering::Relaxed), "the worker stopped it");
+    cancel_foreground_except(Some(&dir));
+    assert!(!flag.load(Ordering::Relaxed), "the open game is kept");
+
+    cancel_foreground_except(Some(&other));
+    assert!(flag.load(Ordering::Relaxed), "another game was opened");
+}

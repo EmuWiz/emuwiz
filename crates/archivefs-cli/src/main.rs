@@ -108,6 +108,7 @@ mod metadata;
 mod picture_preview;
 mod platform_artwork;
 mod play_history;
+mod playlist_preview;
 mod read_only_status;
 mod recovery;
 mod repair;
@@ -244,6 +245,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "database-check"
             | "database-recover-journal"
             | "rename-picture-preview"
+            | "playlist-repair-preview"
     )
 }
 
@@ -1462,6 +1464,15 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         "rename-picture-preview" => {
             print!("{}", picture_preview::run(args.collect())?);
+        }
+        "playlist-repair-preview" => {
+            print!("{}", playlist_preview::run(args.collect())?);
+        }
+        "playlist-repair-apply" => {
+            print!("{}", playlist_preview::apply(args.collect())?);
+        }
+        "playlist-repair-undo" => {
+            print!("{}", playlist_preview::undo(args.collect())?);
         }
         "rename-picture-repair" => {
             print!("{}", picture_preview::repair(args.collect())?);
@@ -8160,6 +8171,15 @@ mod tests {
                 "/j",
                 "--operation",
                 "x",
+            ],
+            &[
+                "playlist-repair-preview",
+                "--lists",
+                "/l",
+                "--library",
+                "/d",
+                "--journal",
+                "/j",
             ],
         ] {
             assert!(invocation(read_only), "{read_only:?}");
