@@ -404,8 +404,35 @@ fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
         v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(EU)"),
     ];
     assert!(matches!(settle_of(&three), Settled::Ambiguous(_)));
-    // A bad dump flag, another region, or a match by MD5 alone is not settled.
+    // `[a]` only says that TOSEC lists another file of the release too.
+    for other in [
+        "Rampage (1989)(Activision)(NTSC)[a]",
+        "Rampage (1989)(Activision)(NTSC)[a2]",
+    ] {
+        match settle_of(&[v(DatEcosystem::Tosec, other), plain.clone()]) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![1], "{other}"),
+            settled => panic!("{other}: {}", describe(&settled)),
+        }
+    }
+    // The marked name is never the one chosen, whichever list ranks first.
+    let marked = [
+        v(DatEcosystem::NoIntro, "Rampage (USA)[a]"),
+        with_algorithm(
+            v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(NTSC)"),
+            "SHA-1 after header removal",
+        ),
+    ];
+    match settle_of(&marked) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("expected the unmarked name, got {}", describe(&other)),
+    }
+    // A bad dump flag, another region, or a match by MD5 alone is not settled,
+    // nor is any other flag beside the `[a]`.
     for (other, algorithm) in [
+        ("Rampage (1989)(Activision)(NTSC)[a][b]", "SHA-1"),
+        ("Rampage (1989)(Activision)(NTSC)[a][h Crew]", "SHA-1"),
+        ("Rampage (1989)(Activision)(EU)[a]", "SHA-1"),
+        ("Rampage (1989)(Activision)(NTSC)[aftermarket]", "SHA-1"),
         ("Rampage (1989)(Activision)(NTSC)[b]", "SHA-1"),
         ("Rampage (1989)(Activision)(EU)", "SHA-1"),
         ("Rampage (1989)(Activision)(NTSC)", "MD5"),

@@ -3024,12 +3024,23 @@ pub(crate) fn no_catalogue_lists_kind(
 /// A list that sums a cartridge without its header (No-Intro) and one that
 /// sums it with the header (TOSEC) matched the same file too. But the header is
 /// then no part of what the first list vouches for, so names that differ in
-/// region, revision or a dump flag such as `[b]` stay a disagreement.
+/// region, revision or a dump flag such as `[b]` stay a disagreement. TOSEC's
+/// `[a]` does not: it only says that TOSEC lists another file of that release
+/// too, and the first list proves which contents these are. A name with that
+/// mark is then never the one chosen.
 fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let mut best: Vec<(usize, &str)> = Vec::new();
     let mut best_rank = u8::MAX;
     let mut all: Vec<&str> = Vec::new();
     let mut without_header = false;
+    let proven_without_header = seen.iter().any(|answer| {
+        matches!(answer, Seen::Verified(identity) if matches!(
+            &identity.verification_state,
+            DatVerificationState::VerifiedSingleMatch { algorithm }
+                if super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                    .contains(&algorithm.as_str())
+        ))
+    });
     for (index, answer) in seen.iter().enumerate() {
         match answer {
             Seen::Verified(identity) => {
@@ -3046,6 +3057,9 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                 }
                 without_header |= headerless;
                 all.push(name);
+                if proven_without_header && without_alternate_mark(name) != name {
+                    continue;
+                }
                 let rank = *ranks.get(index)?;
                 if rank < best_rank {
                     best.clear();
@@ -3059,6 +3073,7 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
             _ => {}
         }
     }
+    let all: Vec<String> = all.into_iter().map(without_alternate_mark).collect();
     if without_header
         // Each with each: a name that states no region agrees with two that
         // state different ones.
@@ -3073,6 +3088,25 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
     let plain = super::release_names::plain_name(&names)?;
     best.get(plain).map(|(index, _)| *index)
+}
+
+/// The name without TOSEC's mark for an alternate file, `[a]` or `[a2]`.
+fn without_alternate_mark(name: &str) -> String {
+    let mut rest = name;
+    let mut kept = String::with_capacity(name.len());
+    while let Some(start) = rest.find("[a") {
+        let after = &rest[start + 2..];
+        let number = after.bytes().take_while(u8::is_ascii_digit).count();
+        if after[number..].starts_with(']') {
+            kept.push_str(&rest[..start]);
+            rest = &after[number + 1..];
+        } else {
+            kept.push_str(&rest[..start + 2]);
+            rest = after;
+        }
+    }
+    kept.push_str(rest);
+    kept
 }
 
 /// A match by the full SHA-1 or SHA-256 of the contents. An X68000 disk read
