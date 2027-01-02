@@ -592,8 +592,9 @@ fn a_changed_catalogue_keeps_its_verified_games_until_their_new_check_is_saved()
     assert_eq!(verified_now(&f), 2);
 }
 
-/// A list EmuWiz updates by itself got new contents: what was verified, a whole
-/// set too, goes on counting; only what was not verified waits for a check.
+/// A list EmuWiz updates by itself got new contents: what was verified goes on
+/// counting; only what was not verified, and arcade sets, which nothing checks
+/// again by itself, are marked.
 #[test]
 fn a_list_that_was_updated_takes_no_verification_away() {
     let f = Fixture::legacy_library(3);
@@ -604,12 +605,20 @@ fn a_list_that_was_updated_takes_no_verification_away() {
         let connection = rusqlite::Connection::open(&f.db).unwrap();
         connection.execute_batch(text).unwrap();
     };
-    for (number, state) in ["complete", "incomplete"].iter().enumerate() {
+    for (number, (state, kind)) in [
+        ("complete", "no_intro"),
+        ("incomplete", "no_intro"),
+        ("complete", "m_a_m_e_arcade"),
+    ]
+    .iter()
+    .enumerate()
+    {
         sql(&format!(
             "INSERT INTO dat_set_audit_results (archive_id, archive_path, source_id, \
-               game_name, set_state_json, dependency_state_json, audited_at, stale, exhaustive) \
-             VALUES ({}, X'0{number}', 'synthetic', '{state}', '\"{state}\"', \
-               '\"satisfied\"', 'now', 0, 1);",
+               game_name, set_state_json, dependency_state_json, ecosystem, audited_at, \
+               stale, exhaustive) \
+             VALUES ({}, X'0{number}', 'synthetic', '{state} {kind}', '\"{state}\"', \
+               '\"satisfied\"', '\"{kind}\"', 'now', 0, 1);",
             number + 1
         ));
     }
@@ -635,7 +644,7 @@ fn a_list_that_was_updated_takes_no_verification_away() {
         );
         assert_eq!(
             marked("SELECT group_concat(game_name) FROM dat_set_audit_results WHERE stale"),
-            "incomplete"
+            "incomplete no_intro,complete m_a_m_e_arcade"
         );
     }
 }
@@ -5174,7 +5183,7 @@ mod first_matching {
         /// none".
         #[test]
         fn a_result_under_an_id_of_its_own_is_asked_again_and_ends_with_the_answer() {
-            use crate::dat::reaudit::carry_over_then_mark;
+            use crate::dat::reaudit::{carry_over_then_mark, relink_saved_results};
             for found in [true, false] {
                 let mut c = c64_checked_against_one_list();
                 let before = counts_of(&c);
@@ -5206,7 +5215,29 @@ mod first_matching {
                 let stopped = AtomicBool::new(true);
                 c.run(&c.plan().plan, &stopped, &|_| {});
                 assert_eq!(rows_of(&c, 1), rows, "no answer yet");
+                // Cut off between the new answer and the end of the old one,
+                // which was moved some time before.
+                let sql = |text: &str| {
+                    let connection = rusqlite::Connection::open(&c.f.db).unwrap();
+                    connection.execute_batch(text).unwrap();
+                };
+                sql(
+                    "UPDATE library_dat_identities SET updated_at = '2000-01-01T00:00:00Z' \
+                     WHERE dat_source_id LIKE 'kept-list:%'; \
+                     CREATE TRIGGER cut BEFORE DELETE ON library_dat_identities \
+                     WHEN OLD.dat_source_id LIKE 'kept-list:%' \
+                     BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+                );
                 c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                assert_eq!(rows_of(&c, 1).len(), 1 + usize::from(found));
+                assert_eq!(counts_of(&c).verified, before.verified, "counted once");
+                sql("DROP TRIGGER cut;");
+                if found {
+                    // The next start.
+                    relink_saved_results(&c.f.db, &lists, &Default::default()).unwrap();
+                } else {
+                    c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                }
                 let rows = rows_of(&c, 1);
                 assert!(
                     !rows.iter().any(|(id, _)| id.starts_with("kept-list:")),

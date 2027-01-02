@@ -6586,11 +6586,7 @@ impl DatSourcesPageState {
                 self.save_state = DatSaveState::Saved;
                 self.action_error = None;
                 if let Some(database_path) = self.database_path.clone()
-                    && let Ok(mut database) =
-                        archivefs_core::Database::open_or_create(database_path)
-                    && let Err(error) = database
-                        .mark_library_dat_identities_stale_for_source(id)
-                        .and_then(|_| database.mark_dat_set_results_stale_for_source(id))
+                    && let Err(error) = mark_dat_source_stale(&database_path, id)
                 {
                     self.action_error = Some(format!(
                         "The catalogue was saved, but the results found with it could not be marked for another check: {error}. Until they are checked again, such games may still be shown as verified."

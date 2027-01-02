@@ -1901,6 +1901,15 @@ pub fn relink_saved_results(
             log::warn!("results were not carried over by their entries: {error}");
         }
     }
+    let now = (installed.iter())
+        .map(|list| (list.source_id.as_str(), list.sha256.as_str()))
+        .collect();
+    match database.end_kept_results_matched_since(&now) {
+        Ok(0) => {}
+        Ok(ended) => log::info!("results of replaced lists ended, answered since: {ended}"),
+        // Nothing depends on it; the next start looks again.
+        Err(error) => log::warn!("results already answered were not ended: {error}"),
+    }
     Ok(report)
 }
 
