@@ -217,6 +217,58 @@ fn ask_once_for_game_folders(
     }
 }
 
+/// The folders of `by_folder` whose recommended system would also cover a game
+/// it does not fit. One answer reaches every game in the folder and below it,
+/// now and later, so a game there that has another system, or an open one that
+/// is no sign of this system, leaves the choice to the person.
+fn recommended_for_too_much(
+    by_folder: &BTreeMap<PathBuf, Vec<Entry>>,
+    games: &[FolderGame],
+    old: &HashSet<i64>,
+    rules: &[folders::Rule],
+) -> HashSet<PathBuf> {
+    let now = std::time::Instant::now();
+    let recommended: HashMap<&Path, &'static str> = by_folder
+        .iter()
+        .filter_map(|(folder, games)| {
+            let says = format_says(&kinds_of(games), false, now)?;
+            Some((folder.as_path(), says.system))
+        })
+        .collect();
+    // The games a recommendation was made from, and the folder asked about.
+    let asked: HashMap<&Path, &Path> = recommended
+        .keys()
+        .flat_map(|folder| by_folder[*folder].iter().map(|g| (g.0.as_path(), *folder)))
+        .collect();
+    let mut too_much = HashSet::new();
+    if recommended.is_empty() {
+        return too_much;
+    }
+    for game in games.iter().filter(|game| !old.contains(&game.archive_id)) {
+        for folder in game.path.ancestors().skip(1) {
+            let Some(system) = recommended.get(folder) else {
+                continue;
+            };
+            let fits = match &game.current {
+                Some((current, _)) if !is_open(game) => current == system,
+                _ => {
+                    asked.get(game.path.as_path()) == Some(&folder)
+                        || folders::nearest(rules, &game.path)
+                            .is_some_and(|rule| rule.platform == *system)
+                        || (game.direct
+                            && crate::platform::extension_of(&game.path)
+                                .and_then(|e| crate::disk_system_names::only_system_of(&e))
+                                == Some(*system))
+                }
+            };
+            if !fits {
+                too_much.insert(folder.to_path_buf());
+            }
+        }
+    }
+    too_much
+}
+
 /// The system to recommend for a folder: most of its files are in a format
 /// only that system uses, and it uses every other kind of file there. Games
 /// inside archives can be anything, so a folder with any is left to the
@@ -382,6 +434,7 @@ pub fn unsystemed_folders(
         ));
     }
     ask_once_for_game_folders(&mut by_folder, &games, &old, &rules);
+    let too_much = recommended_for_too_much(&by_folder, &games, &old, &rules);
     let mut listed: Vec<(PathBuf, Vec<Entry>)> = by_folder.into_iter().collect();
     listed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     let mut out = Vec::new();
@@ -438,11 +491,15 @@ pub fn unsystemed_folders(
                 )
             })
             .flatten();
-        let format_says = format_says(
-            &kinds,
-            reach == Some(Reach::Reachable) && disks_took < DISKS_TIME,
-            began + DISKS_TIME.saturating_sub(disks_took),
-        );
+        let format_says = (!too_much.contains(&folder))
+            .then(|| {
+                format_says(
+                    &kinds,
+                    reach == Some(Reach::Reachable) && disks_took < DISKS_TIME,
+                    began + DISKS_TIME.saturating_sub(disks_took),
+                )
+            })
+            .flatten();
         disks_took += began.elapsed();
         out.push(UnsystemedFolder {
             disks_say,
