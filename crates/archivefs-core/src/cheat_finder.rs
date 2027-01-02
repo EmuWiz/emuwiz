@@ -28,6 +28,7 @@ pub mod progress;
 pub mod published;
 pub mod retroarch_stdin;
 pub mod rpcs3_backend;
+pub mod rpcs3_session;
 pub mod rpcs3_work;
 pub mod running_guard;
 pub mod scratch_cleanup;

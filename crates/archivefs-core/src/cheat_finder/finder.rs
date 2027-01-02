@@ -400,6 +400,22 @@ pub fn apply_profile(
         basis => Attr::new(order, provenance(basis)),
     };
     let mut regions = Vec::new();
+    if !profile.window.is_empty() {
+        // Memory mapped while the game runs: each part found is labelled by
+        // the area that holds it, and keeps its own start and length.
+        for host in &found {
+            let area = profile
+                .areas
+                .iter()
+                .find(|a| host.start >= a.start && host.start + host.len <= a.start + a.len)
+                .ok_or_else(|| "part of the game's memory belongs to no known area".to_string())?;
+            let mut region = region_for(RegionId(regions.len() as u32), area, byte_order, host);
+            region.start = host.start;
+            region.len = host.len;
+            regions.push(region);
+        }
+        return Ok(regions);
+    }
     for area in profile.areas {
         let Some(host) = found
             .iter()
@@ -729,7 +745,8 @@ impl Search {
             blind,
             rounds: Vec::new(),
             undo: None,
-            round_bytes_limit: KEPT_ROUND_SNAPSHOT_BYTES,
+            // Four of the largest snapshots this profile may take.
+            round_bytes_limit: KEPT_ROUND_SNAPSHOT_BYTES.max(4 * profile.snapshot_bytes()),
             changeable: None,
         }
     }
@@ -833,7 +850,10 @@ impl Search {
             b,
             &self.identity,
             Some(&selection),
-            &SnapshotOptions::default(),
+            &SnapshotOptions {
+                max_total_bytes: self.profile.snapshot_bytes(),
+                ..SnapshotOptions::default()
+            },
             &NoProgress,
             &Cancellation::new(),
         )

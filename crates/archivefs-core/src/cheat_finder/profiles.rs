@@ -133,6 +133,15 @@ pub struct Profile {
     /// cartridge RAM, which only some games have). Anything outside the
     /// required and optional ranges refuses the session.
     pub optional_map: &'static [(u64, u64)],
+    /// For a machine whose memory is mapped only while its game runs
+    /// (the PlayStation 3 under RPCS3): when not empty, the map found is
+    /// accepted if every part of it lies wholly inside one of these
+    /// windows, instead of being compared with the required and optional
+    /// ranges. Each found part is labelled by the area that holds it.
+    pub window: &'static [(u64, u64)],
+    /// The most bytes one snapshot may hold; 0 means memscan's default
+    /// (64 MiB). The PlayStation 3's program and heap together are more.
+    pub snapshot_limit: u64,
     pub checks: &'static [ByteCheck],
     pub areas: &'static [Area],
     /// Byte order of multi-byte values, and how it is known.
@@ -270,6 +279,8 @@ const fn ram_profile(
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: range,
         optional_map: &[],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[],
         areas,
         byte_order: (order, Basis::Source),
@@ -346,13 +357,37 @@ const XBOX_AREAS: &[Area] = &[work_ram(0, 0x400_0000)];
 /// The profile of an xemu session ([`super::xemu_session`]). Like PCSX2's
 /// it has no core file: it is chosen only by starting an xemu session.
 pub const XEMU_PROFILE_ID: &str = "xbox-xemu";
-// CALIBURN 2026-12-21: the PlayStation 3 as RPCS3 shows it. The profile's row
-// is NOT in [`PROFILES`] yet: a real game's memory (measured: 6 MiB program
-// and 101 MiB heap, found while it runs) does not fit the whole-area map and
-// the 64 MiB snapshot limit the other rows use. The row comes with the
-// session launcher, once searching a whole PS3 game is settled.
-/// The id RPCS3 sessions write under (see [`super::rpcs3_work`]); no row in
-/// [`PROFILES`] yet. Like PCSX2's it has no core file.
+// CALIBURN 2026-12-22: the PlayStation 3 as RPCS3 shows it. Its memory is
+// mapped while the game runs (measured on a real game: a 6 MiB program and a
+// 101 MiB heap, found after boot), so the profile names the three places a
+// game's memory can be and accepts whatever of them exists; one snapshot may
+// be larger than the 64 MiB the other rows allow.
+const PS3_WINDOW: &[(u64, u64)] = &[
+    (0x0001_0000, 0x0FFF_0000),
+    (0x3000_0000, 0x2000_0000),
+    (0xD000_0000, 0x1000_0000),
+];
+const fn ps3_area(start: u64, len: u64, name: &'static str) -> Area {
+    Area {
+        start,
+        len,
+        name,
+        domain: MemoryDomain::SystemRam,
+        kind: MemoryKind::Ram,
+        bank: FIXED,
+        labels: Basis::Spike,
+    }
+}
+const PS3_AREAS: &[Area] = &[
+    ps3_area(0x0001_0000, 0x0FFF_0000, "program and its data"),
+    ps3_area(0x3000_0000, 0x2000_0000, "game heap"),
+    ps3_area(0xD000_0000, 0x1000_0000, "thread stacks (read only)"),
+];
+/// The most one PlayStation 3 snapshot may hold (a real game: about 107 MiB).
+const PS3_SNAPSHOT: u64 = 192 * 1024 * 1024;
+/// The id RPCS3 sessions write under (see [`super::rpcs3_work`]). Like
+/// PCSX2's it has no core file: it is chosen only by starting an RPCS3
+/// session.
 pub const RPCS3_PROFILE_ID: &str = "playstation-3-rpcs3";
 
 /// Every profile, in the owner's scope order.
@@ -368,6 +403,8 @@ pub const PROFILES: &[Profile] = &[
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[(0x0000, 0x1_0000)],
         optional_map: &[],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[SPECTRUM_48K_ROM],
         areas: &[
             Area {
@@ -424,6 +461,8 @@ pub const PROFILES: &[Profile] = &[
         required_map: &[(0x0000, 0x1_0000)],
         // The 128K ROM start was not measured; no check until it is.
         optional_map: &[],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[],
         areas: &[
             Area {
@@ -491,6 +530,8 @@ pub const PROFILES: &[Profile] = &[
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[(0x0000, 0xA000), (0xC000, 0x2000)],
         optional_map: &[GAME_BOY_CART_RAM],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[GAME_BOY_LOGO],
         areas: &[
             GAME_BOY_COMMON_AREAS[0],
@@ -532,6 +573,8 @@ pub const PROFILES: &[Profile] = &[
             (0xFF00, 0x100),
         ],
         optional_map: &[GAME_BOY_CART_RAM],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[GAME_BOY_LOGO],
         areas: &[
             GAME_BOY_COMMON_AREAS[0],
@@ -610,6 +653,8 @@ pub const PROFILES: &[Profile] = &[
         },
         required_map: &[(0x00_0000, 0x80_0000)],
         optional_map: &[],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[],
         areas: &[Area {
             start: 0x00_0000,
@@ -648,6 +693,8 @@ pub const PROFILES: &[Profile] = &[
         discovery: DiscoveryPlan::SIXTY_FOUR_K,
         required_map: &[],
         optional_map: &[],
+        window: &[],
+        snapshot_limit: 0,
         checks: &[],
         areas: &[],
         byte_order: (ByteOrder::Big, Basis::Source),
@@ -809,6 +856,24 @@ pub const PROFILES: &[Profile] = &[
             XBOX_RANGE,
             XBOX_AREAS,
             ByteOrder::Little,
+        )
+    },
+    Profile {
+        required_map: &[],
+        window: PS3_WINDOW,
+        snapshot_limit: PS3_SNAPSHOT,
+        notes: &[
+            "The game's own memory as RPCS3 shows it: the program and its data, the heap and the threads' stacks, whatever exists while the game runs.",
+            "RPCS3 does not report frames and cannot step one frame: a search compares the game between one stop and the next.",
+            "8-, 16- and 32-bit values in the program's data and in the heap can be changed, each checked against the running game and read back. A value changed this way holds only while the game runs.",
+        ],
+        ..ram_profile(
+            RPCS3_PROFILE_ID,
+            "PlayStation 3 (RPCS3)",
+            "",
+            &[],
+            PS3_AREAS,
+            ByteOrder::Big,
         )
     },
 ];
@@ -990,6 +1055,15 @@ impl Profile {
         }
     }
 
+    /// The most bytes one snapshot may hold in a session of this profile.
+    pub fn snapshot_bytes(&self) -> u64 {
+        if self.snapshot_limit == 0 {
+            archivefs_memscan::DEFAULT_SNAPSHOT_LIMIT
+        } else {
+            self.snapshot_limit
+        }
+    }
+
     /// Largest number of optional ranges (each subset is tried).
     pub const MAX_OPTIONAL: usize = 4;
 
@@ -1001,6 +1075,13 @@ impl Profile {
         let Some(found) = joined(found.iter().copied()) else {
             return false;
         };
+        if !self.window.is_empty() {
+            return found.iter().all(|(start, len)| {
+                self.window.iter().any(|(from, span)| {
+                    *start >= *from && start.checked_add(*len).is_some_and(|e| e <= from + span)
+                })
+            });
+        }
         let n = self.optional_map.len().min(Self::MAX_OPTIONAL);
         (0u32..1 << n).any(|subset| {
             let ranges = self.required_map.iter().copied().chain(
@@ -1015,6 +1096,15 @@ impl Profile {
     /// True when the areas do not overlap and together cover the required
     /// and optional ranges exactly.
     pub fn areas_cover_map(&self) -> bool {
+        if !self.window.is_empty() {
+            return match (
+                joined(self.areas.iter().map(|a| (a.start, a.len))),
+                joined(self.window.iter().copied()),
+            ) {
+                (Some(areas), Some(window)) => areas == window,
+                _ => false,
+            };
+        }
         let all = self.required_map.iter().chain(self.optional_map).copied();
         match (
             joined(self.areas.iter().map(|a| (a.start, a.len))),
@@ -1167,6 +1257,7 @@ mod tests {
                 ("atari-8bit-atari800", "partly usable"),
                 ("playstation-2-pcsx2", "partly usable"),
                 ("xbox-xemu", "partly usable"),
+                ("playstation-3-rpcs3", "partly usable"),
             ]
         );
     }
