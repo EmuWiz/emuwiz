@@ -1943,7 +1943,7 @@ fn the_list_is_made_on_a_worker_and_the_old_one_stays_until_then() {
             .entries
             .iter()
             .find(|e| e.transaction_id == id);
-        entry.map(|entry| entry.outcome.clone())
+        entry.map(|entry| entry.outcome)
     };
     assert_eq!(
         outcome(&app, "two"),
