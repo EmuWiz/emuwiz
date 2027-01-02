@@ -335,7 +335,8 @@ fn unpack(
         // A file that is no disc of this system is refused at its first bytes.
         if let Some(head_ok) = check {
             head.extend(&buffer[..read.min(HEAD_BYTES - head.len())]);
-            if head.len() == HEAD_BYTES || read == 0 {
+            let whole = read_total + read as u64 >= disc.size;
+            if head.len() == HEAD_BYTES || whole || read == 0 {
                 head_ok(&head)?;
                 check = None;
             }
