@@ -5,7 +5,9 @@
 
 use std::collections::BTreeMap;
 
-use archivefs_core::dat::collection_counts::{Buckets, CollectionCounts, WaitingFor};
+use archivefs_core::dat::collection_counts::{
+    Buckets, CollectionCounts, REASON_FORMAT_NOT_COVERED, WaitingFor,
+};
 use archivefs_core::dat::open_decisions::decisions_sentence;
 use eframe::egui;
 
@@ -48,6 +50,8 @@ pub(super) struct State {
     /// The last titles saved, and the count they were still open in.
     pub(super) titles_saved: Option<(u64, TitlesSaved)>,
     cards: Option<(Made, Vec<Card>)>,
+    /// For which library and count DAT Catalogues has the titles.
+    titles_told: Option<Made>,
     /// The first count of each system's identified games (before the full
     /// check has numbers), worked out off the drawing thread: it reads every
     /// game of the library, 148,000 in the largest one.
@@ -71,7 +75,7 @@ enum FirstCounts {
 
 /// One system's games whose file is present, each in one part.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Tally {
+pub(crate) struct Tally {
     pub games: usize,
     pub identified: usize,
     /// Recognised by ScummVM's own detector: identified, not catalogue-checked.
@@ -85,9 +89,20 @@ pub(super) struct Tally {
     /// since. Only these are ever told to be checked "again"; the rest of
     /// `not_checked` wait for their first check.
     pub check_again: usize,
+    /// Of `not_checked`: the file cannot be reached now
+    /// (`CheckState::StorageUnavailable`), so no check can start. A game on
+    /// network storage can be checked when asked: it awaits its first check.
+    pub out_of_reach: usize,
     /// No catalogue that could check them is installed.
     pub no_catalogue: usize,
     pub no_system: usize,
+    /// Of `not_confirmed` or `no_catalogue`: of a kind none of the system's
+    /// lists names, so checking again gives the same answer.
+    pub kind_not_listed: usize,
+    /// Of the games that are not identified: the title is known from the file
+    /// itself or a saved checksum, not verified by a read. Part of the
+    /// numbers above, from the Library's own count of them.
+    pub title_known: usize,
     /// From the count of the collection. Before that is made, only what the
     /// saved library says is known, so nothing is called final.
     pub counted: bool,
@@ -116,9 +131,21 @@ impl Tally {
             + waiting(WaitingFor::FileAccess)
             + waiting(WaitingFor::NetworkStorage);
         self.check_again += part.needs_checking_again;
+        self.kind_not_listed += part
+            .unsettled_reasons
+            .get(REASON_FORMAT_NOT_COVERED)
+            .copied()
+            .unwrap_or_default();
+        self.out_of_reach += waiting(WaitingFor::FileAccess);
         self.no_catalogue += waiting(WaitingFor::Catalogue);
         self.no_system += waiting(WaitingFor::SystemKnown);
         self.counted = true;
+    }
+
+    /// The games awaiting their first check: what is left of `not_checked`.
+    pub(crate) fn first_check(&self) -> usize {
+        self.not_checked
+            .saturating_sub(self.check_again + self.out_of_reach)
     }
 
     fn before_the_count(games: usize, summary: &CheckSummary) -> Self {
@@ -133,13 +160,20 @@ impl Tally {
 /// The systems of a count under the names the Library uses, without the games
 /// that have no system (they are a list of folders, not a system).
 fn tallies(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
+    let mut systems = every_tally(counts);
+    systems.remove(UNKNOWN_PLATFORM);
+    systems
+}
+
+/// The same with the games that have no system, under [`UNKNOWN_PLATFORM`].
+/// DAT Catalogues shows these very figures, so the two pages cannot disagree.
+pub(super) fn every_tally(counts: &CollectionCounts) -> BTreeMap<String, Tally> {
     let mut systems: BTreeMap<String, Tally> = BTreeMap::new();
     for (system, part) in &counts.by_system {
         let special = counts.special_lists_only(system);
         let tally = systems.entry(library_name(system)).or_default();
         tally.add(part, special);
     }
-    systems.remove(UNKNOWN_PLATFORM);
     systems.retain(|_, tally| tally.games > 0);
     systems
 }
@@ -151,6 +185,30 @@ struct Card {
     /// Games an emulator installed itself. With the tally's games they are the
     /// Library's number.
     installed: usize,
+}
+
+/// Whether the collection count has the game among those of a card that are
+/// not identified: not a verified one, not one ScummVM recognised, not one
+/// whose file has gone. Before the count, the Library's own word is all there is.
+fn still_open(counts: Option<&CollectionCounts>, id: i64) -> bool {
+    use archivefs_core::dat::game_check::CheckWhy;
+    counts.is_none_or(|counts| {
+        counts
+            .by_game
+            .get(&id)
+            .is_some_and(|check| check.why != CheckWhy::FileMoved)
+    })
+}
+
+fn know_titles(
+    cards: &mut [Card],
+    library: &super::library::Library,
+    counts: Option<&CollectionCounts>,
+) {
+    let known = library.titles_known(|id| still_open(counts, id));
+    for card in cards {
+        card.tally.title_known = known.get(card.platform.as_str()).copied().unwrap_or(0);
+    }
 }
 
 impl Card {
@@ -177,6 +235,20 @@ fn can_be_checked(platform: &str, tally: &Tally) -> bool {
 /// The plain-words result for one system, in a sentence a player can read
 /// without knowing what a catalogue is.
 pub(super) fn plain_result(tally: &Tally) -> String {
+    let result = result_of_checks(tally);
+    if !tally.counted || tally.title_known == 0 {
+        return result;
+    }
+    format!(
+        "{result} Of those not verified, {} known by title only.",
+        match tally.title_known {
+            1 => "1 is".to_owned(),
+            n => format!("{} are", super::job_card::count(n as u64)),
+        }
+    )
+}
+
+fn result_of_checks(tally: &Tally) -> String {
     let games = lists::games;
     if tally.games == 0 {
         return "No games here yet.".into();
@@ -198,9 +270,9 @@ pub(super) fn plain_result(tally: &Tally) -> String {
             tally.by_scummvm
         );
     }
-    if tally.not_checked == tally.games {
+    if tally.first_check() == tally.games {
         return format!(
-            "Not identified yet: {} waiting. Press Identify these games.",
+            "{} awaiting first check. Press Identify these games.",
             games(tally.games)
         );
     }
@@ -213,9 +285,11 @@ pub(super) fn plain_result(tally: &Tally) -> String {
     }
     for (n, words) in [
         (tally.choose, "need you to say which title is yours"),
-        (tally.not_checked, "not checked yet"),
-        (tally.no_catalogue, "waiting for a catalogue"),
-        (tally.not_listed, "in none of your catalogues"),
+        (tally.first_check(), "awaiting first check"),
+        (tally.check_again, "to be checked again"),
+        (tally.out_of_reach, "on storage that cannot be reached"),
+        (tally.no_catalogue, "without a suitable catalogue"),
+        (tally.not_listed, "checked, no catalogue match"),
         (tally.not_confirmed, "checked but not confirmed"),
     ] {
         if n > 0 {
@@ -252,6 +326,24 @@ impl App {
         )
     }
 
+    /// DAT Catalogues shows the same titles as the cards, by the same rule.
+    /// Only worked out again when the library or the count is another one.
+    pub(super) fn titles_for_dat_catalogues(&mut self) {
+        let made = self.identify_made();
+        if self.identify_games.titles_told == Some(made) {
+            return;
+        }
+        let Some(tallies) = &mut self.auto_identify.tallies else {
+            return;
+        };
+        let counts = self.auto_identify.counts.as_ref();
+        let known = self.library.titles_known(|id| still_open(counts, id));
+        for (system, tally) in std::sync::Arc::make_mut(tallies) {
+            tally.title_known = known.get(system.as_str()).copied().unwrap_or(0);
+        }
+        self.identify_games.titles_told = Some(made);
+    }
+
     fn identify_cards(&mut self, context: &egui::Context) -> Vec<Card> {
         let made = self.identify_made();
         if let Some((cached, cards)) = &self.identify_games.cards
@@ -270,7 +362,7 @@ impl App {
             *installed.entry(game.platform.as_str()).or_default() += 1;
         }
         let installed = |system: &str| installed.get(system).copied().unwrap_or(0);
-        let cards: Vec<Card> = match &self.auto_identify.counts {
+        let mut cards: Vec<Card> = match &self.auto_identify.counts {
             Some(counts) => tallies(counts)
                 .into_iter()
                 .map(|(platform, tally)| Card {
@@ -282,7 +374,7 @@ impl App {
             None => {
                 let first = first.unwrap_or_default();
                 let waiting = first.is_none();
-                let cards: Vec<Card> = self
+                let mut cards: Vec<Card> = self
                     .library
                     .totals()
                     .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
@@ -301,6 +393,7 @@ impl App {
                         ),
                     })
                     .collect();
+                know_titles(&mut cards, &self.library, None);
                 if waiting {
                     // Not kept: the numbers are still being worked out.
                     return cards;
@@ -308,6 +401,11 @@ impl App {
                 cards
             }
         };
+        know_titles(
+            &mut cards,
+            &self.library,
+            self.auto_identify.counts.as_ref(),
+        );
         self.identify_games.cards = Some((made, cards.clone()));
         cards
     }
@@ -494,13 +592,27 @@ impl App {
                     (tally.identified, "content-verified", Chip::Good),
                     (tally.by_scummvm, "identified by ScummVM", Chip::Good),
                     (tally.choose, "need you", Chip::Attention),
-                    (tally.not_checked, "not checked", Chip::Neutral),
-                    (tally.not_listed, "in no catalogue", Chip::Neutral),
+                    (tally.first_check(), "awaiting first check", Chip::Neutral),
+                    (tally.check_again, "to be checked again", Chip::Neutral),
+                    (tally.out_of_reach, "cannot be reached", Chip::Neutral),
+                    (
+                        tally.no_catalogue,
+                        "without a suitable catalogue",
+                        Chip::Neutral,
+                    ),
+                    (tally.not_listed, "no catalogue match", Chip::Neutral),
                     (tally.not_confirmed, "not confirmed", Chip::Neutral),
                 ] {
                     if n > 0 {
                         page_kit::status_chip(ui, &format!("{} {words}", count(n)), tone);
                     }
+                }
+                // Last, and "including": the chips before it add up to the
+                // games, and these are among them.
+                if tally.title_known > 0 {
+                    let words =
+                        format!("including {} known by title only", count(tally.title_known));
+                    page_kit::status_chip(ui, &words, Chip::Neutral);
                 }
                 let arcade_needs = arcade_state
                     .filter(|_| card.platform.eq_ignore_ascii_case("Arcade"))
@@ -516,8 +628,6 @@ impl App {
                     {
                         pressed = Some(Pressed::SetUpArcade(card.platform.clone()));
                     }
-                } else if card.tally.no_catalogue > 0 {
-                    page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
                 }
             });
             ui.add_space(6.0);
@@ -709,15 +819,13 @@ struct Advice {
 /// What else waits while a decision is asked for, as figures only: the button
 /// stays the decision's. Arcade sets are left out, as in [`advice`].
 fn also_waiting(cards: &[Card]) -> String {
-    let (mut first, mut again, mut no_list) = (0, 0, 0);
+    let (mut first, mut again, mut no_list, mut away) = (0, 0, 0, 0);
     for card in cards {
         if !card.platform.eq_ignore_ascii_case("Arcade") {
-            first += card
-                .tally
-                .not_checked
-                .saturating_sub(card.tally.check_again);
+            first += card.tally.first_check();
             again += card.tally.check_again;
             no_list += card.tally.no_catalogue;
+            away += card.tally.out_of_reach;
         }
     }
     let mut words = String::new();
@@ -742,7 +850,20 @@ fn also_waiting(cards: &[Card]) -> String {
             lists::games(no_list)
         ));
     }
+    words.push_str(&out_of_reach_words(away));
     words
+}
+
+/// Games no check can get to now. Empty when there are none.
+fn out_of_reach_words(games: usize) -> String {
+    if games == 0 {
+        return String::new();
+    }
+    format!(
+        " {} {} on storage that cannot be reached now. Reconnect it to check them.",
+        lists::games(games),
+        if games == 1 { "is" } else { "are" },
+    )
 }
 
 /// One next step: what only the person can decide, then unchecked games.
@@ -797,15 +918,12 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             );
         }
     };
-    let first_check = |card: &Card| {
-        card.tally
-            .not_checked
-            .saturating_sub(card.tally.check_again)
-    };
+    let first_check = |card: &Card| card.tally.first_check();
     let first: usize = cards.iter().map(first_check).sum();
     let again: usize = cards.iter().map(|card| card.tally.check_again).sum();
     let no_list: usize = cards.iter().map(|card| card.tally.no_catalogue).sum();
     let not_listed: usize = cards.iter().map(|card| card.tally.not_listed).sum();
+    let away: usize = cards.iter().map(|card| card.tally.out_of_reach).sum();
     let no_list_too = |words: &mut String| {
         if no_list > 0 {
             words.push_str(&format!(
@@ -832,6 +950,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             ));
         }
         no_list_too(&mut words);
+        words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
             words,
@@ -850,6 +969,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             if again == 1 { "needs" } else { "need" },
         );
         no_list_too(&mut words);
+        words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
             words,
@@ -867,6 +987,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
              their first check.",
             lists::games(no_list),
         );
+        words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
             words,
@@ -874,11 +995,12 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             opens: Some(Opens::Catalogues),
         });
     }
-    let mut words = if arcade_waits {
-        "Everything I check here is checked.".to_owned()
+    let mut words = if arcade_waits || away > 0 {
+        "Everything I can check here now is checked.".to_owned()
     } else {
         "Everything I can check is checked. Nothing needs you here.".to_owned()
     };
+    words.push_str(&out_of_reach_words(away));
     arcade_too(&mut words);
     if not_listed > 0 {
         words.push_str(&format!(

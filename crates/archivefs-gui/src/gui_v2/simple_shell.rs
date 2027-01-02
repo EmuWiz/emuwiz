@@ -1450,6 +1450,7 @@ fn show_focus_reveal_scroll_inner<R>(
             scroll = scroll.vertical_scroll_offset(target);
         }
     }
+    forget_movement_before_press(ui, id);
     let output = scroll.show(ui, |ui| {
         let layer = ui.layer_id();
         let first = widgets_in_layer(ui.ctx(), layer);
@@ -1466,6 +1467,23 @@ fn show_focus_reveal_scroll_inner<R>(
         ui.data_mut(|d| d.insert_temp(id.with("content_height"), output.content_size.y));
     }
     output.inner
+}
+
+/// A scroller counts all movement of a picture as dragging the page, also what
+/// came before the press in it. In a slow picture the page would jump away
+/// from under the button just pressed; so that movement is taken out again.
+fn forget_movement_before_press(ui: &egui::Ui, id: egui::Id) {
+    let moved = ui.input(|input| {
+        let pressed = input.pointer.any_pressed();
+        pressed.then(|| input.pointer.delta().y)
+    });
+    if let Some(moved) = moved.filter(|moved| *moved != 0.0)
+        && ui.ctx().is_being_dragged(id.with("area"))
+        && let Some(mut state) = egui::scroll_area::State::load(ui.ctx(), id)
+    {
+        state.offset.y += moved;
+        state.store(ui.ctx(), id);
+    }
 }
 
 /// Widgets registered so far in `layer` during this pass. egui only appends,

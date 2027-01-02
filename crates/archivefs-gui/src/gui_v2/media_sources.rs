@@ -1140,6 +1140,8 @@ impl MediaIndex {
         let mut beside_games =
             archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only()
                 .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
+        let mut beside_covers: HashMap<i64, Source> = HashMap::new();
+        let mut beside_screenshots: HashMap<i64, Vec<Source>> = HashMap::new();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
@@ -1575,16 +1577,21 @@ impl MediaIndex {
             let resolved = engine::resolve(input, engine_priority);
             if let Some(candidate) = resolved.artwork.get(&AssetKind::CoverFront) {
                 let detail = &candidate.provenance.detail;
-                if detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME)
-                    || detail.ends_with(BY_TITLE)
-                {
+                let beside =
+                    detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME);
+                if beside || detail.ends_with(BY_TITLE) {
                     index.by_name.insert(id);
                 }
                 if let Some((_, source)) = artwork_candidates
                     .iter()
                     .find(|(item, _)| item.kind == candidate.kind && item.path == candidate.path)
                 {
-                    index.covers.insert(id, source.clone());
+                    let covers = if beside {
+                        &mut beside_covers
+                    } else {
+                        &mut index.covers
+                    };
+                    covers.insert(id, source.clone());
                 }
             }
             // The neutral resolver chooses a representative per artwork kind.
@@ -1606,7 +1613,14 @@ impl MediaIndex {
                     .map(|(_, source)| source.clone())
                     .collect();
                 if !gallery.is_empty() {
-                    index.screenshots.insert(id, gallery);
+                    let beside = (winner.provenance.detail)
+                        .contains(archivefs_core::metadata_engine::beside_games::BY_NAME);
+                    let screenshots = if beside {
+                        &mut beside_screenshots
+                    } else {
+                        &mut index.screenshots
+                    };
+                    screenshots.insert(id, gallery);
                 }
             }
             if let Some(description) = resolved.fields.get(&MetadataField::Description) {
@@ -1650,8 +1664,12 @@ impl MediaIndex {
         let stands_for = super::duplicate_undo::shown_with_the_copy_that_stayed(
             archivefs_core::default_database_path().ok().as_deref(),
         );
-        lend_to_the_copy_that_stayed(&stands_for, &mut index.covers);
-        lend_to_the_copy_that_stayed(&stands_for, &mut index.screenshots);
+        // Pictures found by name in a folder beside the game come last, so what
+        // was shown until then stays, and is the same at every start.
+        for id in lend_then_fill(&stands_for, &mut index.covers, beside_covers) {
+            index.by_name.remove(&id);
+        }
+        lend_then_fill(&stands_for, &mut index.screenshots, beside_screenshots);
         lend_to_the_copy_that_stayed(&stands_for, &mut index.descriptions);
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
@@ -2886,6 +2904,25 @@ fn lend_to_the_copy_that_stayed<T: Clone>(
     }
 }
 
+/// Lends as [`lend_to_the_copy_that_stayed`] does, then gives what was found
+/// beside a game to those that still have nothing. Returns the others.
+fn lend_then_fill<T: Clone>(
+    stands_for: &HashMap<i64, i64>,
+    known: &mut HashMap<i64, T>,
+    beside: HashMap<i64, T>,
+) -> Vec<i64> {
+    lend_to_the_copy_that_stayed(stands_for, known);
+    let mut not_needed = Vec::new();
+    for (id, value) in beside {
+        if let std::collections::hash_map::Entry::Vacant(slot) = known.entry(id) {
+            slot.insert(value);
+        } else {
+            not_needed.push(id);
+        }
+    }
+    not_needed
+}
+
 #[cfg(test)]
 mod same_file_cover_tests {
     use super::*;
@@ -2902,6 +2939,17 @@ mod same_file_cover_tests {
         let mut covers = HashMap::from([(2, "two")]);
         lend_to_the_copy_that_stayed(&HashMap::new(), &mut covers);
         assert_eq!(covers.get(&1), None);
+    }
+
+    #[test]
+    fn a_quarantined_copys_picture_goes_before_one_beside_the_copy_that_stayed() {
+        // 2 is in quarantine for 1. Both 1 and 3 have a picture beside them.
+        let stands_for = HashMap::from([(2, 1)]);
+        let mut covers = HashMap::from([(2, "shown until now")]);
+        let beside = HashMap::from([(1, "beside one"), (3, "beside three")]);
+        assert_eq!(lend_then_fill(&stands_for, &mut covers, beside), [1]);
+        assert_eq!(covers.get(&1), Some(&"shown until now"));
+        assert_eq!(covers.get(&3), Some(&"beside three"));
     }
 
     fn key(sha: &str, size: u64) -> Option<(String, u64)> {

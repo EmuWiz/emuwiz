@@ -181,6 +181,12 @@ fn a_failed_read_is_never_the_answer_no_title() {
 fn an_lha_install_gives_the_title_in_its_slave() {
     use crate::amiga_whdload_archive::tests::{provider, stored_lha};
     if provider().is_none() {
+        // GitLab's test job installs it: there, not running is a failure.
+        assert!(
+            std::env::var_os("GITLAB_CI").is_none(),
+            "no 7-Zip reads .lha here"
+        );
+        eprintln!("NOT RUN: no 7-Zip reads .lha here");
         return;
     }
     let named = |name: &str| named_whdload_slave(name, "1987 Somebody", "Version 1.1");

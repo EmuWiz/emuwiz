@@ -229,3 +229,69 @@ fn a_folder_renamed_between_scans_is_explained_and_nothing_is_changed() {
     );
     assert_eq!(snapshot(&world.root.join("data")), data_before);
 }
+
+/// Owner: the measuring command and the window use the same library. A record
+/// of a folder removed from the settings is no game of the list, and a game
+/// without a known system can be asked for.
+#[test]
+fn the_rename_count_covers_the_games_the_page_lists() {
+    let world = world();
+    let old = world.root.join("old");
+    fs::create_dir_all(&old).unwrap();
+    let database = world.root.join("data/library.sqlite3");
+    let mut db = archivefs_core::Database::open_or_create(&database).unwrap();
+    db.register_source_folders(&[world.games.clone(), old.clone()])
+        .unwrap();
+    let folders = db.list_source_folders().unwrap();
+    for (folder, name, system) in [
+        (&world.games, "Here (World).nes", Some("nes")),
+        (&old, "Moved Away (World).nes", Some("nes")),
+        (&world.games, "No System.bin", None),
+    ] {
+        let path = folder.join(name);
+        fs::write(&path, name).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let archive = archivefs_core::Archive {
+            path: path.clone(),
+            kind: archivefs_core::ArchiveKind::DirectGameImage,
+            identity: archivefs_core::ArchiveIdentity::from_path(&path, folder, Some(&metadata)),
+            health: archivefs_core::ArchiveHealth::Pending,
+        };
+        let source = folders.iter().find(|one| one.path == *folder).unwrap();
+        let id = db
+            .upsert_archive(source.id, folder, &archive)
+            .unwrap()
+            .archive_id;
+        if let Some(system) = system {
+            db.set_manual_platform(id, system).unwrap();
+        }
+    }
+    db.register_source_folders(std::slice::from_ref(&world.games))
+        .unwrap();
+    drop(db);
+    fs::remove_file(old.join("Moved Away (World).nes")).unwrap();
+
+    let database = database.display().to_string();
+    let mut args = vec!["collection", "breakdown", "--database", &database];
+    args.extend(["--rename", "NES", "--rename", "Unknown system"]);
+    for every_storage in [false, true] {
+        if every_storage {
+            args.push("--every-storage");
+        }
+        let out = run(&world, &args);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let games: Vec<_> = text(&out.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["kind"] == "rename")
+            .map(|line| (line["system"].clone(), line["games"].clone()))
+            .collect();
+        assert_eq!(
+            games,
+            [
+                ("NES".into(), 1.into()),
+                ("Unknown system".into(), 1.into())
+            ]
+        );
+    }
+}

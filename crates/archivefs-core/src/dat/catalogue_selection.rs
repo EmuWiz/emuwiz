@@ -1791,7 +1791,7 @@ pub(crate) fn platform_matches(a: &str, b: &str) -> bool {
     }
 }
 
-fn canonical_platform_id(name: &str) -> Option<&'static str> {
+pub(super) fn canonical_platform_id(name: &str) -> Option<&'static str> {
     crate::canonical_platform_for_alias(name).or_else(|| {
         crate::platform::PLATFORMS
             .iter()

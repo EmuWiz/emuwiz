@@ -519,18 +519,24 @@ fn running_command_lines() -> Vec<Vec<String>> {
         .collect()
 }
 
+/// Where `ratarmount` stands in a command line that runs it: the program
+/// itself, its script, or a module of a Python with switches of its own
+/// (`python -I -m ratarmount`). What follows it are its own arguments.
+fn program_at(args: &[String]) -> Option<usize> {
+    let at = args
+        .iter()
+        .position(|arg| arg.rsplit('/').next() == Some("ratarmount"))?;
+    let only_switches = || args[1..at].iter().all(|arg| arg.starts_with('-'));
+    (at < 3 || only_switches()).then_some(at)
+}
+
 /// The archives `point` serves, from the command line of the program that
 /// mounted it: `ratarmount [options] <archive>... <mount point>`. Only
 /// absolute-path arguments before the mount point count, and an option's
 /// value (`-o allow_other`) is skipped. Empty when no such program is seen.
 fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
     for args in processes {
-        let (Some(last), Some(at)) = (
-            args.last(),
-            args.iter()
-                .take(3)
-                .position(|a| a.rsplit('/').next() == Some("ratarmount")),
-        ) else {
+        let (Some(last), Some(at)) = (args.last(), program_at(args)) else {
             continue;
         };
         if Path::new(last) != point {
@@ -647,6 +653,33 @@ mod tests {
     /// The shape of a real collection: a folder of archives shown by one
     /// mount, and that view shown again, with a folder of loose files, by
     /// another.
+    /// However its Python is started, the archives behind a mount are known;
+    /// a command that only has the name among its arguments is none.
+    #[test]
+    fn a_mount_is_known_however_ratarmount_was_started() {
+        let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let point = Path::new("/games/psx/mounted");
+        for program in [
+            "ratarmount",
+            "/usr/local/bin/ratarmount",
+            "/usr/bin/python3 /usr/local/bin/ratarmount",
+            "/opt/py/bin/python -I -m ratarmount",
+            "/opt/py/bin/python -I -E -s -m ratarmount",
+        ] {
+            let line = format!(
+                "{program} -o allow_other /games/a.zip /games/b.zip {}",
+                point.display()
+            );
+            assert_eq!(
+                archives_served(point, &[words(&line)]),
+                ["/games/a.zip", "/games/b.zip"].map(PathBuf::from),
+                "{program}"
+            );
+        }
+        let other = words("/bin/cp -v /games/a.zip /opt/x /opt/ratarmount /games/psx/mounted");
+        assert!(archives_served(point, &[other]).is_empty());
+    }
+
     #[test]
     fn a_file_in_a_mount_of_a_mount_is_found_in_its_archive() {
         let dir = tempfile::tempdir().unwrap();

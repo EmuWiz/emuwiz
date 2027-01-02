@@ -35,6 +35,8 @@ pub(super) fn primary(ui: &mut egui::Ui, text: &str) -> bool {
 
 /// Below this much body height (points) contextual guidance scrolls with the page.
 const COMPACT_BODY_HEIGHT: f32 = 260.0;
+/// On Game Details: to the lists its system is checked against.
+pub(super) const LISTS_FOR_A_GAME: &str = "Catalogues used";
 /// Below this window height Game Details keeps Play in the first screen: no
 /// page heading, a small cover, and contextual guidance after the page.
 pub(super) const SHORT_GAME_WINDOW: f32 = 760.0;
@@ -3891,6 +3893,19 @@ impl App {
                 if ui.button(label).clicked() {
                     self.go(Route::ReviewIdentity(id));
                 }
+                if archivefs_core::canonical_platform_for_alias(&game.platform).is_some()
+                    && ui
+                        .button(LISTS_FOR_A_GAME)
+                        .on_hover_text(
+                            "Which of your catalogues this game is checked against, and why others are not used",
+                        )
+                        .clicked()
+                {
+                    self.open_catalogue_for_system(
+                        &game.platform,
+                        (Route::Game(id), "Back to the game"),
+                    );
+                }
             });
             // What a verified answer rests on. An unverified one is explained
             // by the likely-match card and the Verification card below.
@@ -5210,6 +5225,7 @@ impl App {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
         self.auto_identify.library_numbers = self.verified_now();
+        self.titles_for_dat_catalogues();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),

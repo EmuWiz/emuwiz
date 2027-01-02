@@ -32,6 +32,8 @@ pub(crate) struct CoverageRow {
     /// The system's main list, when another list of it is there but not
     /// that one (a disc system's Redump list, say).
     pub(crate) needed: Option<NeededCatalogue>,
+    /// Which installed lists its games are checked against, and which not.
+    pub(crate) lists: archivefs_core::dat::consulted_lists::SystemLists,
 }
 
 #[derive(Default)]
@@ -69,6 +71,9 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
         .library_platform_counts()
         .ok()?;
     let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
+    let lists = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
+        .map(|own| archivefs_core::dat::consulted_lists::consulted_lists(own.inputs()))
+        .unwrap_or_default();
     let failed: BTreeSet<String> = counts
         .keys()
         .filter(|platform| {
@@ -85,6 +90,7 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
             games,
             support: platform_catalogue_support(&platform, &inventory, &failed),
             needed: needed_catalogue(&platform, &inventory),
+            lists: lists.of(&platform),
         })
         .collect();
     rows.sort_by(|a, b| {
