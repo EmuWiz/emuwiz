@@ -28239,7 +28239,9 @@ echo "$out"
                 // FBNeo name arcade machines and are left unassigned, so the
                 // guard's arcade rule is what these tests exercise.
                 configured_platform: match id {
-                    "no-intro-gba" => Some("Game Boy Advance".into()),
+                    "no-intro-gba" | "no-intro-gba-again" | "tosec-gba" => {
+                        Some("Game Boy Advance".into())
+                    }
                     "no-intro-snk" => Some("NeoGeo".into()),
                     id if id == "fbneo" || id == "mame" || id.starts_with("mame:") => None,
                     _ => Some("NES".into()),
@@ -30147,7 +30149,7 @@ echo "$out"
                 persist_verified(&mut database, a, "no-intro-gba", "Game A");
                 persist_verified(&mut database, a, "no-intro-gba-again", "Game A");
                 persist_verified(&mut database, b, "no-intro-gba", "Game B");
-                database
+                let tosec = database
                     .persist_library_dat_identity(
                         a,
                         &verified(
@@ -30159,6 +30161,9 @@ echo "$out"
                         ),
                     )
                     .unwrap();
+                // A list set up for another system is refused, not saved.
+                assert_eq!(tosec, LibraryDatIdentityPersistOutcome::Inserted);
+                assert!(summary_for(&database, a, "no-intro-gba-again").is_verified());
 
                 let counts = database.verified_files_by_ecosystem().unwrap();
                 let mut gba = counts["Game Boy Advance"].clone();
