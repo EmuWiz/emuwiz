@@ -181,7 +181,6 @@ pub(super) fn region_and_revision(candidate: &CandidateName) -> (String, String)
         md5: None,
         crc: None,
         member: None,
-        member: None,
     };
     let (region, revision) = shared.region_and_revision();
     (
