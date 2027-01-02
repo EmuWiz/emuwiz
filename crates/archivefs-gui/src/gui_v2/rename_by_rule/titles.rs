@@ -1474,8 +1474,8 @@ mod own_title_tests {
         assert!(state.titles.set_by_itself.contains(&path));
         assert_eq!(set_by_itself_words(0), None);
         assert_eq!(
-            set_by_itself_words(28_897).as_deref(),
-            Some("28,897 titles were set by EmuWiz itself. Undo is in History.")
+            set_by_itself_words(12_345).as_deref(),
+            Some("12,345 titles were set by EmuWiz itself. Undo is in History.")
         );
     }
 

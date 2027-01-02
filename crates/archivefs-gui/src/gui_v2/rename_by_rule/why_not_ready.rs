@@ -455,8 +455,8 @@ mod tests {
             Some("Still on \u{201c}Pitfall.a26\u{201d} (7 s)")
         );
         assert_eq!(super::super::arcade_sets_words(0, 0, 0, None), None);
-        let words = super::super::arcade_sets_words(28_904, 0, 0, None).expect("words");
-        assert!(words.starts_with("These 28904 arcade sets keep their file names"));
+        let words = super::super::arcade_sets_words(12_345, 0, 0, None).expect("words");
+        assert!(words.starts_with("These 12345 arcade sets keep their file names"));
         assert!(words.ends_with("nothing needs renaming on disk."));
         assert!(
             super::super::arcade_sets_words(2, 1, 0, None)

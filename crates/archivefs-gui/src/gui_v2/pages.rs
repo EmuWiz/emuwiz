@@ -3719,6 +3719,7 @@ impl App {
         {
             self.hasheous_check.reveal(id);
         }
+        super::launch_readiness_summary::folder_games::show(self, ui, game);
         super::launch_readiness_summary::text_damage::show(self, ui, game);
     }
 
@@ -4494,6 +4495,7 @@ impl App {
         self.nkit_guidance(ui, &game, true);
         super::kept_copies::launch_offer(self, ui, &game);
         super::computer_play::show(self, ui, &game);
+        super::launch_readiness_summary::folder_games::show(self, ui, &game);
         super::launch_readiness_summary::text_damage::show(self, ui, &game);
         if game.checks_pending {
             // The same answer as the Library card and the readiness card.

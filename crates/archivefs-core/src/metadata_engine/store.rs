@@ -555,11 +555,333 @@ pub struct MetadataStore {
     root: PathBuf,
 }
 
+/// Where the records of renamed games are, beside the records themselves.
+const RENAMED: &str = "renamed-games.json";
+/// The same, written first.
+const RENAMED_TOO: &str = "renamed-games-copy.json";
+const MAX_RENAMED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// What is known of one place since a game was renamed from or to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Place {
+    /// How many games with something stored under this place have left it. A
+    /// later game here gets a key of its own ([`GameKey::after`]), never the
+    /// records of one before it.
+    #[serde(default)]
+    left: u32,
+    /// The records the game standing here brought along, the first counts.
+    #[serde(default)]
+    records: Vec<GameKey>,
+    /// The renames and Undos that made this so ([`Places::done`]): doing one
+    /// of them again, as a catch-up may, changes nothing.
+    #[serde(default)]
+    by: BTreeSet<usize>,
+}
+
+/// What is known of renamed games.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Places {
+    /// By the key of the place's path.
+    games: BTreeMap<GameKey, Place>,
+    /// The renames and Undos done together, each group written once: a bulk
+    /// rename has thousands of games and many History ids.
+    #[serde(default)]
+    done: Vec<BTreeSet<String>>,
+}
+
+impl Places {
+    fn get(&self, key: &GameKey) -> Option<&Place> {
+        self.games.get(key)
+    }
+
+    fn contains_key(&self, key: &GameKey) -> bool {
+        self.games.contains_key(key)
+    }
+}
+
+/// A file's time and length.
+type Mark = Option<(std::time::SystemTime, u64)>;
+
+/// What was read, by file, and how the file looked then.
+static PLACES_READ: std::sync::Mutex<BTreeMap<PathBuf, (Mark, std::sync::Arc<Places>)>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Some renames done as one, with the History ids they are known by.
+pub type RenameStep<'a> = (&'a [&'a str], &'a BTreeMap<PathBuf, PathBuf>);
+
 impl MetadataStore {
     pub fn new(engine_root: &Path) -> Self {
         Self {
             root: engine_root.join(GAMES_DIRECTORY_NAME),
         }
+    }
+
+    /// What is known of renamed games; read again only when the file changed.
+    /// Kept twice: with one of them damaged or gone the other counts, so that
+    /// no picture is hidden or shown for the wrong game.
+    fn places(&self) -> Result<std::sync::Arc<Places>, String> {
+        let first = self.places_in(RENAMED);
+        if let Ok(Some(places)) = &first {
+            return Ok(places.clone());
+        }
+        match (first, self.places_in(RENAMED_TOO)) {
+            (_, Ok(Some(places))) => Ok(places),
+            (Ok(_), Ok(_)) => Ok(Default::default()),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    fn places_in(&self, name: &str) -> Result<Option<std::sync::Arc<Places>>, String> {
+        let file = self.root.join(name);
+        let mark = std::fs::metadata(&file)
+            .ok()
+            .and_then(|data| Some((data.modified().ok()?, data.len())));
+        if mark.is_none() && !file.exists() {
+            return Ok(None);
+        }
+        let mut read = PLACES_READ.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, places)) = read.get(&file)
+            && *at == mark
+        {
+            return Ok(Some(places.clone()));
+        }
+        let Some(places) = super::read_json::<Places>(&file, MAX_RENAMED_BYTES)? else {
+            return Ok(None);
+        };
+        let places = std::sync::Arc::new(places);
+        read.insert(file, (mark, places.clone()));
+        Ok(Some(places))
+    }
+
+    /// [`Self::places`] for a look: what cannot be read is as if no game had
+    /// been renamed.
+    fn places_or_none(&self) -> std::sync::Arc<Places> {
+        self.places().unwrap_or_else(|error| {
+            log::warn!("where the pictures of renamed games are: {error}");
+            Default::default()
+        })
+    }
+
+    /// The key for what is stored for the game at `path` by its place.
+    fn own_key(places: &Places, path: &Path) -> GameKey {
+        let base = GameKey::from_path(path);
+        let left = places.get(&base).map_or(0, |place| place.left);
+        base.after(left)
+    }
+
+    /// The keys the records of the game at `path` may be under, the one that
+    /// counts first: the place's own, then those it brought along.
+    fn keys_at(places: &Places, path: &Path) -> Vec<GameKey> {
+        let brought = places
+            .get(&GameKey::from_path(path))
+            .map(|place| place.records.clone())
+            .unwrap_or_default();
+        std::iter::once(Self::own_key(places, path))
+            .chain(brought)
+            .collect()
+    }
+
+    /// The key to store something under for the game at `path`, where `key`
+    /// was made from that path: the one its records are under when it was
+    /// renamed, and never one of a game that stood there before. Any other
+    /// key is returned as it is.
+    pub fn key_since_renames(&self, key: GameKey, path: &Path) -> GameKey {
+        if key != GameKey::from_path(path) {
+            return key;
+        }
+        let places = self.places_or_none();
+        if !places.contains_key(&key) {
+            return key;
+        }
+        Self::keys_at(&places, path)
+            .into_iter()
+            .find(|key| self.record_path(key).is_file())
+            .unwrap_or_else(|| Self::own_key(&places, path))
+    }
+
+    /// Notes where renamed games stand now, so that what is stored for them
+    /// by their place, a downloaded picture or one chosen by hand, is still
+    /// found, and by no other game. Called after the files have moved, for a
+    /// rename and (`undo`) for putting it back. One write for all `steps`,
+    /// which are given oldest first, and none when nothing stored is
+    /// concerned. No record or picture is changed.
+    ///
+    /// `when` says at what time the game left a place, if that is known: what
+    /// was chosen by hand there at that time or later stays there, as it was
+    /// chosen for the game that came.
+    pub fn note_renames(
+        &self,
+        steps: &[RenameStep<'_>],
+        undo: bool,
+        when: &dyn Fn(&Path) -> Option<u64>,
+    ) -> Result<(), String> {
+        let stored = self.names_of_files();
+        if stored.is_empty() || steps.iter().all(|(_, moves)| moves.is_empty()) {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let before = self.places()?;
+        let word = |id: &str| format!("{} {id}", if undo { "undo" } else { "rename" });
+        // What was noted already is left out, then the rest is taken as one:
+        // where each game was before all of it and where it is after.
+        let moves = crate::dat::rom_organisation::playlist_follow::compose_moves(steps.iter().map(
+            |(ids, moves)| {
+                moves
+                    .iter()
+                    .filter(|(from, to)| {
+                        ![from, to].iter().any(|path| {
+                            before.get(&GameKey::from_path(path)).is_some_and(|place| {
+                                ids.iter().any(|id| {
+                                    let id = word(id);
+                                    (place.by.iter().filter_map(|group| before.done.get(*group)))
+                                        .any(|group| group.contains(&id))
+                                })
+                            })
+                        })
+                    })
+                    .map(|(from, to)| (from.clone(), to.clone()))
+                    .collect()
+            },
+        ));
+        let moves: Vec<(&PathBuf, &PathBuf)> =
+            moves.iter().filter(|(from, to)| from != to).collect();
+        let arriving: BTreeSet<&PathBuf> = moves.iter().map(|(_, to)| *to).collect();
+        let leaving: BTreeSet<&PathBuf> = moves.iter().map(|(from, _)| *from).collect();
+        let there =
+            |key: &GameKey| stored.contains(key.as_str()) && self.record_path(key).is_file();
+        let mut after = (*before).clone();
+        let mut brought = Vec::new();
+        let mut staying: BTreeMap<GameKey, Vec<GameKey>> = BTreeMap::new();
+        for (from, to) in &moves {
+            let (old, new) = (GameKey::from_path(from), GameKey::from_path(to));
+            // Names traded before such notes were kept, put back: what is
+            // stored under each place is its game's own again by itself.
+            if undo && arriving.contains(from) && !before.contains_key(&old) {
+                continue;
+            }
+            let own = Self::own_key(&before, from);
+            let mut records: Vec<GameKey> = Self::keys_at(&before, from);
+            records.retain(there);
+            if records.is_empty() && stored.contains(own.as_str()) {
+                records.extend(self.noted_key(&own));
+            }
+            let (stay, records): (Vec<GameKey>, Vec<GameKey>) = records
+                .into_iter()
+                .partition(|key| key.is_by_path() && self.chosen_since(key, from, when));
+            let leaves_something = stored.contains(own.as_str()) && !stay.contains(&own);
+            if leaves_something || before.contains_key(&old) {
+                let place = after.games.entry(old).or_default();
+                place.left += u32::from(leaves_something);
+                place.records = stay.iter().filter(|key| **key != own).cloned().collect();
+            }
+            if !stay.is_empty() {
+                staying.insert(GameKey::from_path(from), stay);
+            }
+            // Names that were traded are always noted: a picture stored later
+            // is then known to be of the game that stands there now.
+            let traded = arriving.contains(from) || leaving.contains(to);
+            brought.push((from, new, records, traded));
+        }
+        for (from, new, records, traded) in brought {
+            // Something stored here that did not leave just now is another
+            // game's. Not where nothing was noted yet and it may be this
+            // game's: after an Undo, when the game brings nothing, or when it
+            // was chosen by hand since the rename (or that is not known).
+            let left = after.get(&new).map_or(0, |place| place.left);
+            let here = new.after(left);
+            let may_be_its_own = stored.contains(here.as_str())
+                && !traded
+                && !after.contains_key(&new)
+                && (undo
+                    || records.is_empty()
+                    || match when(from) {
+                        Some(_) => self.chosen_since(&here, from, when),
+                        None => self.has_choices(&here),
+                    });
+            let stay = staying.remove(&new).unwrap_or_default();
+            let taken = stored.contains(here.as_str()) && !may_be_its_own && !stay.contains(&here);
+            if !records.is_empty() || taken || traded || after.contains_key(&new) {
+                let place = after.games.entry(new).or_default();
+                place.left += u32::from(taken);
+                place.records = stay
+                    .into_iter()
+                    .filter(|key| *key != here)
+                    .chain(records)
+                    .collect();
+            }
+        }
+        if after == *before {
+            return Ok(());
+        }
+        let group: BTreeSet<String> = steps
+            .iter()
+            .flat_map(|(ids, _)| ids.iter().map(|id| word(id)))
+            .collect();
+        let known = after.done.iter().position(|one| *one == group);
+        let group = known.unwrap_or_else(|| {
+            after.done.push(group);
+            after.done.len() - 1
+        });
+        for (from, to) in &moves {
+            for path in [from, to] {
+                if let Some(place) = after.games.get_mut(&GameKey::from_path(path)) {
+                    place.by.insert(group);
+                }
+            }
+        }
+        // Never more than can be read again: what is there stays then.
+        let size = serde_json::to_vec_pretty(&after).map_err(|error| error.to_string())?;
+        if size.len() as u64 > MAX_RENAMED_BYTES {
+            return Err("too many renamed games to note".to_string());
+        }
+        for name in [RENAMED_TOO, RENAMED] {
+            let file = self.root.join(name);
+            super::write_json(&file, &after)?;
+            // Two writes in one moment can look the same.
+            let mut read = PLACES_READ.lock().unwrap_or_else(|e| e.into_inner());
+            read.remove(&file);
+        }
+        Ok(())
+    }
+
+    /// Whether something in this record was chosen by hand when the game had
+    /// left `from` already.
+    fn chosen_since(
+        &self,
+        key: &GameKey,
+        from: &Path,
+        when: &dyn Fn(&Path) -> Option<u64>,
+    ) -> bool {
+        self.load(key).is_ok_and(|record| {
+            let pictures = record
+                .manual_assets
+                .values()
+                .map(|one| one.set_at_unix_seconds);
+            let fields = record
+                .manual_fields
+                .values()
+                .map(|one| one.set_at_unix_seconds);
+            pictures
+                .chain(fields)
+                .max()
+                .is_some_and(|chosen| when(from).is_some_and(|left| chosen >= left))
+        })
+    }
+
+    /// Whether the person chose or wrote something in this record; also when
+    /// it cannot be read.
+    fn has_choices(&self, key: &GameKey) -> bool {
+        self.record_path(key).is_file()
+            && self.load(key).map_or(true, |record| {
+                !record.manual_assets.is_empty() || !record.manual_fields.is_empty()
+            })
+    }
+
+    /// The key that a note left by [`Self::link_path`] names, when its record
+    /// is there.
+    fn noted_key(&self, own: &GameKey) -> Option<GameKey> {
+        let text = std::fs::read_to_string(self.alias_path(own)).ok()?;
+        GameKey::parse(text.trim()).filter(|key| self.record_path(key).is_file())
     }
 
     pub fn record_path(&self, key: &GameKey) -> PathBuf {
@@ -611,19 +933,20 @@ impl MetadataStore {
         self.save(record)
     }
 
-    fn alias_path(&self, path: &Path) -> PathBuf {
-        self.record_path(&GameKey::from_path(path))
-            .with_extension("alias")
+    fn alias_path(&self, own: &GameKey) -> PathBuf {
+        self.record_path(own).with_extension("alias")
     }
 
     /// Notes that the game at `path` is stored under `key`, so a reader that
     /// knows only the path (and not the content hash) still finds the
     /// record. Nothing is written when the record is keyed by that path.
     pub fn link_path(&self, path: &Path, key: &GameKey) -> Result<(), String> {
-        if *key == GameKey::from_path(path) {
+        let places = self.places_or_none();
+        let own = Self::own_key(&places, path);
+        if Self::keys_at(&places, path).contains(key) {
             return Ok(());
         }
-        let alias = self.alias_path(path);
+        let alias = self.alias_path(&own);
         if std::fs::read_to_string(&alias).is_ok_and(|current| current.trim() == key.as_str()) {
             return Ok(());
         }
@@ -643,35 +966,42 @@ impl MetadataStore {
     /// (one [`Self::reconcile`] has not merged yet) is merged in for the
     /// answer, without writing anything.
     pub fn find(&self, sha1: Option<&str>, path: &Path) -> Result<Option<GameRecord>, String> {
-        let keys = super::evidence::candidate_keys(sha1, path);
+        let places = self.places_or_none();
+        let keys: Vec<GameKey> = sha1
+            .and_then(GameKey::from_sha1)
+            .into_iter()
+            .chain(Self::keys_at(&places, path))
+            .collect();
         for (index, key) in keys.iter().enumerate() {
             if self.record_path(key).is_file() {
                 let mut record = self.load(key)?;
                 for weaker in &keys[index + 1..] {
-                    if self.record_path(weaker).is_file() {
+                    if weaker != key && self.record_path(weaker).is_file() {
                         record.absorb(self.load(weaker)?);
                     }
                 }
                 return Ok(Some(record));
             }
         }
-        let Some(key) = std::fs::read_to_string(self.alias_path(path))
-            .ok()
-            .and_then(|text| GameKey::parse(text.trim()))
-        else {
-            return Ok(None);
-        };
-        if self.record_path(&key).is_file() {
-            self.load(&key).map(Some)
-        } else {
-            Ok(None)
-        }
+        self.noted_key(&Self::own_key(&places, path))
+            .map(|key| self.load(&key))
+            .transpose()
     }
 
     /// The names (record keys and path notes) of everything stored, for a
     /// reader that wants to skip games with no record without touching the
     /// disk once per game.
     pub fn stored_names(&self) -> std::collections::HashSet<String> {
+        let mut names = self.names_of_files();
+        if !names.is_empty() {
+            // A renamed game is asked for by its place.
+            let places = self.places_or_none();
+            names.extend(places.games.keys().map(|place| place.as_str().to_owned()));
+        }
+        names
+    }
+
+    fn names_of_files(&self) -> std::collections::HashSet<String> {
         let mut names = std::collections::HashSet::new();
         let Ok(shards) = std::fs::read_dir(&self.root) else {
             return names;
@@ -720,9 +1050,14 @@ impl MetadataStore {
                 }
             }
         }
+        let places = self.places().map_err(std::io::Error::other)?;
         Ok(paths
             .into_iter()
-            .filter(|path| names.contains(GameKey::from_path(path).as_str()))
+            .filter(|path| {
+                Self::keys_at(&places, path)
+                    .iter()
+                    .any(|key| names.contains(key.as_str()))
+            })
             .collect())
     }
 
@@ -739,24 +1074,32 @@ impl MetadataStore {
     /// running it again finishes the job; once done, running it again
     /// changes nothing.
     pub fn reconcile(&self, path: &Path, key: &GameKey) -> Result<Reconciled, String> {
-        let path_key = GameKey::from_path(path);
-        if *key == path_key || !self.record_path(&path_key).is_file() {
+        let by_place = || -> Result<Vec<GameKey>, String> {
+            Ok(Self::keys_at(&self.places_or_none(), path)
+                .into_iter()
+                .filter(|one| one.is_by_path() && one != key && self.record_path(one).is_file())
+                .collect())
+        };
+        if key.is_by_path() || by_place()?.is_empty() {
             return Ok(Reconciled::default());
         }
         let _lock = self.lock()?;
-        let source_path = self.record_path(&path_key);
-        if !source_path.is_file() {
+        let sources = by_place()?;
+        if sources.is_empty() {
             return Ok(Reconciled::default());
         }
-        let source = self.load(&path_key)?;
         let mut record = self.load(key)?;
         let before = record.clone();
-        record.absorb(source);
+        for source in &sources {
+            record.absorb(self.load(source)?);
+        }
         if record != before {
             self.save(&record)?;
         }
         self.link_path(path, key)?;
-        retire_without_replacing(&source_path)?;
+        for source in &sources {
+            retire_without_replacing(&self.record_path(source))?;
+        }
         Ok(Reconciled {
             merged: true,
             conflicts: record.conflict_count(),
@@ -1068,6 +1411,315 @@ mod tests {
         assert!(names.contains(by_hash.as_str()));
         assert!(names.contains(GameKey::from_path(old).as_str()));
         assert!(!names.contains(by_path.as_str()));
+    }
+
+    /// A record with a picture chosen by hand for the game at `path`.
+    fn chosen(store: &MetadataStore, path: &str) {
+        let key = store.key_since_renames(GameKey::from_path(Path::new(path)), Path::new(path));
+        let mut record = store.load(&key).unwrap();
+        record.set_manual_asset(
+            crate::metadata_aggregation::AssetKind::CoverFront,
+            Path::new(&format!("{path}.png")),
+            1,
+        );
+        store.save(&record).unwrap();
+    }
+
+    /// For which game the picture shown at `path` was chosen.
+    fn shown(store: &MetadataStore, sha1: Option<&str>, path: &str) -> String {
+        store
+            .find(sha1, Path::new(path))
+            .unwrap()
+            .and_then(|record| {
+                let kind = crate::metadata_aggregation::AssetKind::CoverFront;
+                let picture = record.manual_assets.get(&kind)?;
+                Some(picture.path.display().to_string())
+            })
+            .unwrap_or_default()
+    }
+
+    fn step(store: &MetadataStore, id: &str, undo: bool, moves: &[(&str, &str)]) {
+        let moves: BTreeMap<PathBuf, PathBuf> = moves
+            .iter()
+            .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+            .collect();
+        store
+            .note_renames(&[(&[id], &moves)], undo, &|_| None)
+            .unwrap();
+    }
+
+    #[test]
+    fn what_is_stored_follows_a_rename_and_its_undo_and_no_later_file_gets_it() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        step(&store, "0", false, &[("/g/a", "/g/b")]);
+        assert!(!store.root.join(RENAMED).exists());
+        chosen(&store, "/g/a");
+        for _ in 0..2 {
+            step(&store, "1", false, &[("/g/a", "/g/b")]);
+            assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
+            // Another file that takes the free name is another game.
+            assert_eq!(shown(&store, None, "/g/a"), "");
+        }
+        assert!(
+            store
+                .stored_names()
+                .contains(GameKey::from_path(Path::new("/g/b")).as_str())
+        );
+        // And once more: a game is followed through every rename.
+        step(&store, "2", false, &[("/g/b", "/g/c")]);
+        assert_eq!(shown(&store, None, "/g/c"), "/g/a.png");
+        chosen(&store, "/g/a");
+        assert_eq!(shown(&store, None, "/g/c"), "/g/a.png");
+        step(&store, "2", true, &[("/g/c", "/g/b")]);
+        for _ in 0..2 {
+            step(&store, "1", true, &[("/g/b", "/g/a")]);
+            assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+            assert_eq!(shown(&store, None, "/g/b"), "");
+        }
+    }
+
+    #[test]
+    fn games_that_trade_names_keep_their_own_pictures_also_when_done_twice() {
+        let pair = [("/g/a", "/g/b"), ("/g/b", "/g/a")];
+        let ring = [("/g/a", "/g/b"), ("/g/b", "/g/c"), ("/g/c", "/g/a")];
+        for moves in [&pair[..], &ring[..]] {
+            for without in ["", "/g/a", "/g/b"] {
+                let root = tempfile::tempdir().unwrap();
+                let store = MetadataStore::new(root.path());
+                let picture = |game: &str| match game == without {
+                    true => String::new(),
+                    false => format!("{game}.png"),
+                };
+                for (game, _) in moves.iter().filter(|(game, _)| *game != without) {
+                    chosen(&store, game);
+                }
+                for _ in 0..2 {
+                    step(&store, "1", false, moves);
+                    for (from, to) in moves {
+                        assert_eq!(
+                            shown(&store, None, to),
+                            picture(from),
+                            "{moves:?} {without}"
+                        );
+                    }
+                }
+                let back: Vec<_> = moves.iter().map(|(from, to)| (*to, *from)).collect();
+                for _ in 0..2 {
+                    step(&store, "1", true, &back);
+                    for (game, _) in moves {
+                        assert_eq!(
+                            shown(&store, None, game),
+                            picture(game),
+                            "{moves:?} {without}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The pair goes through a free name in three renames of their own, and a
+    /// catch-up does each of them again.
+    #[test]
+    fn a_trade_made_in_steps_is_noted_as_one_and_not_again_by_its_steps() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        chosen(&store, "/g/b");
+        let steps = [("/g/a", "/g/t"), ("/g/b", "/g/a"), ("/g/t", "/g/b")]
+            .map(|(a, b)| BTreeMap::from([(PathBuf::from(a), PathBuf::from(b))]));
+        let ids: [&[&str]; 3] = [&["1"], &["2"], &["3"]];
+        let all: Vec<RenameStep> = ids.into_iter().zip(&steps).collect();
+        for again in [&all[..], &all[..1], &all[1..2], &all[2..]] {
+            store.note_renames(again, false, &|_| None).unwrap();
+            assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
+            assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
+        }
+    }
+
+    #[test]
+    fn a_game_known_by_its_checksum_keeps_its_picture_when_names_are_traded() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        let games = [("/g/a", "a".repeat(40)), ("/g/b", "b".repeat(40))];
+        for (path, sha1) in &games {
+            let key = GameKey::from_sha1(sha1).unwrap();
+            let mut record = GameRecord::new(key.clone());
+            record.set_manual_asset(
+                crate::metadata_aggregation::AssetKind::CoverFront,
+                Path::new(&format!("{path}.png")),
+                1,
+            );
+            store.save(&record).unwrap();
+            store.link_path(Path::new(path), &key).unwrap();
+        }
+        let right = || {
+            assert_eq!(shown(&store, Some(&games[0].1), "/g/b"), "/g/a.png");
+            assert_eq!(shown(&store, Some(&games[1].1), "/g/a"), "/g/b.png");
+        };
+        // By the checksum alone, as before renames were noted, and after.
+        right();
+        step(&store, "1", false, &[("/g/a", "/g/b"), ("/g/b", "/g/a")]);
+        right();
+        // By the place alone as well.
+        assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
+        assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
+    }
+
+    #[test]
+    fn undo_of_a_rename_from_before_it_was_noted_moves_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        chosen(&store, "/g/b");
+        step(&store, "1", true, &[("/g/a", "/g/b"), ("/g/b", "/g/a")]);
+        step(&store, "2", true, &[("/g/x", "/g/a")]);
+        assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+        assert_eq!(shown(&store, None, "/g/b"), "/g/b.png");
+    }
+
+    #[test]
+    fn a_picture_chosen_by_hand_since_the_rename_is_never_hidden() {
+        for before_it in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store = MetadataStore::new(root.path());
+            if before_it {
+                chosen(&store, "/g/a");
+            }
+            // The note is made up for only after the choice.
+            chosen(&store, "/g/b");
+            for _ in 0..2 {
+                step(&store, "1", false, &[("/g/a", "/g/b")]);
+                assert_eq!(shown(&store, None, "/g/b"), "/g/b.png");
+            }
+        }
+        // Undo of a rename that was never noted: the later choice comes back
+        // with the game.
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/b");
+        step(&store, "1", true, &[("/g/b", "/g/a")]);
+        assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
+    }
+
+    /// The pictures of [`chosen`] are from second 1.
+    #[test]
+    fn after_a_trade_a_picture_chosen_since_stays_where_it_was_put() {
+        let moves =
+            [("/g/a", "/g/b"), ("/g/b", "/g/a")].map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)));
+        let moves = BTreeMap::from(moves);
+        let left_a_first = |path: &Path| Some(if path.ends_with("a") { 1 } else { 2 });
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        chosen(&store, "/g/b");
+        for _ in 0..2 {
+            store
+                .note_renames(&[(&["1"], &moves)], false, &left_a_first)
+                .unwrap();
+            // Chosen at `a` when its game had gone; the one at `b` before.
+            assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+            assert_eq!(shown(&store, None, "/g/b"), "");
+        }
+    }
+
+    /// A bulk rename has a History id for every few hundred games and hands
+    /// all of them over at once.
+    #[test]
+    fn the_note_of_a_bulk_rename_grows_with_its_games_only() {
+        let size = |games: usize| {
+            let root = tempfile::tempdir().unwrap();
+            let store = MetadataStore::new(root.path());
+            let old = |n: usize| format!("/g/old {n}");
+            let moves: BTreeMap<PathBuf, PathBuf> = (0..games)
+                .map(|n| (old(n).into(), format!("/g/new {n}").into()))
+                .collect();
+            for n in 0..games {
+                chosen(&store, &old(n));
+            }
+            let ids: Vec<String> = (0..games / 2).map(|n| format!("rename-{n:020}")).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            for _ in 0..2 {
+                store
+                    .note_renames(&[(&ids, &moves)], false, &|_| None)
+                    .unwrap();
+            }
+            assert_eq!(shown(&store, None, "/g/new 3"), "/g/old 3.png");
+            std::fs::metadata(store.root.join(RENAMED)).unwrap().len()
+        };
+        let (some, more) = (size(50), size(400));
+        assert!(more < some * 9, "{some} {more}");
+    }
+
+    /// The old picture at the new name was there before the rename.
+    #[test]
+    fn a_picture_left_by_a_game_long_gone_is_not_shown_for_the_renamed_one() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        chosen(&store, "/g/b");
+        let moves = BTreeMap::from([(PathBuf::from("/g/a"), PathBuf::from("/g/b"))]);
+        store
+            .note_renames(&[(&["1"], &moves)], false, &|_| Some(2))
+            .unwrap();
+        assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
+    }
+
+    #[test]
+    fn one_damaged_note_of_renamed_games_changes_nothing() {
+        for (damaged, gone) in [(RENAMED, false), (RENAMED_TOO, false), (RENAMED, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let store = MetadataStore::new(root.path());
+            chosen(&store, "/g/a");
+            chosen(&store, "/g/b");
+            let trade = [("/g/a", "/g/b"), ("/g/b", "/g/a")];
+            step(&store, "1", false, &trade);
+            let file = store.root.join(damaged);
+            match gone {
+                true => std::fs::remove_file(&file).unwrap(),
+                false => std::fs::write(&file, b"{ damaged").unwrap(),
+            }
+            assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
+            assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
+            // The next one puts both right again.
+            step(&store, "1", true, &trade);
+            assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+            assert!(store.places_in(damaged).unwrap().is_some());
+        }
+    }
+
+    /// Both damaged: as if nothing had been renamed, and never an error for
+    /// a look; nothing is written over what could not be read.
+    #[test]
+    fn with_both_notes_damaged_the_stored_records_are_still_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        for name in [RENAMED, RENAMED_TOO] {
+            std::fs::write(store.root.join(name), b"{ damaged").unwrap();
+        }
+        assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+        let moves = BTreeMap::from([(PathBuf::from("/g/a"), PathBuf::from("/g/b"))]);
+        let noted = store.note_renames(&[(&["1"], &moves)], false, &|_| None);
+        assert!(noted.is_err());
+        assert_eq!(
+            std::fs::read(store.root.join(RENAMED)).unwrap(),
+            b"{ damaged"
+        );
+    }
+
+    #[test]
+    fn a_renamed_game_that_gains_a_checksum_brings_its_picture() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        step(&store, "1", false, &[("/g/a", "/g/b")]);
+        let sha1 = "c".repeat(40);
+        let key = GameKey::from_sha1(&sha1).unwrap();
+        assert!(store.reconcile(Path::new("/g/b"), &key).unwrap().merged);
+        assert_eq!(shown(&store, Some(&sha1), "/g/b"), "/g/a.png");
+        assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
     }
 
     #[test]

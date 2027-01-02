@@ -6595,6 +6595,14 @@ impl NativeWorkflows {
         }
     }
 
+    /// Reads the open game's own evidence again, and nothing else.
+    pub(super) fn read_game_again(&mut self, context: &egui::Context) {
+        if let Some(path) = self.selected.clone() {
+            self.launch_input_memo.forget();
+            self.app.start_selected_evidence_load(context.clone(), path);
+        }
+    }
+
     pub(super) fn recheck_readiness_in_place(&mut self, context: &egui::Context) {
         // The library is read again too, so a game that was renamed or moved
         // is looked for at its path in the database, not the one shown. Asked

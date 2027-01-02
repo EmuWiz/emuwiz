@@ -77,7 +77,10 @@ impl ArchiveFsApp {
                     .found_waiting_ok(
                         "selected-evidence-fast",
                         &path,
-                        crate::storage_gate::also(&platform_hint),
+                        crate::storage_gate::also(&(
+                            &platform_hint,
+                            archivefs_core::scummvm_detection::chosen_game_in_folder(&path),
+                        )),
                         |path| {
                             selected_evidence_page::gather_selected_evidence_fast(
                                 path,
