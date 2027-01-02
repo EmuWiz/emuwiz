@@ -1242,7 +1242,11 @@ impl TitleHistory {
             && let Ok(result) = receiver.try_recv()
         {
             let (id, result) = result;
-            changed = result.is_ok();
+            // Also when it stopped halfway: some titles are back.
+            changed = result
+                .as_ref()
+                .err()
+                .is_none_or(|why| why.contains("titles are put back"));
             self.notice = Some((id, result.unwrap_or_else(|why| why)));
             self.undoing = None;
             self.read_at = None;

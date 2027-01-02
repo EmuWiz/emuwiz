@@ -309,7 +309,8 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         }
         let mut database =
             archivefs_core::Database::open_existing(around.database).map_err(failed)?;
-        // One change, one Undo, for each system. Each is whole or not at all.
+        // One change, one Undo, for each system. One that is cut off is
+        // finished at the next look.
         for (system, requests) in &sorted.set {
             if let Err(held) = give_way() {
                 if done.set.is_empty() {

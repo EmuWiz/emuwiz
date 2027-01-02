@@ -718,21 +718,21 @@ fn set_title(
     search: &str,
 ) -> Result<usize, String> {
     let changed = connection
-        .prepare_cached(
+        .execute(
             "UPDATE archives SET display_name = ?1, normalized_name = ?2 \
              WHERE id = ?3 AND display_name = ?4",
+            params![to, search, archive_id, from],
         )
-        .and_then(|mut set| set.execute(params![to, search, archive_id, from]))
         .map_err(|e| e.to_string())?;
     if changed == 1 {
         connection
-            .prepare_cached(
+            .execute(
                 "UPDATE scan_fingerprints SET display_name = ?1, normalized_name = ?2 \
                  WHERE (source_folder_id, relative_path) = \
                      (SELECT source_folder_id, relative_path FROM archives WHERE id = ?3) \
                  AND display_name = ?4",
+                params![to, search, archive_id, from],
             )
-            .and_then(|mut set| set.execute(params![to, search, archive_id, from]))
             .map_err(|e| e.to_string())?;
     }
     Ok(changed)
