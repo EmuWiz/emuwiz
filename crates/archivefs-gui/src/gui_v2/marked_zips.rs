@@ -132,10 +132,6 @@ fn look(path: &Path, game: i64) -> Look {
     let Ok(Some(zip)) = zip else {
         return Look::Kept;
     };
-    // Reading a link is refused, and most lead to remote storage.
-    if std::fs::symlink_metadata(&zip.path).is_ok_and(|file| file.is_symlink()) {
-        return Look::Kept;
-    }
     let Ok(permit) = crate::storage_gate::permit_waiting(&zip.path, 0) else {
         return Look::NoAnswer;
     };
@@ -323,5 +319,47 @@ mod tests {
         assert!(older.start_stamp.is_some());
         let other = renewed(&older, &cleared, &path).unwrap();
         assert_ne!(other.start_stamp, stamp());
+    }
+
+    /// As every scan before left a game that is a link to another drive.
+    #[test]
+    fn opening_a_marked_game_that_is_a_link_offers_it_and_a_cut_off_one_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (folder, real) = (root.join("games/gba"), root.join("elsewhere"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        for (name, whole) in [("Well.zip", true), ("Cut.zip", false)] {
+            large_zip(&real.join(name), whole);
+            std::os::unix::fs::symlink(real.join(name), folder.join(name)).unwrap();
+        }
+        let path = root.join("library.sqlite3");
+        let mut database = Database::open_or_create(&path).unwrap();
+        let config = archivefs_core::Config {
+            configured_source_roots: None,
+            source_folders: vec![root.join("games")],
+            mount_root: root.join("mounts"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        archivefs_core::scan_and_persist(&mut database, &config, "test").unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE archives SET last_known_health = ?1",
+                [archivefs_core::ArchiveHealth::RetryAvailable.to_string()],
+            )
+            .unwrap();
+        let rows = database.load_archives().unwrap();
+        let id = |name: &str| {
+            let mut rows = rows.iter();
+            let row = rows.find(|row| row.absolute_path == folder.join(name));
+            row.expect("it is listed").id
+        };
+        let silent =
+            crate::storage_gate::on_unanswered_remote_storage(|| look(&path, id("Well.zip")));
+        assert!(matches!(silent, Look::NoAnswer));
+        assert!(matches!(look(&path, id("Cut.zip")), Look::Kept));
+        assert!(matches!(look(&path, id("Well.zip")), Look::Cleared(_)));
     }
 }

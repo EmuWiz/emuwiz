@@ -5,6 +5,8 @@ use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+use crate::safe_read::{SafeFile, SafeReadRefusal};
+use crate::scan_links::{TargetBinding, game_file_target, library_link_roots, runs_through_link};
 use crate::tape_identity::{TapeInspection, ZxTapBlockKind};
 
 const MAX_MEMBERS: usize = 2_000;
@@ -16,6 +18,9 @@ const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) enum MemberPlatformObservation {
     Complete(Option<&'static str>),
     Incomplete(String),
+    /// The link leads where nothing is read, or its storage did not answer:
+    /// not one byte was judged, so nothing is said about the file.
+    NotReached(String),
     /// Over one of the limits above: what is inside was not looked at, and the
     /// next scan would not either. Says nothing against the file, and takes no
     /// earlier platform back.
@@ -59,10 +64,7 @@ pub(crate) fn rom_type_against_folder(path: &Path, folder_platform: &str) -> Opt
     };
     let name = path.file_name()?.to_str()?;
     let found = if extension(name) == "zip" {
-        let file =
-            crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none())
-                .ok()?
-                .into_file();
+        let file = crate::scan_links::open_scanned_row(path).ok()?.into_file();
         let archive = crate::zip_open::open_zip(file).ok()?;
         if archive.len() > MAX_MEMBERS {
             return None;
@@ -80,20 +82,62 @@ pub(crate) fn rom_type_against_folder(path: &Path, folder_platform: &str) -> Opt
     .then_some(other)
 }
 
+/// Opens a library row for the look inside. A row reached through a link is
+/// read at its real file by the rules every other library read follows
+/// ([`game_file_target`]), and what was opened is kept to compare afterwards.
+fn open_row(path: &Path) -> Result<(SafeFile, Option<TargetBinding>), SafeReadRefusal> {
+    if runs_through_link(path) {
+        let target = game_file_target(path, &library_link_roots(path))?;
+        return Ok((target.file, Some(target.binding)));
+    }
+    let file = crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none())?;
+    Ok((file, None))
+}
+
+/// Whether a refusal is about the way to the file, not about the file.
+fn is_about_the_way(refusal: &SafeReadRefusal) -> bool {
+    matches!(
+        refusal,
+        SafeReadRefusal::SymlinkInPath(_)
+            | SafeReadRefusal::NoTrustedRoots
+            | SafeReadRefusal::SymlinkOutsideTrustedRoots
+            | SafeReadRefusal::TargetOutsideTrustedRoots
+            | SafeReadRefusal::UnresolvableTarget(_)
+    )
+}
+
+/// Storage that went away while it was read. An input/output error is not one
+/// of these: a failing disk gives it for a file it cannot read.
+fn storage_went_away(error: &zip::result::ZipError) -> bool {
+    matches!(error, zip::result::ZipError::Io(error) if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::ENOTCONN
+                | libc::ESTALE
+                | libc::ETIMEDOUT
+                | libc::EHOSTDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENODEV
+        )
+    ))
+}
+
 pub(crate) fn observe_zip_platform(path: &Path) -> MemberPlatformObservation {
     observe_zip_platform_in_temp_dir(path, &std::env::temp_dir())
 }
 
 fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatformObservation {
-    let safe =
-        match crate::safe_read::open_bounded_read(path, &crate::safe_read::TrustedRoots::none()) {
-            Ok(file) => file,
-            Err(error) => {
-                return MemberPlatformObservation::Incomplete(format!(
-                    "archive open refused: {error:?}"
-                ));
-            }
-        };
+    let (safe, linked) = match open_row(path) {
+        Ok(opened) => opened,
+        Err(refusal) if is_about_the_way(&refusal) => {
+            return MemberPlatformObservation::NotReached(refusal.detail());
+        }
+        Err(error) => {
+            return MemberPlatformObservation::Incomplete(format!(
+                "archive open refused: {error:?}"
+            ));
+        }
+    };
     let over_limit = safe.len() > max_archive_bytes();
     let file = safe.into_file();
     let opened = match file.metadata() {
@@ -111,6 +155,11 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
     };
     let mut archive = match opened_zip {
         Ok(archive) => archive,
+        Err(error) if storage_went_away(&error) => {
+            return MemberPlatformObservation::NotReached(format!(
+                "the storage went away: {error}"
+            ));
+        }
         Err(error) => {
             return MemberPlatformObservation::Incomplete(format!(
                 "ZIP directory unreadable: {error}"
@@ -261,26 +310,33 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
             platform = Some(found);
         }
     }
-    let same_file = archive
-        .into_inner()
-        .metadata()
-        .ok()
-        .zip(std::fs::symlink_metadata(path).ok())
-        .is_some_and(|(descriptor, named)| {
-            named.is_file()
-                && descriptor.dev() == opened.dev()
-                && descriptor.ino() == opened.ino()
-                && named.dev() == opened.dev()
-                && named.ino() == opened.ino()
-                && descriptor.len() == opened.len()
-                && named.len() == opened.len()
-                && descriptor.ctime() == opened.ctime()
-                && descriptor.ctime_nsec() == opened.ctime_nsec()
-                && named.ctime() == opened.ctime()
-                && named.ctime_nsec() == opened.ctime_nsec()
-                && descriptor.modified().ok() == opened.modified().ok()
-                && named.modified().ok() == opened.modified().ok()
-        });
+    let file = archive.into_inner();
+    // Through a link: it still leads to the same place, and the file there is
+    // still the one that was read.
+    let unchanged_target = linked.as_ref().map(|opened| {
+        opened.still_matches(&file)
+            && open_row(path).is_ok_and(|(_, now)| now.as_ref() == Some(opened))
+    });
+    let same_file = unchanged_target.unwrap_or_else(|| {
+        file.metadata()
+            .ok()
+            .zip(std::fs::symlink_metadata(path).ok())
+            .is_some_and(|(descriptor, named)| {
+                named.is_file()
+                    && descriptor.dev() == opened.dev()
+                    && descriptor.ino() == opened.ino()
+                    && named.dev() == opened.dev()
+                    && named.ino() == opened.ino()
+                    && descriptor.len() == opened.len()
+                    && named.len() == opened.len()
+                    && descriptor.ctime() == opened.ctime()
+                    && descriptor.ctime_nsec() == opened.ctime_nsec()
+                    && named.ctime() == opened.ctime()
+                    && named.ctime_nsec() == opened.ctime_nsec()
+                    && descriptor.modified().ok() == opened.modified().ok()
+                    && named.modified().ok() == opened.modified().ok()
+            })
+    });
     if !same_file {
         return MemberPlatformObservation::Incomplete(
             "ZIP changed during member inspection".into(),
@@ -314,6 +370,29 @@ mod tests {
         assert!(matches!(
             observe_zip_platform_in_temp_dir(&archive_path, &unusable_temp),
             MemberPlatformObservation::Incomplete(_)
+        ));
+    }
+
+    /// The file is replaced, or the link is turned to another one, between the
+    /// opening and the end of the look: it is no longer what was opened.
+    #[test]
+    fn a_link_that_leads_elsewhere_afterwards_is_not_the_file_that_was_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (link, one, two) = (root.join("game.zip"), root.join("1"), root.join("2"));
+        std::fs::write(&one, b"same bytes").unwrap();
+        std::fs::write(&two, b"same bytes").unwrap();
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        let (_, opened) = open_row(&link).unwrap();
+        let (_, again) = open_row(&link).unwrap();
+        assert!(opened.is_some() && opened == again);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        assert!(open_row(&link).unwrap().1 != opened);
+        std::fs::remove_file(&two).unwrap();
+        assert!(matches!(
+            observe_zip_platform(&link),
+            MemberPlatformObservation::NotReached(_)
         ));
     }
 }
