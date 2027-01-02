@@ -622,15 +622,16 @@ fn renewed_games_are_taken_over_in_place_and_never_over_a_newer_library() {
     let open = app.library.games[1].archive.id;
     app.router.current = Route::Game(open);
 
-    assert!(!app.automatic_titles.is_due());
+    assert!(!app.automatic_titles.wanted_for_test(false));
     app.renewing = Some((before.clone(), number));
     app.games_renewed(Some(after.clone()));
     assert!(Arc::ptr_eq(&app.library, &after));
     assert_eq!(app.library_number, number, "the list stays in place");
-    assert!(
-        app.automatic_titles.is_due(),
-        "titles just read are set now"
-    );
+    // Titles just read are set once, when the check has ended.
+    assert!(!app.automatic_titles.wanted_for_test(true));
+    assert!(!app.automatic_titles.wanted_for_test(true));
+    assert!(app.automatic_titles.wanted_for_test(false));
+    assert!(!app.automatic_titles.wanted_for_test(false));
     assert_eq!(app.router.current, Route::Game(open));
     assert!(!app.library_reload_wanted, "nothing is read again");
 

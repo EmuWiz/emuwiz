@@ -1874,7 +1874,7 @@ impl App {
                 // The check can have read titles inside files, or found what a
                 // game is: without this they were set only when the library
                 // was next read as a whole, mostly at the next start.
-                self.titles_are_due();
+                self.titles_are_due_after_the_check();
             }
             _ => {
                 self.auto_identify.library_is_read_for_it();
@@ -5430,7 +5430,7 @@ impl eframe::App for App {
             reasons.push("folder names gave systems");
         }
         if self.take_automatic_titles_reload() {
-            reasons.push("games got their real titles");
+            reasons.push(automatic_titles::RELOAD_REASON);
         }
         // Storage that comes back reads the library again quietly, and never
         // while a review a fresh library would throw away is open.
@@ -5460,6 +5460,10 @@ impl eframe::App for App {
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
             log::info!("gui_v2 library: reload asked by {}", reasons.join(", "));
+        }
+        if reasons == [automatic_titles::RELOAD_REASON] {
+            // Shown titles are no part of any count or plan of checks.
+            self.auto_identify.library_is_read_for_it();
         }
         let reload_library = !reasons.is_empty();
         // Rename Games follows whatever saved something, on its own.

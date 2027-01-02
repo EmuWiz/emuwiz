@@ -530,6 +530,9 @@ impl Database {
         let _turn = one_at_a_time();
         let mut done = TitleApplied::default();
         self.settle_in_turn(dir, portion);
+        // Read here, where no Undo can come between: what the person undid
+        // since these titles were looked up stays undone.
+        let facts = automatic.map(|_| super::automatic_titles::TitleFacts::read(dir));
         let mut changes = Vec::new();
         for request in requests {
             let skip = |why: &str| (request.path.clone(), why.to_string());
@@ -547,6 +550,11 @@ impl Database {
                 done.skipped.push(skip("It is no longer in the library."));
                 continue;
             };
+            let held = (facts.as_ref()).and_then(|f| f.held_back(archive_id, &request.path));
+            if let Some(doubt) = held {
+                done.skipped.push(skip(doubt.words()));
+                continue;
+            }
             let installed: bool = self
                 .connection
                 .query_row(

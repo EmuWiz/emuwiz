@@ -36,6 +36,8 @@ const BACK_UP_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
 pub(super) struct AutomaticTitles {
     /// A library has arrived that was not gone through yet.
     due: bool,
+    /// A background check found something; gone through once, when it ends.
+    after_check: bool,
     not_before: Option<Instant>,
     running: Option<(u64, Receiver<Result<Done, Left>>)>,
     /// The person began something: nothing more is saved by this pass.
@@ -52,6 +54,9 @@ pub(super) struct Done {
     /// Old titles saved for an Undo that was cut off; the pass ends there.
     pub put_back: usize,
 }
+
+/// Why the library is read again after titles were set.
+pub(super) const RELOAD_REASON: &str = "games got their real titles";
 
 /// Why a pass saved nothing, or nothing more.
 #[derive(Debug, PartialEq, Eq)]
@@ -120,9 +125,6 @@ fn another_set(game: &Game, set: &str) -> bool {
         .as_ref()
         .is_some_and(|found| !found.names.is_empty() && !found.names.iter().any(|n| n == set))
 }
-
-/// No game has it: one looked up by its file's name only.
-const NO_ID: i64 = -1;
 
 /// Goes through the library once and sets what may be set. Reads no game.
 pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left> {
@@ -321,15 +323,8 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
                 }
                 return Ok(done);
             }
-            // What was undone since this look began stays undone.
-            let facts = TitleFacts::read(around.receipts);
-            let requests: Vec<_> = (requests.iter())
-                .filter(|request| facts.held_back(NO_ID, &request.path).is_none())
-                .cloned()
-                .collect();
             let began = Instant::now();
-            let applied = match database.apply_automatic_titles(around.receipts, system, &requests)
-            {
+            let applied = match database.apply_automatic_titles(around.receipts, system, requests) {
                 Ok(applied) => applied,
                 Err(why) if done.set.is_empty() => return Err(Left::Later(why)),
                 Err(why) => {
@@ -465,10 +460,30 @@ fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
     )
 }
 
-#[cfg(test)]
 impl AutomaticTitles {
-    pub(super) fn is_due(&self) -> bool {
-        self.due
+    /// Whether there is something to go through, with a background check
+    /// running (`checking`) or not. A long check names games again and again:
+    /// each look that sets a title has the library read, so they wait for its
+    /// end.
+    fn wanted(&self, checking: bool) -> bool {
+        self.due || (self.after_check && !checking)
+    }
+
+    fn take_up(&mut self, checking: bool) {
+        if self.wanted(checking) {
+            self.due = true;
+            self.after_check = false;
+        }
+    }
+
+    fn may_ask_now(&self) -> bool {
+        self.not_before.is_none_or(|at| Instant::now() >= at)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wanted_for_test(&mut self, checking: bool) -> bool {
+        self.take_up(checking);
+        std::mem::take(&mut self.due)
     }
 }
 
@@ -477,6 +492,25 @@ impl super::App {
     /// nothing else is going on.
     pub(super) fn titles_are_due(&mut self) {
         self.automatic_titles.due = true;
+    }
+
+    /// Games a background check named were judged again.
+    pub(super) fn titles_are_due_after_the_check(&mut self) {
+        self.automatic_titles.after_check = true;
+    }
+
+    /// Titles are about to be set, which takes seconds: the count and the
+    /// next check begin after it. A save waits for every long read of the
+    /// library, and holds up all others while it does.
+    pub(super) fn titles_go_first(&self) -> bool {
+        !cfg!(test)
+            && self.automatic_titles.wanted(self.auto_identify.busy())
+            && self.automatic_titles.may_ask_now()
+            && !self.folder_names_running
+            && self.library.settled()
+            && !self.library.results_failed()
+            && !self.library.games.is_empty()
+            && !self.titles_give_way()
     }
 
     fn titles_give_way(&self) -> bool {
@@ -509,16 +543,19 @@ impl super::App {
             self.automatic_titles_ended(job, ended);
             return;
         }
+        let checking = self.auto_identify.busy();
+        self.automatic_titles.take_up(checking);
         // Not under test: it would read the person's own library.
         if cfg!(test)
             || !self.automatic_titles.due
             || give_way
             || self.folder_names_running
             || self.other_library_work()
+            || self.auto_identify.counting_now()
             || !self.library.settled()
             || self.library.results_failed()
             || self.library.games.is_empty()
-            || (self.automatic_titles.not_before).is_some_and(|at| Instant::now() < at)
+            || !self.automatic_titles.may_ask_now()
         {
             return;
         }

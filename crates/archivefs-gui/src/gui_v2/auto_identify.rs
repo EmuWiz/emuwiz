@@ -2730,7 +2730,11 @@ impl super::App {
             // It would save by itself, and a repair could no longer be undone.
             others_busy: self.other_library_work()
                 || self.library_repair.holds_automatic_changes()
-                || self.results_follow_new_lists(),
+                || self.results_follow_new_lists()
+                // What the last check found is taken over and its titles are
+                // set before the next one begins; a running one goes on.
+                || (!self.auto_identify.busy() && self.renewing.is_some())
+                || self.titles_go_first(),
             gaming: self.auto_identify.gaming.is_some(),
         };
         // A person's own check of games is not made to wait for a count of the
