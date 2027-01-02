@@ -16,6 +16,12 @@ pub use crate::database::{LossPlace, SuddenLoss};
 pub use nested_area::StableAreaIdentity;
 pub(crate) use nested_area::is_supported_area_filesystem;
 pub(crate) use nested_area::unescape_mount_field;
+
+/// True when `path` is a folder on a FUSE filesystem (a mounted pack).
+/// Anything unreadable is not.
+pub(crate) fn directory_is_fuse(path: &std::path::Path) -> bool {
+    path_probe::directory_filesystem_type(path).is_ok_and(is_supported_area_filesystem)
+}
 pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_identity};
 pub(crate) use path_probe::{
     BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,

@@ -21,7 +21,7 @@ thread_local! {
     /// Lets a test route resolution to a fixture executable on its own thread.
     pub(crate) static TEST_EXECUTABLE: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
-    /// Lets a test shrink [`SOURCE_DISCOVERY_BUDGET`] on its own thread.
+    /// Lets a test set [`source_discovery_budget`] on its own thread.
     pub(crate) static TEST_SOURCE_BUDGET: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
     /// Lets a test shrink the detector's wait (scan or launch) on its own thread.
@@ -29,19 +29,24 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Total wall-clock time one source's ScummVM discovery may take across all
-/// its detection roots. Past it the remaining roots are not searched and only
-/// ScummVM rows are withheld from missing reconciliation; every other row is
-/// still reconciled (production run 210).
-pub const SOURCE_DISCOVERY_BUDGET: Duration = Duration::from_secs(300);
+/// How long one scan searches one source for ScummVM games. The search runs
+/// inside the scan's write to the library, and renaming, Undo, saving
+/// identification results and closing the window all wait for that write: so
+/// one scan searches for this long at most (as the installed builds do) and
+/// the next scan carries on. Each finished folder is saved as it is done and
+/// a finished, unchanged folder is never searched again, so a large
+/// collection is complete after a few scans and later scans ask ScummVM
+/// nothing. Whenever a search does not reach the end, only ScummVM rows are
+/// withheld from missing reconciliation; every other row is still reconciled
+/// (production run 210).
+pub const SOURCE_DISCOVERY_BATCH: Duration = Duration::from_secs(300);
 
-/// The budget in force (a test may shrink it).
-pub fn source_discovery_budget() -> Duration {
+pub fn source_discovery_budget() -> Option<Duration> {
     #[cfg(test)]
     if let Some(budget) = TEST_SOURCE_BUDGET.with(std::cell::Cell::get) {
-        return budget;
+        return Some(budget);
     }
-    SOURCE_DISCOVERY_BUDGET
+    Some(SOURCE_DISCOVERY_BATCH)
 }
 
 /// PC/DOS collection folders (registry ids) whose game folders are searched
@@ -155,7 +160,7 @@ fn detection_timeout() -> Duration {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScummVmDetectedGame {
     pub game_id: String,
     pub engine_id: String,
@@ -1208,6 +1213,25 @@ pub struct ScummVmDiscovery {
     pub same_game: Vec<(String, Vec<PathBuf>)>,
 }
 
+impl ScummVmDiscovery {
+    /// What searches of several folders of one source found, as one answer:
+    /// the same game in two of them is said here, not in either part.
+    pub fn joined(parts: Vec<Self>) -> Self {
+        let mut all = Self::default();
+        for part in parts {
+            all.games.extend(part.games);
+            all.ambiguous.extend(part.ambiguous);
+            all.unknown_variants.extend(part.unknown_variants);
+            all.unrecognised.extend(part.unrecognised);
+            all.rejected.extend(part.rejected);
+            all.outside_root.extend(part.outside_root);
+            all.unreadable.extend(part.unreadable);
+        }
+        all.same_game = same_game_folders(&all.games);
+        all
+    }
+}
+
 /// True only when both folders hold exactly the same files: the same relative
 /// names, sizes and bytes, ignoring ScummVM's per-folder `.scummvm` marker
 /// files (they name the folder, not the game). A symlink, special file or
@@ -1302,10 +1326,13 @@ pub struct NewCopies {
 /// already have a row are never in the result (their identities stay as
 /// recorded); among new copies the first path in sort order is kept, so repeat
 /// scans choose the same one. Different editions are not identical, so they
-/// stay separate games.
+/// stay separate games. `listed_elsewhere` are folders with a row that were
+/// not searched this time, so their game is not known here: a new folder is
+/// compared with each of them too.
 pub fn identical_new_copies(
     games: &[DiscoveredScummVmGame],
     has_row: impl Fn(&Path) -> bool,
+    listed_elsewhere: &[PathBuf],
     deadline: Option<std::time::Instant>,
 ) -> NewCopies {
     let mut by_id: std::collections::BTreeMap<(&str, &str), Vec<&Path>> = Default::default();
@@ -1317,12 +1344,13 @@ pub fn identical_new_copies(
     }
     let mut result = NewCopies::default();
     for (_, mut paths) in by_id {
-        if paths.len() < 2 {
+        if paths.len() < 2 && listed_elsewhere.is_empty() {
             continue;
         }
         paths.sort();
         let (mut kept, new): (Vec<&Path>, Vec<&Path>) =
             paths.into_iter().partition(|path| has_row(path));
+        kept.extend(listed_elsewhere.iter().map(PathBuf::as_path));
         'candidates: for candidate in new {
             for reference in &kept {
                 match compare_game_folders(reference, candidate, deadline) {
@@ -1386,6 +1414,13 @@ pub struct DiscoveryCacheEntry {
     /// without it (older sidecars) read as 0 and so as long expired.
     #[serde(default)]
     pub checked_unix: u64,
+    /// The game folders ScummVM itself confirmed one by one in that run
+    /// (path, what it said). While `key` matches - nothing in the tree, and
+    /// not ScummVM, changed - they are not asked again, so a scan that was
+    /// interrupted carries on without repeating finished folders. Only what
+    /// the detector confirmed is ever stored; absent in older sidecars.
+    #[serde(default)]
+    pub confirmed: Vec<(PathBuf, ScummVmDetectedGame)>,
 }
 
 /// How long a cached run that found games may be reused.
@@ -1466,6 +1501,11 @@ fn tree_signature(root: &Path) -> Option<String> {
     let mut hasher = Sha256::new();
     let mut stack = vec![root.to_path_buf()];
     let mut entries = 0usize;
+    // A mounted pack (FUSE: Ratarmount) hands out file numbers, a device
+    // number and change times that differ from one look or one mount to the
+    // next for the same unchanged pack; only path, type, size and
+    // modification time identify its contents.
+    let stable_numbers = !crate::catalogue_health::directory_is_fuse(root);
     while let Some(directory) = stack.pop() {
         let mut names: Vec<_> = fs::read_dir(&directory)
             .ok()?
@@ -1487,12 +1527,18 @@ fn tree_signature(root: &Path) -> Option<String> {
                 metadata.len(),
                 metadata.mtime() as u64,
                 metadata.mtime_nsec() as u64,
-                metadata.ctime() as u64,
-                metadata.ctime_nsec() as u64,
-                metadata.ino(),
-                metadata.dev(),
             ] {
                 hasher.update(value.to_le_bytes());
+            }
+            if stable_numbers {
+                for value in [
+                    metadata.ctime() as u64,
+                    metadata.ctime_nsec() as u64,
+                    metadata.ino(),
+                    metadata.dev(),
+                ] {
+                    hasher.update(value.to_le_bytes());
+                }
             }
             if metadata.file_type().is_symlink() {
                 if fs::metadata(&path).ok()?.is_dir() {
@@ -1549,6 +1595,82 @@ pub fn discovery_roots(source: &Path, catalogued: &[PathBuf]) -> Vec<PathBuf> {
     discovery_roots_reporting(source, catalogued, None).0
 }
 
+/// Folders that look like a pack that is not connected: a catalogued game is
+/// gone from disk and the nearest folder that still exists above it (below
+/// `source`) is empty, the way an unmounted Ratarmount folder is. Such games
+/// are unavailable, not missing, and are never searched for or re-catalogued.
+pub fn disconnected_pack_folders(source: &Path, catalogued: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for game in catalogued {
+        if fs::symlink_metadata(game).is_ok() || !game.starts_with(source) {
+            continue;
+        }
+        let Some(existing) = game
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != source && dir.starts_with(source))
+            .find(|dir| fs::symlink_metadata(dir).is_ok())
+        else {
+            continue;
+        };
+        let empty = fs::read_dir(existing).is_ok_and(|mut entries| entries.next().is_none());
+        if empty && !found.iter().any(|known| known == existing) {
+            found.push(existing.to_path_buf());
+        }
+    }
+    found.sort();
+    found
+}
+
+/// True when `path` lies inside a mounted pack under a ScummVM folder of
+/// `source`: some folder between it and the nearest ScummVM-named folder is a
+/// mounted archive (`is_mount`: FUSE, as Ratarmount is) on another filesystem
+/// than that folder. Games inside such a mount are found by ScummVM itself;
+/// any other file in it is part of a pack, never a game of its own. Folders
+/// above `source` say nothing, and neither does another disk linked or mounted
+/// there. `device_of` gives a folder's filesystem id.
+pub fn is_inside_mounted_pack(
+    path: &Path,
+    source: &Path,
+    device_of: &dyn Fn(&Path) -> Option<u64>,
+    is_mount: &dyn Fn(&Path) -> bool,
+) -> bool {
+    let named = |dir: &Path| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(crate::folder_platform_alias)
+            == Some("ScummVM")
+    };
+    let mut between: Vec<&Path> = Vec::new();
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(source))
+    {
+        if named(dir) {
+            let Some(home) = device_of(dir) else {
+                return false;
+            };
+            return between.iter().any(|inner| {
+                device_of(inner).is_some_and(|device| device != home) && is_mount(inner)
+            });
+        }
+        between.push(dir);
+    }
+    false
+}
+
+/// [`is_inside_mounted_pack`] on the real filesystem.
+pub fn is_inside_mounted_pack_on_disk(path: &Path, source: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_inside_mounted_pack(
+        path,
+        source,
+        &|dir| fs::metadata(dir).ok().map(|m| m.dev()),
+        &crate::catalogue_health::directory_is_fuse,
+    )
+}
+
 /// As [`discovery_roots`], plus a note when the PC/DOS nomination stopped at
 /// one of its bounds (games past it are not searched this scan).
 pub fn discovery_roots_reporting(
@@ -1564,7 +1686,7 @@ pub fn discovery_roots_reporting(
             == Some("ScummVM")
     };
     if is_scummvm_folder(source) {
-        return (vec![source.to_path_buf()], None);
+        return (split_large_root(source, 0), None);
     }
     let child_directories = |dir: &Path| -> Vec<PathBuf> {
         let entries = match fs::read_dir(dir) {
@@ -1684,7 +1806,48 @@ pub fn discovery_roots_reporting(
     extra.sort();
     extra.dedup();
     roots.extend(extra);
+    // A very large ScummVM folder (a pack of hundreds of games) is searched
+    // game by game, each with its own wait and cache entry, so one slow
+    // folder or one change no longer costs the whole search.
+    let roots = roots
+        .into_iter()
+        .flat_map(|root| split_large_root(&root, 0))
+        .collect();
     (roots, truncated)
+}
+
+/// A folder with more game folders than this is searched one game folder at a
+/// time (the owner's pack held 282 in one folder: one recursive search of it
+/// took 91 s of the 120 s the whole source was allowed).
+const SPLIT_ABOVE: usize = 24;
+/// How many levels a split may go down (a pack folder holding pack folders).
+const MAX_SPLIT_DEPTH: usize = 3;
+
+/// `root` itself, or - when it holds more than [`SPLIT_ABOVE`] folders and is
+/// not itself a game (no ScummVM data-file signature) - its folders, each
+/// split the same way. Links are never roots: a linked folder is the same
+/// games as the folder it points to, which is searched where it really is
+/// (so a game reached through a link is read once). Unreadable: `root` as is.
+fn split_large_root(root: &Path, depth: usize) -> Vec<PathBuf> {
+    if depth >= MAX_SPLIT_DEPTH || has_scummvm_signature(root) {
+        return vec![root.to_path_buf()];
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return vec![root.to_path_buf()];
+    };
+    let mut folders: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    if folders.len() <= SPLIT_ABOVE {
+        return vec![root.to_path_buf()];
+    }
+    folders.sort();
+    folders
+        .into_iter()
+        .flat_map(|folder| split_large_root(&folder, depth + 1))
+        .collect()
 }
 
 /// As [`discover_scummvm_game_directories`], but reuses the recursive detector
@@ -1708,7 +1871,14 @@ pub fn discover_scummvm_game_directories_cached(
     // unreadable entry heals immediately instead of surfacing as an error.
     if let (Some(entry), Some(key)) = (cached, &key)
         && &entry.key == key
-        && let Ok(found) = analyse_detection_output(&root, executable, &entry.output)
+        && let Ok(found) = analyse_detection_output(&root, &entry.output, &mut |path| match entry
+            .confirmed
+            .iter()
+            .find(|(known, _)| known == path)
+        {
+            Some((_, game)) => Ok(game.clone()),
+            None => detect_scummvm_directory_with_executable(path, executable),
+        })
         && found.rejected.is_empty()
         && found.unreadable.is_empty()
         && entry_is_young_enough(entry, !found.games.is_empty(), unix_now())
@@ -1733,11 +1903,17 @@ pub fn discover_scummvm_game_directories_cached(
         String::from_utf8(output?)
             .map_err(|_| ScummVmDetectionError::MalformedOutput("output is not UTF-8".into()))?
     };
-    let discovery = analyse_detection_output(&root, executable, &text)?;
+    let mut confirmed: Vec<(PathBuf, ScummVmDetectedGame)> = Vec::new();
+    let discovery = analyse_detection_output(&root, &text, &mut |path| {
+        let game = detect_scummvm_directory_with_executable(path, executable)?;
+        confirmed.push((path.to_path_buf(), game.clone()));
+        Ok(game)
+    })?;
     let entry = key.map(|key| DiscoveryCacheEntry {
         key,
         output: text,
         checked_unix: unix_now(),
+        confirmed,
     });
     Ok((discovery, entry))
 }
@@ -1747,8 +1923,8 @@ pub fn discover_scummvm_game_directories_cached(
 /// or from the cache.
 fn analyse_detection_output(
     root: &Path,
-    executable: &Path,
     text: &str,
+    confirm: &mut dyn FnMut(&Path) -> Result<ScummVmDetectedGame, ScummVmDetectionError>,
 ) -> Result<ScummVmDiscovery, ScummVmDetectionError> {
     let mut discovery = ScummVmDiscovery::default();
     let rows = match parse_detection_table(text, Some(root))? {
@@ -1799,7 +1975,7 @@ fn analyse_detection_output(
         if contains_deeper_same_game {
             continue;
         }
-        match detect_scummvm_directory_with_executable(&path, executable) {
+        match confirm(&path) {
             Ok(checked)
                 if checked.engine_id == game.engine_id && checked.game_id == game.game_id =>
             {
@@ -1970,6 +2146,108 @@ mod tests {
             discovery_roots(&library, &[]),
             vec![library.join("dos/Monkey Island"), library.join("pc/KQ5")]
         );
+    }
+
+    #[test]
+    fn an_empty_folder_where_games_were_catalogued_is_a_disconnected_pack() {
+        let dir = std::env::temp_dir().join(format!("pack-gone-{}", std::process::id()));
+        let source = dir.join("scummvm");
+        let _ = fs::remove_dir(source.join("ratarmount"));
+        fs::create_dir_all(source.join("ratarmount")).unwrap();
+        fs::create_dir_all(source.join("kept/game")).unwrap();
+        let gone = source.join("ratarmount/a.zip/Game");
+        let kept_gone = source.join("kept/removed");
+        let there = source.join("kept/game");
+        let found = disconnected_pack_folders(&source, &[gone, kept_gone, there]);
+        assert_eq!(found, vec![source.join("ratarmount")]);
+        let _ = fs::remove_dir(source.join("ratarmount"));
+    }
+
+    #[test]
+    fn files_inside_a_mounted_pack_are_not_games_of_their_own() {
+        let device = |dir: &Path| -> Option<u64> {
+            Some(if dir.starts_with("/lib/scummvm/ratarmount") {
+                7
+            } else {
+                1
+            })
+        };
+        let fuse = |_: &Path| true;
+        let inside = Path::new("/lib/scummvm/ratarmount/pack.zip/MORT.IMG");
+        assert!(is_inside_mounted_pack(
+            inside,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
+        let deeper = Path::new("/lib/scummvm/ratarmount/pack.zip/data/a.dsk");
+        assert!(is_inside_mounted_pack(
+            deeper,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
+        let ordinary = Path::new("/lib/scummvm/kyra1/extras/a.zip");
+        assert!(!is_inside_mounted_pack(
+            ordinary,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
+        let elsewhere = Path::new("/lib/dos/x/a.zip");
+        assert!(!is_inside_mounted_pack(
+            elsewhere,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
+        let unknown = |_: &Path| -> Option<u64> { None };
+        assert!(!is_inside_mounted_pack(
+            inside,
+            Path::new("/lib"),
+            &unknown,
+            &fuse
+        ));
+        // Another disk linked or mounted there is no pack.
+        let lib = Path::new("/lib");
+        assert!(!is_inside_mounted_pack(inside, lib, &device, &|_| false));
+        // A folder above the source that happens to be called scummvm says
+        // nothing about the source's games.
+        let own = Path::new("/lib/scummvm/ratarmount");
+        assert!(!is_inside_mounted_pack(inside, own, &device, &fuse));
+    }
+
+    #[test]
+    fn a_huge_scummvm_folder_is_searched_one_game_folder_at_a_time_and_a_link_is_never_a_root() {
+        let root = tempfile::tempdir().unwrap();
+        let scummvm = root.path().join("games/scummvm");
+        let mut expected = Vec::new();
+        for index in 0..25 {
+            let game = scummvm.join(format!("plain{index:02}"));
+            fs::create_dir_all(&game).unwrap();
+            expected.push(game);
+        }
+        // A pack of 30 games in one folder, each also linked from the top.
+        for index in 0..30 {
+            let game = scummvm.join(format!("ratarmount/game{index:02}.zip"));
+            fs::create_dir_all(&game).unwrap();
+            std::os::unix::fs::symlink(&game, scummvm.join(format!("Game {index:02}"))).unwrap();
+            expected.push(game);
+        }
+        expected.sort();
+        let roots = discovery_roots(&scummvm, &[]);
+        assert_eq!(roots, expected, "one root per game folder, no link");
+        // A small ScummVM folder is still searched whole.
+        let small = root.path().join("small/scummvm");
+        fs::create_dir_all(small.join("queen")).unwrap();
+        assert_eq!(discovery_roots(&small, &[]), vec![small.clone()]);
+        // A folder that is itself a game is never split, however many folders it holds.
+        let game = root.path().join("big/scummvm");
+        for index in 0..30 {
+            fs::create_dir_all(game.join(format!("disc{index}"))).unwrap();
+        }
+        fs::write(game.join("queen.1c"), b"x").unwrap();
+        assert_eq!(discovery_roots(&game, &[]), vec![game.clone()]);
     }
 
     #[test]
@@ -2354,6 +2632,59 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
 
     #[cfg(unix)]
     #[test]
+    fn a_resumed_scan_does_not_ask_scummvm_again_about_a_finished_unchanged_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = caching_fake(dir.path());
+        // Count every detector start (recursive and per folder), not only the
+        // recursive ones.
+        let script = fs::read_to_string(&exe).unwrap().replace(
+            "[ -n \"$rec\" ] && echo run >> \"$self.count\"",
+            "[ -n \"$rec\" ] && echo run >> \"$self.count\"\necho detect >> \"$self.all\"",
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let starts = || {
+            fs::read_to_string(format!("{}.all", exe.display()))
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        let root = dir.path().join("lib");
+        let game = root.join("Queen");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("queen.1c"), b"x").unwrap();
+        let (first, entry) = discover_scummvm_game_directories_cached(&root, &exe, None).unwrap();
+        let entry = entry.expect("cache entry");
+        assert_eq!(first.games.len(), 1);
+        assert_eq!(
+            entry.confirmed.len(),
+            1,
+            "only what ScummVM confirmed is kept"
+        );
+        let after_first = starts();
+        assert_eq!(after_first, 2, "one search of the folder, one confirmation");
+        let (again, kept) =
+            discover_scummvm_game_directories_cached(&root, &exe, Some(&entry)).unwrap();
+        assert_eq!(again.games, first.games);
+        assert_eq!(kept.as_ref(), Some(&entry));
+        assert_eq!(starts(), after_first, "nothing is asked again");
+        // An older sidecar without the confirmations still confirms fresh.
+        let mut older = entry.clone();
+        older.confirmed.clear();
+        let (checked, _) =
+            discover_scummvm_game_directories_cached(&root, &exe, Some(&older)).unwrap();
+        assert_eq!(checked.games, first.games);
+        assert_eq!(starts(), after_first + 1);
+        // A changed folder is searched and confirmed again.
+        fs::write(game.join("new.dat"), b"y").unwrap();
+        let (changed, _) =
+            discover_scummvm_game_directories_cached(&root, &exe, Some(&entry)).unwrap();
+        assert_eq!(changed.games.len(), 1);
+        assert_eq!(starts(), after_first + 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_cached_output_with_an_unreadable_row_is_never_reused() {
         let dir = tempfile::tempdir().unwrap();
         let exe = caching_fake(dir.path());
@@ -2452,7 +2783,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
             game(&edition, "qfg1vga"),
         ];
         let copies = |games: &[DiscoveredScummVmGame], has_row: &dyn Fn(&Path) -> bool| {
-            let found = identical_new_copies(games, has_row, None);
+            let found = identical_new_copies(games, has_row, &[], None);
             assert!(found.undecided.is_empty());
             found.copies
         };
@@ -2468,9 +2799,17 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
         // A different game id is never compared.
         let other = [game(&short, "qfg1vga"), game(&long, "qfg2")];
         assert!(copies(&other, &|_| false).is_empty());
+        // Listed earlier in a folder this search did not get to: the new copy
+        // of it is found too, and a lone other edition stays a game.
+        let lone = |folder: &Path| {
+            let games = [game(folder, "qfg1vga")];
+            identical_new_copies(&games, |_| false, &[long.clone()], None).copies
+        };
+        assert_eq!(lone(&short), [(short.clone(), long.clone())]);
+        assert!(lone(&edition).is_empty());
         // Out of time: the candidates are undecided, never called copies or
         // added; a lone first member needs no comparison and stays.
-        let late = identical_new_copies(&games, |_| false, Some(std::time::Instant::now()));
+        let late = identical_new_copies(&games, |_| false, &[], Some(std::time::Instant::now()));
         assert!(late.copies.is_empty());
         assert_eq!(late.undecided, [short.clone(), edition.clone()]);
     }
@@ -2626,6 +2965,11 @@ cat "$self.rows"
 
         // A detector version change invalidates.
         fs::write(dir.path().join("scummvm.ver"), "2.9.0").unwrap();
+        // An update replaces the program file, which is what makes its
+        // remembered version be asked again.
+        let mut updated = fs::read(&exe).unwrap();
+        updated.extend_from_slice(b"# 2.9.0\n");
+        fs::write(&exe, updated).unwrap();
         let (_, upgraded) = find(Some(&changed));
         assert_eq!(runs(&exe), 3);
         let upgraded = upgraded.unwrap();
@@ -2773,6 +3117,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
             key: key.clone(),
             output: NO_GAMES.into(),
             checked_unix: now - age,
+            confirmed: Vec::new(),
         };
         // Within 24 hours the (untrusted, unverifiable) empty result is reused.
         let (young, _) =
