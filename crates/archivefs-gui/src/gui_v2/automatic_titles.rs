@@ -455,6 +455,13 @@ fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
     )
 }
 
+#[cfg(test)]
+impl AutomaticTitles {
+    pub(super) fn is_due(&self) -> bool {
+        self.due
+    }
+}
+
 impl super::App {
     /// A complete library is shown: its titles are gone through when
     /// nothing else is going on.

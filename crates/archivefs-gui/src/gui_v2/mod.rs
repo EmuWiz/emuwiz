@@ -1871,6 +1871,10 @@ impl App {
             Some(library) if Arc::ptr_eq(&from, &self.library) => {
                 drop(from);
                 self.first_rows_completed(library);
+                // The check can have read titles inside files, or found what a
+                // game is: without this they were set only when the library
+                // was next read as a whole, mostly at the next start.
+                self.titles_are_due();
             }
             _ => {
                 self.auto_identify.library_is_read_for_it();
