@@ -148,9 +148,10 @@ impl InPlace {
         let part = egui::Rect::from_min_max(start, end);
         // Whatever was pressed in it, also what only opens or folds: else the
         // part that comes under the pointer next would be held instead, and
-        // would push what was opened out of the window.
-        let touched = ui.input(|input| input.pointer.any_pressed() || input.pointer.any_released())
-            && ui.rect_contains_pointer(part);
+        // would push what was opened out of the window. Not the release: the
+        // page may have moved since, and the pointer be on another part.
+        let touched =
+            ui.input(|input| input.pointer.any_pressed()) && ui.rect_contains_pointer(part);
         let aim = if pressed(&answer) || touched || still_held {
             Some(Aim::Pressed)
         } else if self.by_keys && self.has_marked(ui, part) {
