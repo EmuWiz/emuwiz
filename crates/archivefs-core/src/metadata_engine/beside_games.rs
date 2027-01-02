@@ -565,10 +565,16 @@ impl BesideGames {
     fn folder_name<'a>(&self, folder: &'a Path, stem: &str) -> Option<&'a str> {
         let name = folder.file_name()?.to_str()?;
         let words = title_words(stem);
-        let telling = |word: &String| word.chars().count() > 2 && word != "the" && word != "and";
+        let folder_words = title_words(name);
+        let telling = |word: &&String| word.chars().count() > 2 && *word != "the" && *word != "and";
         let shared = || {
-            let mut own = title_words(name).into_iter().filter(telling);
-            own.any(|word| words.contains(&word))
+            let mut telling = folder_words.iter().filter(telling);
+            // "Ys II" has no such word, and "M.U.L.E." is also written "MULE":
+            // the one title then begins with the other.
+            let (one, other) = (folder_words.concat(), words.concat());
+            telling.any(|word| words.contains(word))
+                || (one.chars().count().min(other.chars().count()) > 3
+                    && (one.starts_with(&other) || other.starts_with(&one)))
         };
         (!self.shelves.contains(folder) || shared()).then_some(name)
     }
@@ -816,7 +822,13 @@ mod tests {
     fn a_shelf_of_games_does_not_lend_them_its_name() {
         let folder = tempfile::tempdir().unwrap();
         let system = folder.path().join("ps3");
-        for cover in ["packages", "First Game", "Macro Wars", "Octo Story"] {
+        for cover in [
+            "packages",
+            "First Game",
+            "Macro Wars",
+            "Octo Story",
+            "Ys II (Maker)",
+        ] {
             touch(&system.join(format!("covers/{cover}.png")));
         }
         let games = [
@@ -826,6 +838,8 @@ mod tests {
             "Macro Wars/Macro Wars (1986).7z",
             "Octo Story/CUSA00001 (Disc 1).pkg",
             "Octo Story/CUSA00001 (Disc 2).pkg",
+            "Ys II (Maker)/YsII (1988).7z",
+            "Ys II (Maker)/Demo.7z",
         ]
         .map(|game| system.join(game));
         let mut beside =
@@ -845,6 +859,8 @@ mod tests {
                 Some("Macro Wars"),
                 Some("Octo Story"),
                 Some("Octo Story"),
+                Some("Ys II (Maker)"),
+                None,
             ]
         );
     }

@@ -1140,6 +1140,7 @@ impl MediaIndex {
         let mut beside_games =
             archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only()
                 .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
+        let mut beside_covers: HashMap<i64, Source> = HashMap::new();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
@@ -1575,16 +1576,21 @@ impl MediaIndex {
             let resolved = engine::resolve(input, engine_priority);
             if let Some(candidate) = resolved.artwork.get(&AssetKind::CoverFront) {
                 let detail = &candidate.provenance.detail;
-                if detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME)
-                    || detail.ends_with(BY_TITLE)
-                {
+                let beside =
+                    detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME);
+                if beside || detail.ends_with(BY_TITLE) {
                     index.by_name.insert(id);
                 }
                 if let Some((_, source)) = artwork_candidates
                     .iter()
                     .find(|(item, _)| item.kind == candidate.kind && item.path == candidate.path)
                 {
-                    index.covers.insert(id, source.clone());
+                    let covers = if beside {
+                        &mut beside_covers
+                    } else {
+                        &mut index.covers
+                    };
+                    covers.insert(id, source.clone());
                 }
             }
             // The neutral resolver chooses a representative per artwork kind.
@@ -1645,6 +1651,15 @@ impl MediaIndex {
                 .map(|game| (game.archive.id, super::library::copy_key(game))),
             &mut index.covers,
         );
+        // Only now: a picture of the very same file goes before one that is
+        // found by its name, at every start.
+        for (id, cover) in beside_covers {
+            if let std::collections::hash_map::Entry::Vacant(slot) = index.covers.entry(id) {
+                slot.insert(cover);
+            } else {
+                index.by_name.remove(&id);
+            }
+        }
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
             for provider_index in &provider.indexes {
