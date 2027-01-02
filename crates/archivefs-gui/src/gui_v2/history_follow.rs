@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::dat::rename_apply::RenameTransaction;
 use archivefs_core::dat::rom_organisation::by_name_follow;
-use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+use archivefs_core::dat::rom_organisation::game_rename::rename_operation_of;
 use archivefs_core::dat::rom_organisation::playlist_follow::{self, PlaylistRecord};
 use eframe::egui;
 
@@ -68,7 +68,7 @@ fn wanted(entries: &[HistoryEntry], renames: &[RenameTransaction], journals: &Pa
     let mut groups: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     let mut own: HashMap<&str, (&RenameTransaction, Option<String>)> = HashMap::new();
     for transaction in renames {
-        let group = rename_group_of(transaction).map(|group| group.id);
+        let group = rename_operation_of(transaction);
         if let Some(id) = &group {
             groups
                 .entry(id.clone())

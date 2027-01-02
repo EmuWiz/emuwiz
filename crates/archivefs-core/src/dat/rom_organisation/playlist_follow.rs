@@ -1016,20 +1016,20 @@ fn stem_pairs<'a>(
         .collect()
 }
 
-/// The journalled transactions of `ids`, plus every other step of the same
-/// bulk rename, which one group Undo also puts back.
+/// The journalled transactions of `ids`, plus every other part of the same
+/// Apply, which its one Undo also puts back.
 pub fn bulk_transactions(journal_dir: &Path, ids: &[String]) -> Vec<RenameTransaction> {
-    use super::game_rename::rename_group_of;
+    use super::game_rename::rename_operation_of;
     let (all, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let groups: std::collections::BTreeSet<String> = all
         .iter()
         .filter(|transaction| ids.contains(&transaction.transaction_id))
-        .filter_map(|transaction| rename_group_of(transaction).map(|group| group.id))
+        .filter_map(rename_operation_of)
         .collect();
     all.into_iter()
         .filter(|transaction| {
             ids.contains(&transaction.transaction_id)
-                || rename_group_of(transaction).is_some_and(|group| groups.contains(&group.id))
+                || rename_operation_of(transaction).is_some_and(|id| groups.contains(&id))
         })
         .collect()
 }

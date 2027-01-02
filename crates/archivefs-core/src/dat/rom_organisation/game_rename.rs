@@ -3267,6 +3267,52 @@ impl RenameGroup {
     }
 }
 
+/// The one Apply a journalled rename step belongs to, if it is part of one.
+pub fn rename_operation_of(transaction: &RenameTransaction) -> Option<String> {
+    rename_group_of(transaction).map(|group| group.operation().to_string())
+}
+
+/// How many games and steps the groups noted in `transaction` say they have.
+/// The games that trade names are a group beside the other renames of an
+/// Apply, and one record shown for a whole Apply holds entries of both.
+pub fn games_and_steps_said(transaction: &RenameTransaction) -> Option<(usize, usize)> {
+    let mut groups: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
+    for entry in &transaction.entries {
+        let noted = entry.unknown.get(RENAME_GROUP_KEY);
+        if let Some(group) =
+            noted.and_then(|noted| serde_json::from_value::<RenameGroup>(noted.clone()).ok())
+        {
+            let said = groups.entry(group.id).or_default();
+            *said = (said.0.max(group.games), said.1.max(group.of));
+        }
+    }
+    (!groups.is_empty()).then(|| {
+        groups
+            .values()
+            .fold((0, 0), |(games, steps), one| (games + one.0, steps + one.1))
+    })
+}
+
+/// The parts of one Apply in the order they were renamed: its groups as they
+/// were begun, and each group's own steps.
+pub fn in_order_of_rename(parts: &mut [&RenameTransaction]) {
+    let group = |part: &RenameTransaction| {
+        rename_group_of(part).map_or_else(
+            || (part.transaction_id.clone(), 1),
+            |group| (group.id, group.step),
+        )
+    };
+    let mut begun = std::collections::HashMap::new();
+    for part in parts.iter() {
+        let first = begun.entry(group(part).0).or_insert(part.created_at_unix);
+        *first = part.created_at_unix.min(*first);
+    }
+    parts.sort_by_cached_key(|part| {
+        let (id, step) = group(part);
+        (begun.get(&id).copied(), id, step)
+    });
+}
+
 /// Journal marker holding the [`RenameGroup`] on every entry of a step.
 pub const RENAME_GROUP_KEY: &str = "emuwiz_rename_group_v1";
 
@@ -3337,15 +3383,18 @@ pub fn run_counts(
     };
     let renamed = of_state(crate::dat::rename_apply::model::EntryState::Applied);
     let in_flight = of_state(crate::dat::rename_apply::model::EntryState::Applying);
-    let stamped = parts
-        .iter()
-        .map(|(_, group)| group.games)
-        .max()
-        .unwrap_or(0);
+    // Each group says its own number of games and parts: those that trade
+    // names are a group beside the ordinary renames of the same Apply.
+    let mut groups: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+    for (_, group) in &parts {
+        let said = groups.entry(&group.id).or_default();
+        *said = (said.0.max(group.games), said.1.max(group.of));
+    }
+    let stamped = groups.values().map(|(games, _)| games).sum::<usize>();
     let total = stamped
         .max(request_total.unwrap_or(0))
         .max(renamed + in_flight);
-    let parts_total = parts.iter().map(|(_, group)| group.of).max().unwrap_or(0);
+    let parts_total = groups.values().map(|(_, of)| of).sum();
     let parts_done = parts
         .iter()
         .filter(|(journal, _)| {
@@ -4431,6 +4480,17 @@ pub fn undo_rename_groups_report(
     ids: &[String],
     cancel: &AtomicBool,
 ) -> UndoReport {
+    undo_rename_groups_with_held(journal_dir, ids, cancel).0
+}
+
+/// [`undo_rename_groups_report`], and the games it left as they are, each with
+/// why, from every group.
+pub fn undo_rename_groups_with_held(
+    journal_dir: &Path,
+    ids: &[String],
+    cancel: &AtomicBool,
+) -> (UndoReport, Vec<HeldGame>) {
+    let mut held = Vec::new();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let operation_of = |journal: &RenameTransaction| -> String {
         rename_group_of(journal).map_or_else(
@@ -4499,7 +4559,7 @@ pub fn undo_rename_groups_report(
             }
         };
         if stuck > 0 {
-            return UndoReport {
+            let report = UndoReport {
                 parts_total: groups.values().map(|(_, _, parts)| parts).sum(),
                 parts_back: 0,
                 groups_total: picks.len(),
@@ -4510,13 +4570,16 @@ pub fn undo_rename_groups_report(
                         so the games were left where their pictures are. Nothing was overwritten."
                     .to_string(),
             };
+            return (report, held);
         }
     }
     let (mut said, mut failed) = (Vec::new(), Vec::new());
     let mut parts_back = 0;
     let mut groups_back = 0;
     for (_, id) in &picks {
-        match undo_rename_group(journal_dir, id, cancel) {
+        let (result, left) = undo_rename_group_with_held(journal_dir, id, cancel);
+        held.extend(left);
+        match result {
             // The outcome is the Result, never the wording: an Undo answers
             // Ok only when everything the run changed is back (all parts, or
             // the parts that ran when it had stopped, or nothing had changed);
@@ -4548,7 +4611,7 @@ pub fn undo_rename_groups_report(
             failed.join(" ")
         )
     };
-    UndoReport {
+    let report = UndoReport {
         parts_total,
         parts_back,
         groups_total: picks.len(),
@@ -4556,7 +4619,8 @@ pub fn undo_rename_groups_report(
         all_back,
         failed: !failed.is_empty(),
         words,
-    }
+    };
+    (report, held)
 }
 
 /// [`undo_rename_group`], and the games it left as they are, each with why,

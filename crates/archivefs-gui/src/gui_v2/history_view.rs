@@ -1310,18 +1310,24 @@ fn undo_followers(record: Option<&Result<PlaylistRecord, String>>) -> Option<&'s
         )
 }
 
-/// The journals of bulk renames that were applied in several steps: each
-/// bulk rename is ONE History row with one Undo, after a restart too. A step
-/// that did not finish normally keeps its own row, so its recovery is not
+/// The journals of bulk renames that were applied in several steps: what one
+/// press of Rename did is ONE History row with one Undo, after a restart too,
+/// also when the games that trade names were renamed as a group of their own
+/// (owner 2027-01-02: one rename of 147 games stood here as 145 and 2). Every
+/// step records the Apply it is from, and nothing else joins two of them. A
+/// step that did not finish normally keeps its own row, so its recovery is not
 /// hidden. Journals that record no group are never grouped by guesswork.
 struct BulkRenames<'a> {
-    groups: BTreeMap<String, Vec<(usize, &'a RenameTransaction)>>,
+    /// By Apply, its steps in the order they were renamed.
+    groups: BTreeMap<String, Vec<&'a RenameTransaction>>,
 }
 
 impl<'a> BulkRenames<'a> {
     fn of(transactions: &'a [RenameTransaction]) -> Self {
-        use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-        let mut groups: BTreeMap<String, Vec<(usize, &RenameTransaction)>> = BTreeMap::new();
+        use archivefs_core::dat::rom_organisation::game_rename::{
+            in_order_of_rename, rename_operation_of,
+        };
+        let mut groups: BTreeMap<String, Vec<&RenameTransaction>> = BTreeMap::new();
         for transaction in transactions {
             let grouped = match transaction.state {
                 TransactionState::Applied | TransactionState::RollbackFailed => true,
@@ -1330,16 +1336,13 @@ impl<'a> BulkRenames<'a> {
             };
             if grouped
                 && source_of(transaction) == Source::CanonicalOrganisation
-                && let Some(group) = rename_group_of(transaction)
+                && let Some(operation) = rename_operation_of(transaction)
             {
-                groups
-                    .entry(group.id)
-                    .or_default()
-                    .push((group.step, transaction));
+                groups.entry(operation).or_default().push(transaction);
             }
         }
         for steps in groups.values_mut() {
-            steps.sort_by_key(|(step, _)| *step);
+            in_order_of_rename(steps);
         }
         Self { groups }
     }
@@ -1348,32 +1351,29 @@ impl<'a> BulkRenames<'a> {
         self.groups
             .values()
             .flatten()
-            .any(|(_, step)| step.transaction_id == transaction.transaction_id)
+            .any(|step| step.transaction_id == transaction.transaction_id)
     }
 
     fn entries(&self, all: &[RenameTransaction]) -> Vec<HistoryEntry> {
-        use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+        use archivefs_core::dat::rom_organisation::game_rename::rename_operation_of;
+        use archivefs_core::dat::rom_organisation::swap_groups::netted_for_display;
         let mut entries = Vec::new();
         for (id, steps) in &self.groups {
             // The step Undo is opened on: the newest one still renamed, else
             // the newest whose Undo did not finish, else the newest.
-            let newest = |wanted: TransactionState| {
-                steps.iter().rev().find(|(_, step)| step.state == wanted)
-            };
+            let newest =
+                |wanted: TransactionState| steps.iter().rev().find(|step| step.state == wanted);
             let representative = newest(TransactionState::Applied)
                 .or_else(|| newest(TransactionState::RollbackFailed))
                 .or_else(|| steps.last());
-            let Some((_, representative)) = representative else {
+            let Some(representative) = representative else {
                 continue;
             };
-            if rename_group_of(representative).is_none() {
-                continue;
-            }
             // Every step's files, so counts, games, the Undo preview and its
             // confirmation are those of the whole bulk rename.
             let mut whole = (*representative).clone();
             whole.entries = each_file_once(steps);
-            let states = |wanted| steps.iter().any(|(_, step)| step.state == wanted);
+            let states = |wanted| steps.iter().any(|step| step.state == wanted);
             whole.state = if states(TransactionState::RollbackFailed) {
                 TransactionState::RollbackFailed
             } else if states(TransactionState::Applied) {
@@ -1385,8 +1385,11 @@ impl<'a> BulkRenames<'a> {
                 HistoryEntry::from_transaction(&whole, Source::CanonicalOrganisation, None);
             // Games (a disc set once, saves not at all); a game whose Undo
             // failed or was held is still under its new name.
-            let (back, _) = games_back(&whole);
-            let total = games_moved(&whole);
+            // A game that went by a temporary name is one game.
+            let (back, total) = {
+                let games = netted_for_display(&whole);
+                (games_back(&games).0, games_moved(&games))
+            };
             if back > 0 && back < total {
                 entry.outcome = Outcome::PartlyPutBack {
                     back,
@@ -1396,7 +1399,7 @@ impl<'a> BulkRenames<'a> {
             entry.summary.push_str(" in one bulk rename");
             let journals = all
                 .iter()
-                .filter(|other| rename_group_of(other).is_some_and(|g| g.id == *id))
+                .filter(|other| rename_operation_of(other).as_ref() == Some(id))
                 .count();
             // The run's own totals: the same numbers as the recovery card.
             let counts =
@@ -1421,7 +1424,7 @@ impl<'a> BulkRenames<'a> {
                 "Bulk rename journals".into(),
                 steps
                     .iter()
-                    .map(|(_, step)| step.transaction_id.as_str())
+                    .map(|step| step.transaction_id.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
             ));
@@ -1437,9 +1440,9 @@ impl<'a> BulkRenames<'a> {
 /// again they made 500 games "521", and a whole Undo "500 of 521 games back"
 /// (window demonstration 2026-12-27).
 fn each_file_once(
-    steps: &[(usize, &RenameTransaction)],
+    steps: &[&RenameTransaction],
 ) -> Vec<archivefs_core::dat::rename_apply::TransactionEntry> {
-    let every = || steps.iter().flat_map(|(_, step)| step.entries.iter());
+    let every = || steps.iter().flat_map(|step| step.entries.iter());
     let mut last: HashMap<&Path, usize> = HashMap::new();
     for (at, entry) in every().enumerate() {
         if entry.state != EntryState::Skipped {

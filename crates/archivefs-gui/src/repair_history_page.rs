@@ -440,9 +440,9 @@ impl RepairHistoryPageState {
             if archivefs_core::dat::rom_organisation::game_rename::rename_group_of(&transaction)
                 .is_some()
             {
-                let message = match archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                let message = match archivefs_core::dat::rom_organisation::game_rename::undo_rename_groups(
                     &journal_dir,
-                    &transaction.transaction_id,
+                    std::slice::from_ref(&transaction.transaction_id),
                     &cancel,
                 ) {
                     Ok(_) => match read_journal(&path) {
@@ -748,16 +748,22 @@ fn visible_transaction_ids(
         .collect()
 }
 
-/// A bulk rename made in several steps shows as one row: the newest step
-/// stands for the group, the older steps are hidden behind it.
+/// What one Apply renamed in several steps shows as one row: the newest step
+/// stands for it, the older steps are hidden behind it.
 fn hidden_group_step(state: &RepairHistoryPageState, id: &str) -> bool {
-    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-    let Some(group) = state.transaction_by_id(id).and_then(rename_group_of) else {
+    use archivefs_core::dat::rom_organisation::game_rename::{
+        in_order_of_rename, rename_operation_of,
+    };
+    let Some(operation) = state.transaction_by_id(id).and_then(rename_operation_of) else {
         return false;
     };
-    state.transactions.iter().any(|other| {
-        rename_group_of(other).is_some_and(|g| g.id == group.id && g.step > group.step)
-    })
+    let mut steps: Vec<_> = state
+        .transactions
+        .iter()
+        .filter(|other| rename_operation_of(other).as_ref() == Some(&operation))
+        .collect();
+    in_order_of_rename(&mut steps);
+    steps.last().is_some_and(|last| last.transaction_id != id)
 }
 
 pub(crate) fn state_visible_transaction_ids(state: &RepairHistoryPageState) -> Vec<String> {
