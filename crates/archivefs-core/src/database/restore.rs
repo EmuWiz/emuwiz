@@ -660,6 +660,9 @@ pub fn restore_database(
     ) {
         log::warn!("safety backup {}: {reason}", emergency.display());
     }
+    if let Err(reason) = super::name_candidates::back_up(&plan.live_database_path, &emergency) {
+        log::warn!("safety backup {}: {reason}", emergency.display());
+    }
     if let Err(reason) = crate::confirmed_playback::back_up(&plan.live_database_path, &emergency) {
         log::warn!("safety backup {}: {reason}", emergency.display());
     }
@@ -801,6 +804,11 @@ pub fn restore_database(
             " The games you confirmed as working were not restored from this backup: {reason}"
         )),
     }
+    put_name_decisions_back(
+        &plan.live_database_path,
+        &plan.selected_backup_path,
+        &mut receipt.message,
+    );
     log.publish(&receipt);
     receipt.message.push_str(&log.suffix());
     drop(exclusion);
@@ -808,6 +816,21 @@ pub fn restore_database(
         receipt,
         emergency_backup_path: emergency,
     })
+}
+
+/// Puts the name decisions kept with `backup` back after it took the place
+/// of `live`, and says so in `message`. Never fails the restore.
+fn put_name_decisions_back(live: &Path, backup: &Path, message: &mut String) {
+    let said = match super::name_candidates::restore(live, backup) {
+        Ok(done) => done.sentence(),
+        Err(reason) => {
+            format!("Your choices between names were not restored from this backup: {reason}")
+        }
+    };
+    if !said.is_empty() {
+        message.push(' ');
+        message.push_str(&said);
+    }
 }
 
 /// Finalises a receipt for a refusal that happened before the exchange: the
@@ -1039,6 +1062,7 @@ pub fn rollback_database_restore(
         updated.message.push(' ');
         updated.message.push_str(&confirmations);
     }
+    put_name_decisions_back(&live, &emergency, &mut updated.message);
     log.publish(&updated);
     updated.message.push_str(&log.suffix());
     drop(exclusion);

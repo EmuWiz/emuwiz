@@ -295,7 +295,8 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         catalogue_sha256: Some(catalogue.clone()),
     };
     let later = 2_000_000_000;
-    let disagree = format!("{CATALOGUES_DISAGREE}A says x; B says y");
+    let unmarked = format!("{CATALOGUES_DISAGREE}A says x; B says y");
+    let disagree = format!("{unmarked}{NAMES_NOTED}");
     // Written by the old code after any date: still asked again.
     let mut late = note(crate::dat::dim_contents::PLATFORM, disagree.clone());
     late.attempted_at = "2030-02-01T00:00:00Z".into();
@@ -319,6 +320,10 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         Some(PriorAttempt::RetryDue)
     );
     assert_eq!(ask(&note("N64", disagree)), Some(PriorAttempt::Settled));
+    // Any system: a disagreement whose names were not kept (written before
+    // they were saved for the person's choice) is asked again once, so the
+    // names get saved; the note that leaves is marked and settles it.
+    assert_eq!(ask(&note("N64", unmarked)), Some(PriorAttempt::RetryDue));
     assert_eq!(
         ask(&note(
             crate::dat::dim_contents::PLATFORM,

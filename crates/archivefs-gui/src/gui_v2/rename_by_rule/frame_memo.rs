@@ -23,6 +23,9 @@ use super::RuleState;
 pub(super) const COUNTS_BEHIND: &str =
     "Still counting: some of these numbers are a few seconds behind.";
 pub(super) const COUNTS_CURRENT: &str = "These numbers are up to date.";
+/// While a preview still adds games: never "up to date" (owner 2027-01-02).
+pub(super) const COUNTS_SO_FAR: &str =
+    "These numbers cover only the games listed so far. They grow until the preview is finished.";
 
 /// Lists shorter than this are answered fresh every frame.
 pub(super) const LONG_LIST: usize = 5_000;
@@ -214,8 +217,12 @@ impl RuleState {
     }
 
     /// Whether the counts shown are final. On a long list it is always said,
-    /// so that the page does not move when it changes.
+    /// so that the page does not move when it changes; on any list while a
+    /// preview still adds games to it.
     pub(super) fn counts_line(&self) -> Option<&'static str> {
+        if self.progress().is_some() {
+            return Some(COUNTS_SO_FAR);
+        }
         (self.rows.len() >= LONG_LIST).then(|| {
             if self.behind_said.get() {
                 COUNTS_BEHIND

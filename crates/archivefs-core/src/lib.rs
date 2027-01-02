@@ -298,6 +298,7 @@ pub use database::{
     restore_archived, verify_backup,
 };
 pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
+pub use database::{CHOICES_DAMAGED, SavedNameCandidates};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,

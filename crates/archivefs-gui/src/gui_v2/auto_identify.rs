@@ -60,6 +60,9 @@ pub(super) const ANYWAY: &str = "Identify now anyway";
 /// The switch for a game EmuWiz cannot see, in the header of every page.
 pub(super) const GAMING_MODE_ON: &str = "Gaming mode";
 pub(super) const GAMING_MODE_OFF: &str = "End";
+/// Beside the gaming mode button while EmuWiz itself found a reason to wait.
+pub(super) const PAUSED_BUSY: &str = "Paused: busy";
+pub(super) const PAUSED_GAME: &str = "Paused: game on";
 
 /// How long gaming mode can be switched on for.
 pub(super) fn gaming_mode_choices() -> [(
@@ -857,8 +860,8 @@ impl State {
                 .split_once("in ")
                 .map(|(_, time)| time.trim_end_matches(')'));
             let text = match left {
-                Some(time) => format!("● Gaming mode on · {time} left"),
-                None => "● Gaming mode on".to_string(),
+                Some(time) => format!("Gaming mode on · {time} left"),
+                None => "Gaming mode on".to_string(),
             };
             ui.label(
                 egui::RichText::new(text)
@@ -866,36 +869,41 @@ impl State {
                     .color(egui::Color32::from_rgb(0xf5, 0xc5, 0x42)),
             )
             .on_hover_text(format!("Heavy background work is paused.\n{meanwhile}"));
-        } else if let Some(game) = self.gaming.as_deref() {
-            // Found by EmuWiz itself: say so, nothing to switch. A stream
-            // on a busy computer is not called a game.
-            if archivefs_core::dat::gaming_guard::is_busy_stream(game) {
-                ui.weak("● Paused while this computer is busy")
-                    .on_hover_text(format!(
-                        "Heavy background work waits {}\n{meanwhile}",
-                        archivefs_core::dat::gaming_guard::paused_because(game)
-                    ));
-            } else {
-                ui.weak("● Paused for your game").on_hover_text(format!(
-                    "{game} is running, so heavy background work waits.\n{meanwhile}"
-                ));
-            }
-        } else {
-            ui.menu_button(GAMING_MODE_ON, |ui| {
-                ui.label("Pause heavy background work for:");
-                for (label, long) in gaming_mode_choices() {
-                    if ui.button(label).clicked() {
-                        self.set_gaming_mode(Some(long), now);
-                        ui.close();
-                    }
+            return;
+        }
+        ui.menu_button(GAMING_MODE_ON, |ui| {
+            ui.label("Pause heavy background work for:");
+            for (label, long) in gaming_mode_choices() {
+                if ui.button(label).clicked() {
+                    self.set_gaming_mode(Some(long), now);
+                    ui.close();
                 }
-                ui.separator();
-                ui.weak(meanwhile.as_str());
-            })
-            .response
-            .on_hover_text(
-                "For a game EmuWiz cannot see by itself, such as one on another computer that uses these drives.",
-            );
+            }
+            ui.separator();
+            ui.weak(meanwhile.as_str());
+        })
+        .response
+        .on_hover_text(
+            "For a game EmuWiz cannot see by itself, such as one on another computer that uses these drives.",
+        );
+        // Found by EmuWiz itself: said beside the button, short enough for the
+        // header. A stream on a busy computer is not called a game.
+        if let Some(game) = self.gaming.as_deref().filter(|_| !self.allowed_beside()) {
+            let (text, why) = if archivefs_core::dat::gaming_guard::is_busy_stream(game) {
+                (
+                    PAUSED_BUSY,
+                    format!(
+                        "Heavy background work waits {}",
+                        archivefs_core::dat::gaming_guard::paused_because(game)
+                    ),
+                )
+            } else {
+                (
+                    PAUSED_GAME,
+                    format!("{game} is running, so heavy background work waits."),
+                )
+            };
+            ui.weak(text).on_hover_text(format!("{why}\n{meanwhile}"));
         }
     }
 
@@ -1103,12 +1111,24 @@ impl State {
             if self.stopped_for_session && self.counts_stale {
                 text.push_str(" Counted before you paused; Resume counts again.");
             }
+            if let Some(damaged) = self.choices_damaged() {
+                text = format!("{damaged} Counted before that: {text}");
+            }
             return Some(text);
         }
         if self.counts_receiver.is_some() && !self.stopped_for_session {
             return Some("Counting your collection…".into());
         }
-        self.counts_error.as_ref().map(|_| LIBRARY_AWAY.to_string())
+        self.counts_error.as_ref()?;
+        Some(self.choices_damaged().unwrap_or(LIBRARY_AWAY).to_string())
+    }
+
+    /// The library is there, but the small file with the choices of name is
+    /// damaged: what it says itself, with what to do.
+    fn choices_damaged(&self) -> Option<&str> {
+        use archivefs_core::CHOICES_DAMAGED;
+        let error = self.counts_error.as_deref()?;
+        error.find(CHOICES_DAMAGED).map(|at| &error[at..])
     }
 
     /// The collection is being counted right now (the first count or a fresh one). The status bar
@@ -1796,13 +1816,13 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.ready_to_check > 0 {
         parts.push(format!(
-            "{} not checked yet and ready",
+            "{} awaiting first check, ready",
             count(a.ready_to_check)
         ));
     }
     if a.tried_again_later > 0 {
         parts.push(format!(
-            "{} not checked yet, tried again by itself",
+            "{} awaiting first check, tried again by itself",
             count(a.tried_again_later)
         ));
     }
@@ -1871,7 +1891,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if b.tried_again_later > 0 {
             why.push(format!(
-                "{} not checked yet, tried again by itself",
+                "{} awaiting first check, tried again by itself",
                 count(b.tried_again_later)
             ));
         }

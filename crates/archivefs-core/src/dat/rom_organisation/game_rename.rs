@@ -296,17 +296,77 @@ const EXTRA_COPY_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Why a plan entry was refused: its conflict, except that a name held by a
 /// file with exactly the same bytes is an extra copy, which needs no decision.
-fn refusal_kind(entry: &super::model::OrganisationPlanEntry, source: &Path) -> Option<RefusalKind> {
+fn refusal_kind(
+    database: &crate::Database,
+    entry: &super::model::OrganisationPlanEntry,
+    source: &Path,
+) -> Option<RefusalKind> {
     let conflict = entry.conflict?;
     if conflict == super::model::ConflictKind::DestinationExists {
-        if same_bytes_elsewhere(source, &entry.destination_path) {
-            return Some(RefusalKind::ExtraCopy);
-        }
-        if same_size_over_limit(source, &entry.destination_path) {
-            return Some(RefusalKind::PossibleExtraCopy);
+        let destination = &entry.destination_path;
+        // Over the comparing limit a copy is never called one here: a
+        // clean-up could not prove it, so Duplicates gets the pair to read.
+        let over_limit = same_size_over_limit(source, destination);
+        match same_by_saved_checks(database, source, destination) {
+            Some(false) => {}
+            _ if over_limit => return Some(RefusalKind::PossibleExtraCopy),
+            Some(true) => return Some(RefusalKind::ExtraCopy),
+            None if same_bytes_elsewhere(source, destination) => {
+                return Some(RefusalKind::ExtraCopy);
+            }
+            None => {}
         }
     }
     Some(RefusalKind::Conflict(conflict))
+}
+
+/// Whether two different files hold the same bytes by what their last checks
+/// read: the SHA-1 of each whole file, while neither changed since. `None`
+/// when either has no such check: only reading them tells. It decides what the
+/// list SAYS; a clean-up compares both files again before it names a copy
+/// ([`super::name_sources::RuleRow::extra_copy`]).
+fn same_by_saved_checks(database: &crate::Database, first: &Path, second: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let plain = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|found| found.is_file())
+    };
+    let (a, b) = (plain(first)?, plain(second)?);
+    if a.dev() == b.dev() && a.ino() == b.ino() {
+        return Some(false);
+    }
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    Some(saved_sha1(database, first)? == saved_sha1(database, second)?)
+}
+
+/// The SHA-1 of the whole file at `path` as its saved checks recorded it, when
+/// every check that read the file as it is now agrees on it.
+fn saved_sha1(database: &crate::Database, path: &Path) -> Option<String> {
+    use crate::dat::library_identity_summary::DiscFileState;
+    let id = database
+        .find_archive_id_by_absolute_path(path)
+        .ok()
+        .flatten()?;
+    let mut found: Option<String> = None;
+    for saved in database.library_dat_identities_for_item(id).ok()? {
+        if !saved.disc_members.is_empty()
+            || saved.file_state_for_path(path) != DiscFileState::Unchanged
+        {
+            continue;
+        }
+        let Some(sha1) = saved.audited_hashes.sha1.as_deref() else {
+            continue;
+        };
+        let sha1 = sha1.to_ascii_lowercase();
+        if found.as_ref().is_some_and(|earlier| *earlier != sha1) {
+            return None;
+        }
+        found = Some(sha1);
+    }
+    found
 }
 
 /// Two different plain files of the same size, over the comparing limit:
@@ -324,6 +384,15 @@ fn same_size_over_limit(first: &Path, second: &Path) -> bool {
         && a.len() == b.len()
         && a.len() > EXTRA_COPY_LIMIT
         && !(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+/// How much is read of one file before the other, when two are compared.
+const PIECE: usize = 4 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// How many pairs of files this thread read to compare them.
+    pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// True only when both are plain files, are not the same file, and hold the
@@ -346,7 +415,11 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
     let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(first), std::fs::File::open(second)) else {
         return false;
     };
-    let (mut left, mut right) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    #[cfg(test)]
+    COMPARED.with(|compared| compared.set(compared.get() + 1));
+    // Large pieces: two files of one spinning disk are read in turn, and every
+    // change from one to the other moves its head.
+    let (mut left, mut right) = (vec![0u8; PIECE], vec![0u8; PIECE]);
     loop {
         let Ok(n) = x.read(&mut left) else {
             return false;
@@ -2748,7 +2821,7 @@ fn preview_refusing(
             .clone()
             .unwrap_or_else(|| format!("{:?}", entry.status));
         return Err(Refusal {
-            kind: refusal_kind(entry, source),
+            kind: refusal_kind(database, entry, source),
             reason: format!("This rename cannot be done: {reason}. Nothing was changed."),
         });
     }
@@ -2818,7 +2891,7 @@ fn preview_refusing(
         .filter(|entry| entry.status != OrganisationStatus::Suggested)
     {
         return Err(Refusal {
-            kind: refusal_kind(entry, source),
+            kind: refusal_kind(database, entry, source),
             reason: format!(
                 "{}. Nothing was changed.",
                 entry
