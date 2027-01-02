@@ -2263,16 +2263,27 @@ fn load_last_count_at(
     LastCount::load(path)
 }
 
+/// Which games a pass is for.
+struct Reach {
+    include_remote: bool,
+    include_local_archives: bool,
+    /// The system the person asked for; `None`: every system.
+    system: Option<String>,
+}
+
 fn production_pass(
     cancel: &AtomicBool,
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
     person_stop: &AtomicBool,
-    include_remote: bool,
-    include_local_archives: bool,
-    system: Option<&str>,
+    reach: &Reach,
 ) -> Result<AutoPassReport, String> {
+    let Reach {
+        include_remote,
+        include_local_archives,
+        ref system,
+    } = *reach;
     crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
     archivefs_core::phase_log::begin("identification pass");
@@ -2306,7 +2317,7 @@ fn production_pass(
     };
     // One system the person asked for: its own plan, to its end; the plans of
     // the automatic passes are neither used nor filled.
-    if let Some(system) = system {
+    if let Some(system) = system.as_deref() {
         let stopped = || person_stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed);
         let mut plan = match AutoPassPlans::for_system(&database, &inputs, system, cancel) {
             Ok(plan) => Some(plan),
@@ -2681,21 +2692,14 @@ impl super::App {
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
             let person_stop = self.auto_identify.person_stop_for_pass();
-            let include_remote = self.auto_identify.include_remote;
-            let include_local_archives = self.auto_identify.include_local_archives;
-            let system = self.auto_identify.begin_system();
+            let reach = Reach {
+                include_remote: self.auto_identify.include_remote,
+                include_local_archives: self.auto_identify.include_local_archives,
+                system: self.auto_identify.begin_system(),
+            };
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
-                    production_pass(
-                        cancel,
-                        others,
-                        progress,
-                        &plans,
-                        &person_stop,
-                        include_remote,
-                        include_local_archives,
-                        system.as_deref(),
-                    )
+                    production_pass(cancel, others, progress, &plans, &person_stop, &reach)
                 });
         }
     }
