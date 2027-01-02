@@ -235,6 +235,8 @@ fn can_be_checked(platform: &str, tally: &Tally) -> bool {
 }
 
 pub(super) const NUMBERS_FOLLOW: &str = "The numbers follow when this check is done.";
+/// Beside a check whose results the numbers above do not hold yet.
+pub(super) const NUMBERS_BEFORE: &str = "The numbers above are from before this check.";
 
 /// Whether setting up a catalogue helps this system. Arcade sets always start
 /// from there.
@@ -721,6 +723,14 @@ impl App {
         {
             // The first count of the collection waits for this check.
             ui.weak(NUMBERS_FOLLOW);
+        } else if self.auto_identify.counts.is_some()
+            && match &check {
+                Some(SystemCheck::Running { .. }) => true,
+                Some(SystemCheck::Ended(_)) => self.auto_identify.counting_again(),
+                _ => false,
+            }
+        {
+            ui.weak(NUMBERS_BEFORE);
         }
         let away = out_of_reach_words(tally.out_of_reach);
         if !away.is_empty() {
