@@ -420,6 +420,15 @@ pub fn chosen_game_in_folder(folder: &Path) -> Option<String> {
         .map(|choice| choice.option_id)
 }
 
+/// The game Play starts from `folder`: where it holds several, the one the
+/// player chose. For everything that is about that one game.
+pub fn detect_chosen_game_with_executable(
+    folder: &Path,
+    executable: &Path,
+) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
+    detect_game_to_play(folder, executable).0
+}
+
 /// The game to play from a folder, and every game in it where there are
 /// several. The player's choice counts only while ScummVM still finds it.
 pub(crate) fn detect_game_to_play(
@@ -4296,6 +4305,9 @@ exit 0
             assert_eq!(linked().archive_path, link);
             assert_eq!(linked().verified_scummvm_game_id(), Some(id));
             assert_eq!(report(&marked).verified_scummvm_game_id(), Some(id));
+            // The trainer page asks this.
+            let game = detect_chosen_game_with_executable(&marked, &detector).unwrap();
+            assert_eq!(format!("{}:{}", game.engine_id, game.game_id), id);
         }
         TEST_EXECUTABLE.set(None);
         choose_game_in_folder(&marked, "sci:gone").unwrap();
