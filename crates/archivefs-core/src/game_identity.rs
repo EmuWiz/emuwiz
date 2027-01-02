@@ -696,6 +696,14 @@ pub struct IdentityProvenance {
     pub method: String,
 }
 
+impl IdentityEvidence {
+    /// Whether this fact names the real folder of a linked game on purpose:
+    /// one of several games in a folder, between which the player chooses.
+    pub fn names_the_real_folder(&self) -> bool {
+        self.provenance.method == SCUMMVM_IN_FOLDER
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityEvidence {
     pub kind: IdentityKind,
@@ -8031,7 +8039,8 @@ pub fn inspect_scummvm_directory_with_executable(
 }
 
 /// Evidence of one of several games in a folder; its diagnostic is the title.
-const SCUMMVM_IN_FOLDER: &str = "installed ScummVM --detect: one of several games in this folder";
+pub const SCUMMVM_IN_FOLDER: &str =
+    "installed ScummVM --detect: one of several games in this folder";
 
 fn apply_scummvm_detection(
     report: &mut GameIdentityReport,

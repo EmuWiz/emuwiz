@@ -109,10 +109,14 @@ pub(super) fn show_with(
                     saved_text(&fact.provenance.method)
                 ));
                 if fact.provenance.archive_path != report.archive_path {
-                    ui.label(format!(
-                        "Recorded source: {} — attribution is inconsistent with the selected file.",
-                        saved_text(&fact.provenance.archive_path.to_string_lossy())
-                    ));
+                    let source = saved_text(&fact.provenance.archive_path.to_string_lossy());
+                    ui.label(if fact.names_the_real_folder() {
+                        format!("Real folder: {source}")
+                    } else {
+                        format!(
+                            "Recorded source: {source} — attribution is inconsistent with the selected file."
+                        )
+                    });
                 }
                 if let Some(member) = &fact.provenance.member_path {
                     ui.label(format!(
