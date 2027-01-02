@@ -211,8 +211,20 @@ pub(super) struct MediaIndex {
     /// A picture folder the person set up is not there now (an unplugged
     /// drive): what is missing may be in it.
     pub(super) folder_away: bool,
+    pub(super) romm_list: RommList,
     /// Covers found since, a link for each batch.
     found: std::sync::OnceLock<Box<FoundCovers>>,
+}
+
+/// Whether RomM's saved list on this computer could be used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RommList {
+    /// There is none.
+    #[default]
+    Absent,
+    Read,
+    /// There is one, and it could not be read or checked.
+    Unreadable,
 }
 
 struct FoundCovers {
@@ -875,6 +887,7 @@ impl MediaIndex {
                 .unwrap_or_default();
             match IdentitySourceApi::new(&root, IdentityProvider::Romm).open_cache(None) {
                 Ok(cache) => {
+                    index.romm_list = RommList::Read;
                     index.server = cache.server_id.clone();
                     for record in cache.records {
                         if let Some(path) = record.archivefs_path.clone()
@@ -887,10 +900,15 @@ impl MediaIndex {
                         records.remove(path);
                     }
                 }
-                Err(error) => index.warnings.push(super::plain_words::with_technical(
-                    "RomM's saved list could not be checked, so its pictures are not used for now.",
-                    &format!("{error:?}"),
-                )),
+                Err(error) => {
+                    if error != archivefs_core::identity_source::cache::CacheRefusal::Missing {
+                        index.romm_list = RommList::Unreadable;
+                    }
+                    index.warnings.push(super::plain_words::with_technical(
+                        "RomM's saved list could not be checked, so its pictures are not used for now.",
+                        &format!("{error:?}"),
+                    ));
+                }
             }
         } else {
             index

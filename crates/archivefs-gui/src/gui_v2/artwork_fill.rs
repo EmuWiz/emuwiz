@@ -7,7 +7,7 @@
 use super::App;
 use super::get_artwork::{Catalogues, Refusals, back_off_seconds, evidence_with, finished};
 use super::library::Library;
-use super::media_sources::{Kind, MediaIndex};
+use super::media_sources::{Kind, MediaIndex, RommList, Source};
 use archivefs_core::PersistedArchive;
 use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, Provider};
 use archivefs_core::metadata_engine::{
@@ -49,6 +49,7 @@ const SHOW_EVERY: Duration = Duration::from_secs(60);
 const PASSED: &str = "artwork-fill-passed.txt";
 const WAITING: &str = "artwork-fill.json";
 const ADDED: &str = "artwork-fill-added.jsonl";
+const FROM_ROMM: &str = "artwork-fill-romm.txt";
 /// Between two looks for a running game.
 const GAME_LOOK: Duration = Duration::from_secs(10);
 /// A provider's pause up to this long is waited for with the game in hand:
@@ -294,13 +295,14 @@ fn pass(
 }
 
 /// Verified games with no cover from any source, not asked about yet.
-/// Left out: a game whose own folders are away, and one whose automatic cover
-/// the person removed.
+/// Left out: a game whose own folders are away, one that waits for RomM's
+/// list, and one whose automatic cover the person removed.
 fn wanted(
     library: &Library,
     index: &MediaIndex,
     kept: &Kept,
     added: &Added,
+    romm: &Romm,
 ) -> Vec<PersistedArchive> {
     let away = index.late.get().map(|late| &late.not_looked);
     library
@@ -310,6 +312,7 @@ fn wanted(
             game.dat_exact_hashes.is_some()
                 && index.source(game.archive.id, Kind::Cover).is_none()
                 && !away.is_some_and(|away| away.contains(&game.archive.id))
+                && !romm.holds(&game.archive.absolute_path)
                 && !added
                     .get(&game.archive.absolute_path)
                     .is_some_and(|entry| entry.undone)
@@ -319,14 +322,97 @@ fn wanted(
         .collect()
 }
 
-fn without_cover(library: &Library, index: &MediaIndex) -> usize {
+/// The games that may have a cover in RomM's saved list while it cannot be
+/// read.
+#[derive(Debug, PartialEq)]
+enum Romm {
+    HoldsNone,
+    /// The games that had their cover from it when it was last read.
+    Holds(HashSet<u64>),
+    /// It was never read here, so nothing is known about any game.
+    HoldsAll,
+}
+
+impl Romm {
+    /// `covered` is asked only while the list can be read, and remembered for
+    /// the day it cannot.
+    fn now(
+        root: &Path,
+        list: RommList,
+        go_on_without: bool,
+        covered: impl FnOnce() -> Vec<u64>,
+    ) -> Result<Self, String> {
+        let file = root.join(FROM_ROMM);
+        let known = std::fs::read_to_string(&file).ok();
+        if list == RommList::Read {
+            let mut covered = covered();
+            covered.sort_unstable();
+            let text: String = covered
+                .iter()
+                .map(|hash| format!("{hash:016x}\n"))
+                .collect();
+            if known.as_deref() != Some(text.as_str()) {
+                let next = file.with_extension("txt.new");
+                std::fs::create_dir_all(root)
+                    .and_then(|()| std::fs::write(&next, text))
+                    .and_then(|()| std::fs::rename(&next, &file))
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok(Self::HoldsNone);
+        }
+        if go_on_without {
+            return Ok(Self::HoldsNone);
+        }
+        Ok(match (known, list) {
+            (Some(known), _) => Self::Holds(
+                known
+                    .lines()
+                    .filter_map(|line| u64::from_str_radix(line, 16).ok())
+                    .collect(),
+            ),
+            (None, RommList::Unreadable) => Self::HoldsAll,
+            // RomM was never set up, or never read: there is nothing to wait
+            // for.
+            (None, _) => Self::HoldsNone,
+        })
+    }
+
+    fn holds(&self, game: &Path) -> bool {
+        match self {
+            Self::HoldsNone => false,
+            Self::Holds(games) => games.contains(&mark(game)),
+            Self::HoldsAll => true,
+        }
+    }
+}
+
+/// Games whose cover comes from RomM's saved list.
+fn covered_by_romm(library: &Library, index: &MediaIndex) -> Vec<u64> {
+    library
+        .games
+        .iter()
+        .filter(|game| {
+            matches!(
+                index.source(game.archive.id, Kind::Cover),
+                Some(Source::Remote { .. })
+            )
+        })
+        .map(|game| mark(&game.archive.absolute_path))
+        .collect()
+}
+
+/// Verified games without a cover: all of them, and those held for RomM.
+fn without_cover(library: &Library, index: &MediaIndex, romm: &Romm) -> (usize, usize) {
     library
         .games
         .iter()
         .filter(|game| {
             game.dat_exact_hashes.is_some() && index.source(game.archive.id, Kind::Cover).is_none()
         })
-        .count()
+        .fold((0, 0), |(all, held), game| {
+            let waits = romm.holds(&game.archive.absolute_path);
+            (all + 1, held + usize::from(waits))
+        })
 }
 
 /// What was added for one game, so that it can be taken away again. Written
@@ -506,10 +592,60 @@ pub(super) fn show_added(ui: &mut egui::Ui, game: &Path) {
 struct Numbers {
     /// Verified games without a cover.
     without: usize,
+    /// Of those, waiting for RomM's saved list.
+    held: usize,
     looked: usize,
     /// Requests sent for the games looked up.
     requests: u32,
     daily_total: Option<u32>,
+}
+
+/// The providers that may be asked, and those that were.
+static ASKED: Mutex<(Vec<Provider>, Vec<Provider>)> = Mutex::new((Vec::new(), Vec::new()));
+
+fn asked() -> std::sync::MutexGuard<'static, (Vec<Provider>, Vec<Provider>)> {
+    ASKED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A provider without its key, or that does not know the system, is not asked.
+fn note_asked(report: &ScrapeReport) {
+    let mut asked = asked();
+    for (provider, step) in &report.steps {
+        let was_asked = matches!(
+            step,
+            ProviderStep::Used {
+                new_lookup: true,
+                ..
+            } | ProviderStep::Suggested { .. }
+                | ProviderStep::NotFound
+                | ProviderStep::RateLimited { .. }
+                | ProviderStep::Unavailable { .. }
+        );
+        if was_asked && *provider != Provider::Romm && !asked.1.contains(provider) {
+            asked.1.push(*provider);
+        }
+    }
+}
+
+fn asked_words(may: &[Provider], were: &[Provider]) -> Option<String> {
+    let names = |providers: &[Provider]| {
+        providers
+            .iter()
+            .map(|provider| provider.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !were.is_empty() {
+        return Some(format!("Asking: {}.", names(were)));
+    }
+    (!may.is_empty()).then(|| {
+        format!(
+            "May ask: {}. One that needs a key is asked only when you have saved it.",
+            names(may)
+        )
+    })
 }
 
 static NUMBERS: Mutex<Option<Numbers>> = Mutex::new(None);
@@ -596,12 +732,21 @@ fn run(
     let root = engine_root()?;
     let added = read_added(&root);
     show_all(&added);
-    let settings = CatchUpSettings::load(&root);
-    let without = without_cover(&library, &index);
+    let mut settings = CatchUpSettings::load(&root);
+    if index.romm_list == RommList::Read && settings.without_romm {
+        // It is back: the next time it cannot be read is a new question.
+        settings.without_romm = false;
+        settings.save(&root)?;
+    }
+    let romm = Romm::now(&root, index.romm_list, settings.without_romm, || {
+        covered_by_romm(&library, &index)
+    })?;
+    let (without, held) = without_cover(&library, &index, &romm);
     // The pace measured before still holds.
     let before = numbers().unwrap_or_default();
     *numbers() = Some(Numbers {
         without,
+        held,
         daily_total: settings.daily_total,
         ..before
     });
@@ -617,12 +762,13 @@ fn run(
         say("No provider may be asked for missing covers.".into());
         return Ok(Ended::Done);
     }
+    asked().0.clone_from(&asked_with);
     let started = now_unix();
     let mut kept = Kept::open(&root, &asked_with, started, policy.not_found_seconds())?;
     if kept.put.not_before > started {
         return Ok(Ended::NotBefore(kept.put.not_before));
     }
-    let games = wanted(&library, &index, &kept, &added);
+    let games = wanted(&library, &index, &kept, &added, &romm);
     drop(added);
     // Not held on to for the hours this can take.
     drop((library, index));
@@ -739,6 +885,7 @@ fn run(
                             None,
                         ) {
                             Ok(report) => {
+                                note_asked(&report);
                                 let mut held = AggregationInput::default();
                                 let mut answers = Vec::new();
                                 if let Ok(record) = store.load(&report.key) {
@@ -946,6 +1093,24 @@ impl App {
         let before = settings.clone();
         ui.group(|ui| {
             ui.label(numbers.words());
+            let providers = {
+                let asked = asked();
+                asked_words(&asked.0, &asked.1)
+            };
+            if let Some(providers) = providers.filter(|_| settings.may_run()) {
+                ui.label(providers);
+            }
+            if numbers.held > 0 && !settings.without_romm {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "{} of them wait for RomM's saved list, which cannot be read now.",
+                        super::browse_play::thousands(numbers.held)
+                    ));
+                    if ui.button("Go on without it").clicked() {
+                        settings.without_romm = true;
+                    }
+                });
+            }
             let line = line();
             if !settings.enabled {
                 ui.label("Stopped. Nothing is looked up automatically.");
@@ -1296,5 +1461,33 @@ mod tests {
             read_added(root.path()).into_values().collect::<Vec<_>>(),
             [entry(Some("/store/1.png"), &[Provider::Igdb])]
         );
+    }
+
+    #[test]
+    fn only_games_romm_had_a_cover_for_wait_while_its_list_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (had, other) = (Path::new("/fixture/1.gba"), Path::new("/fixture/2.gba"));
+        let now = |list, without| Romm::now(root, list, without, || vec![mark(had)]).unwrap();
+        // Never read here: nothing is known, so every game waits.
+        assert_eq!(now(RommList::Unreadable, false), Romm::HoldsAll);
+        // No RomM at all: nothing waits.
+        assert_eq!(now(RommList::Absent, false), Romm::HoldsNone);
+        assert_eq!(now(RommList::Read, false), Romm::HoldsNone);
+        for list in [RommList::Unreadable, RommList::Absent] {
+            let romm = now(list, false);
+            assert!(romm.holds(had) && !romm.holds(other), "{list:?}");
+        }
+        assert!(!now(RommList::Unreadable, true).holds(had));
+    }
+
+    #[test]
+    fn the_card_names_the_providers_that_were_asked() {
+        let may = [Provider::LibretroThumbnails, Provider::SteamGridDb];
+        assert_eq!(asked_words(&[], &[]), None);
+        assert!(asked_words(&may, &[]).unwrap().starts_with("May ask: "));
+        let said = asked_words(&may, &may[..1]).unwrap();
+        assert!(!said.contains(may[1].label()), "{said}");
+        assert!(said.contains(may[0].label()), "{said}");
     }
 }

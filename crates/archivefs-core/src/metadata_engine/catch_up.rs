@@ -27,6 +27,10 @@ pub struct CatchUpSettings {
     /// waits for the next day; `None` is no limit of its own.
     #[serde(default = "daily_total")]
     pub daily_total: Option<u32>,
+    /// RomM's saved list cannot be read, and the person said to go on without
+    /// it. Over as soon as it can be read again.
+    #[serde(default)]
+    pub without_romm: bool,
 }
 
 /// What [`CatchUpSettings::daily_total`] is until the person changes it.
@@ -47,6 +51,7 @@ impl Default for CatchUpSettings {
             paused: false,
             daily_limits: BTreeMap::new(),
             daily_total: daily_total(),
+            without_romm: false,
         }
     }
 }
