@@ -2262,9 +2262,14 @@ enum Seen {
     NotWhole,
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
-    /// The catalogue was usable and the game was read, or its format is not
-    /// one the catalogue lists: no match, but no negative either.
+    /// The catalogue was usable and the game was read: no match, but no
+    /// negative either.
     NoEntry,
+    /// The catalogue names no file of this kind, so the game was set aside
+    /// before anything was read. Like [`Self::NoEntry`] beside other answers;
+    /// when every catalogue of the system says it, that is the answer
+    /// ([`NO_LIST_NAMES_FORMAT`]).
+    FormatNotListed,
     /// The game could not be (fully) read or checked against it.
     Unsettled(String),
 }
@@ -2294,13 +2299,9 @@ impl Seen {
         };
         if reason == EXACT_NOT_WHOLE {
             Self::NotWhole
-        } else if [
-            NOT_IN_CATALOGUE_FORMATS,
-            MEMBERS_WITHOUT_RESULT,
-            NO_DEFINITIVE_RESULT,
-        ]
-        .contains(&reason)
-        {
+        } else if reason == NOT_IN_CATALOGUE_FORMATS {
+            Self::FormatNotListed
+        } else if [MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT].contains(&reason) {
             Self::NoEntry
         } else {
             Self::Unsettled(reason.to_string())
@@ -2317,6 +2318,14 @@ const CATALOGUES_DISAGREE: &str = "Catalogues of the system name it differently:
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
+/// Every catalogue of the system set the game aside unread, because none
+/// names a file of its kind (an Amiga hard-disk image, say). Kept apart from
+/// the sentence above (owner, 2027-01-01: "Distinguish unsupported formats
+/// from genuinely unchecked games."): nothing was compared and no check of
+/// these catalogues can say more, so a page shows "no installed catalogue
+/// lists this kind of file", not "could not be settled".
+pub(crate) const NO_LIST_NAMES_FORMAT: &str =
+    "Format not represented by any catalogue of the system";
 /// Reworded, too: 7z archives with a packed list of contents gave this answer
 /// before EmuWiz could read them, and are read once more.
 const NO_USABLE_EVIDENCE: &str = "it gave nothing to compare with";
@@ -2457,6 +2466,7 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         NO_DEFINITIVE_RESULT,
         ONLY_CRC_MATCH,
         NO_CATALOGUE_DEFINITIVE,
+        NO_LIST_NAMES_FORMAT,
     ]
     .contains(&reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
@@ -3077,6 +3087,9 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         })
         .collect();
     let Some(first) = negatives.first() else {
+        if !seen.is_empty() && seen.iter().all(|s| matches!(s, Seen::FormatNotListed)) {
+            return Settled::Unsettled(NO_LIST_NAMES_FORMAT.into());
+        }
         return Settled::Unsettled(NO_CATALOGUE_DEFINITIVE.into());
     };
     if first.audit_file.is_none() && first.disc_members.is_empty() {
