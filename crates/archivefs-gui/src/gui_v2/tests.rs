@@ -2553,9 +2553,12 @@ fn gui_v2_mods_page_is_native_and_keeps_cheats_separate() {
     app.router.current = Route::Section(Section::Mods);
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
     assert!(strings.iter().any(|value| value == "Mods & Patches"));
-    assert!(strings.iter().any(|value| value == "Available packages"));
-    assert!(strings.iter().any(|value| value == "Recorded changes"));
-    assert!(strings.iter().any(|value| value == "Conflicts"));
+    assert!(strings.iter().any(|value| value == "This game"));
+    assert!(strings.iter().any(|value| value == "Texture packs"));
+    // Parts of a picked game's one view, not places of their own any more.
+    for gone in ["Available packages", "Recorded changes", "Conflicts"] {
+        assert!(!strings.iter().any(|value| value == gone), "{gone}");
+    }
     assert!(strings.iter().any(|value| value == "Cheats"));
     assert!(!strings.iter().any(|value| value.contains("legacy handoff")));
 }
@@ -2573,7 +2576,6 @@ fn gui_v2_a_zipped_saturn_game_offers_patching_in_mods_and_patches() {
         game: 9,
     };
     own_library_database();
-    let _ = click_label(&context, &mut app, [1280.0, 2600.0], "Available packages");
     let strings = text(&frame(&context, &mut app, [1280.0, 2600.0]));
     for expected in ["Patch this game", "Check this patch"] {
         assert!(strings.iter().any(|value| value == expected), "{expected}");

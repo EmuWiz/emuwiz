@@ -32,16 +32,9 @@ use crate::ui::theme;
 fn tab_explanation(tab: Tab) -> &'static str {
     match tab {
         Tab::Installed => {
-            "What is already applied to this game, what collides, and what can be added, in one view."
+            "Everything that can change this game: its enhancements, cheats, installed mods and what can be added."
         }
-        Tab::Add => {
-            "Patches, translations and fixes you can add. Each one is previewed before anything changes."
-        }
-        Tab::Stack => "Everything EmuWiz has changed for this game, with Undo for each change.",
-        Tab::Conflicts => {
-            "Changes that touch the same part of a game, so you can see which one wins."
-        }
-        Tab::Activation => "Switch an installed change on or off without removing it.",
+        Tab::Activation => "Switch RPCS3's own patches for this game on or off.",
         Tab::TexturePacks => "Replacement pictures (HD textures) for emulators that support them.",
         Tab::Cheats => "Cheat codes for this game, and whether each can be switched on.",
         Tab::Catalogues => "The cheat collections EmuWiz can search, and which are up to date.",
@@ -56,9 +49,6 @@ mod tab_explanation_tests {
     fn every_workshop_tab_explains_itself_in_one_sentence() {
         for tab in [
             Tab::Installed,
-            Tab::Add,
-            Tab::Stack,
-            Tab::Conflicts,
             Tab::Activation,
             Tab::TexturePacks,
             Tab::Cheats,
@@ -74,9 +64,6 @@ mod tab_explanation_tests {
 enum Tab {
     #[default]
     Installed,
-    Add,
-    Stack,
-    Conflicts,
     Activation,
     TexturePacks,
     Cheats,
@@ -720,6 +707,41 @@ impl FinderEnd {
     }
 }
 
+/// The views of the page, in order. RPCS3's own patches are offered for a PS3
+/// game, and while that view is open.
+fn views(ps3: bool, open: Tab) -> impl Iterator<Item = (Tab, &'static str)> {
+    [
+        (Tab::Installed, "This game"),
+        (Tab::Cheats, "Cheats"),
+        (Tab::TexturePacks, "Texture packs"),
+        (Tab::Activation, "RPCS3 patches"),
+        (Tab::Catalogues, "Cheat catalogues"),
+    ]
+    .into_iter()
+    .filter(move |(tab, _)| *tab != Tab::Activation || ps3 || open == Tab::Activation)
+}
+
+/// The row that chooses what the page shows, above everything it shows.
+pub(super) fn choose_view(
+    ui: &mut egui::Ui,
+    state: &mut ModsPageState,
+    game: Option<&crate::gui_v2::library::Game>,
+) {
+    let open = state.tab;
+    ui.horizontal_wrapped(|ui| {
+        for (tab, label) in views(game.is_some_and(is_ps3), open) {
+            if ui
+                .selectable_label(open == tab, label)
+                .on_hover_text(tab_explanation(tab))
+                .clicked()
+            {
+                state.tab = tab;
+            }
+        }
+    });
+    ui.separator();
+}
+
 pub(super) fn show_mods_page(
     ui: &mut egui::Ui,
     state: &mut ModsPageState,
@@ -741,34 +763,6 @@ pub(super) fn show_mods_page(
     let mut destination = None;
     // The shared page scroller carries this page, so its title scrolls too.
     ui.vertical(|ui| {
-            widgets::workflow_header(
-                ui,
-                "Cheats & Mods workshop",
-                "Choose a game and inspect compatibility before reviewing a change. Browsing this workshop does not change game or emulator files.",
-            );
-
-            let tabs = [
-                (Tab::Installed, "This game"),
-                (Tab::Add, "Available packages"),
-                (Tab::Stack, "Recorded changes"),
-                (Tab::Conflicts, "Conflicts"),
-                (Tab::Activation, "Enable / disable"),
-                (Tab::TexturePacks, "Texture packs"),
-                (Tab::Cheats, "Cheats"),
-                (Tab::Catalogues, "Cheat catalogues"),
-            ];
-            ui.horizontal_wrapped(|ui| {
-                for (tab, label) in tabs {
-                    if ui
-                        .selectable_label(state.tab == tab, label)
-                        .on_hover_text(tab_explanation(tab))
-                        .clicked()
-                    {
-                        state.tab = tab;
-                    }
-                }
-            });
-            ui.separator();
             if state.history_worker.is_some() && !(state.tab == Tab::Cheats && selected_game.is_none()) {
                 ui.spinner();
                 ui.label("Reading change history in the background. You can keep browsing; previous results may be out of date.");
@@ -843,27 +837,11 @@ pub(super) fn show_mods_page(
                         ));
                     }
                 }
-                // A picked game's one view already holds its cheats and mods.
-                if selected_game.is_none() || state.tab != Tab::Installed {
-                    workshop_lanes(ui, &mut state.tab);
-                }
                 match state.tab {
                     // One view of the game: what is on it now, any two
                     // changes that collide, and what can be added.
                     Tab::Installed => {
                         installed(ui, state.history.as_ref(), &scope);
-                        if let Some(game) = selected_game {
-                            ui.horizontal_wrapped(|ui| {
-                                if is_ps3(game)
-                                    && ui.button("Switch RPCS3 patches on or off").clicked()
-                                {
-                                    state.tab = Tab::Activation;
-                                }
-                                if ui.button("Texture packs for this game").clicked() {
-                                    state.tab = Tab::TexturePacks;
-                                }
-                            });
-                        }
                         if has_conflicts(state.history.as_ref(), &scope) {
                             ui.add_space(theme::SPACE_SM);
                             conflicts(ui, state.history.as_ref(), &scope);
@@ -876,13 +854,6 @@ pub(super) fn show_mods_page(
                             destination = Some(route);
                         }
                     }
-                    Tab::Add => {
-                        if let Some(route) = available(ui, state, selected_game) {
-                            destination = Some(route);
-                        }
-                    }
-                    Tab::Stack => stack(ui, state.history.as_ref(), &scope),
-                    Tab::Conflicts => conflicts(ui, state.history.as_ref(), &scope),
                     Tab::Activation => {
                         destination = workflows.show_mod_activation(ui, selected_game, activity).or(destination.take());
                     }
@@ -1318,103 +1289,6 @@ fn selected_game_strip(ui: &mut egui::Ui, game: Option<&crate::gui_v2::library::
     });
 }
 
-fn workshop_lanes(ui: &mut egui::Ui, tab: &mut Tab) {
-    ui.label(
-        egui::RichText::new("Choose what to work on")
-            .size(theme::SECTION_TITLE_SIZE)
-            .strong(),
-    );
-    let available = ui.available_width();
-    let width = if available < 600.0 {
-        available
-    } else {
-        (available - ui.spacing().item_spacing.x) / 2.0
-    };
-    let layout = if available < 600.0 {
-        egui::Layout::top_down(egui::Align::Min)
-    } else {
-        egui::Layout::left_to_right(egui::Align::Min)
-    };
-    ui.with_layout(layout, |ui| {
-        lane_card(
-            ui,
-            width,
-            "Cheats",
-            "Gameplay codes for a particular game and emulator. Review compatibility first; a recognised code is not proof it works in-game.",
-            *tab == Tab::Cheats,
-            || *tab = Tab::Cheats,
-        );
-        lane_card(
-            ui,
-            width,
-            "Mods",
-            "Texture packs, patches and replacement files. Inspect local or provider-supplied packages before they touch an emulator folder.",
-            *tab != Tab::Cheats,
-            || *tab = Tab::Installed,
-        );
-    });
-}
-
-fn lane_card(
-    ui: &mut egui::Ui,
-    width: f32,
-    title: &str,
-    detail: &str,
-    selected: bool,
-    choose: impl FnOnce(),
-) {
-    let response = egui::Frame::new()
-        .fill(if selected {
-            theme::PRIMARY_ACTION.gamma_multiply(0.24)
-        } else {
-            theme::card_fill(ui)
-        })
-        .stroke(egui::Stroke::new(
-            if selected { 1.5_f32 } else { 1.0_f32 },
-            if selected {
-                theme::accent(ui)
-            } else {
-                theme::border_color(ui)
-            },
-        ))
-        .corner_radius(8)
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_width((width - 22.0).max(1.0));
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(if title == "Cheats" { "CODE" } else { "PATCH" })
-                            .color(theme::accent(ui))
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(title)
-                            .size(theme::SECTION_TITLE_SIZE)
-                            .strong(),
-                    );
-                });
-                ui.label(egui::RichText::new(detail).color(theme::muted(ui)));
-                ui.label(
-                    egui::RichText::new(if selected { "Selected" } else { "Open" }).color(
-                        if selected {
-                            theme::accent(ui)
-                        } else {
-                            theme::muted(ui)
-                        },
-                    ),
-                );
-            });
-        })
-        .response;
-    let response = response.interact(egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
-    theme::paint_focus_ring(ui, &response, response.rect, 8.0);
-    if response.clicked() {
-        choose();
-    }
-}
-
 pub(super) fn selected_identity(game: Option<&crate::gui_v2::library::Game>) -> Option<String> {
     game.and_then(|game| {
         game.archive
@@ -1564,12 +1438,12 @@ fn is_ps3(game: &crate::gui_v2::library::Game) -> bool {
     archivefs_core::canonical_platform_for_alias(&game.platform) == Some("PS3")
 }
 
-/// Whether two recorded changes to this game write the same place.
+/// Whether any recorded change to this game may collide with another.
 fn has_conflicts(history: Option<&ModHistory>, scope: &GameScope) -> bool {
     history.is_some_and(|history| {
         for_scope(history, scope)
             .iter()
-            .any(|receipt| !receipt.conflicts.is_empty())
+            .any(|receipt| !receipt.conflicts.is_empty() || !receipt.conflict_kinds.is_empty())
     })
 }
 
@@ -1586,6 +1460,9 @@ fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope)
         ui.label("Mods installed outside EmuWiz may not be recorded here.");
         ui.label("What you can add is listed below.");
         return;
+    }
+    if receipts.len() > 1 {
+        ui.label("The order of this list is not the order in which an emulator loads them.");
     }
     for receipt in receipts {
         ui.push_id(&receipt.transaction_id, |ui| {
@@ -1610,6 +1487,8 @@ fn receipt_card(ui: &mut egui::Ui, receipt: &ModReceiptSummary) {
                     widgets::StatusTone::Info
                 },
             );
+            // Only changes recorded for this very game are listed here.
+            super::game_changes::Fit::ThisVersion.chip(ui);
         });
         ui.label(format!(
             "{} · {} changed · {}",
@@ -1623,7 +1502,7 @@ fn receipt_card(ui: &mut egui::Ui, receipt: &ModReceiptSummary) {
         if !receipt.conflicts.is_empty() || !receipt.conflict_kinds.is_empty() {
             ui.colored_label(
                 egui::Color32::YELLOW,
-                "Two recorded changes may affect the same files. Review Conflicts and History before applying another package.",
+                "Two recorded changes may affect the same files. See Conflicts below before you add another package.",
             );
         }
         ui.label("This record shows what changed and whether you can undo it.");
@@ -1708,25 +1587,6 @@ fn add_package(
         Some(identity),
         &[],
     );
-}
-
-fn stack(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
-    ui.heading("Recorded changes");
-    ui.label("These are installation and undo records, not a live list of enabled mods or emulator load order. Already-undone changes remain visible in history.");
-    ui.label("Changing the order of these records would not change emulator precedence. Load-order editing is unavailable for these adapters.");
-    let Some(history) = history else { return };
-    let receipts = for_scope(history, scope);
-    if receipts.is_empty() {
-        ui.label(empty_reason(scope));
-    }
-    for (index, receipt) in receipts.into_iter().enumerate() {
-        ui.label(format!(
-            "{}. {} — {}",
-            index + 1,
-            receipt.kind.label(),
-            receipt.rollback.label()
-        ));
-    }
 }
 
 fn conflicts(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
@@ -1860,10 +1720,10 @@ mod tests {
     }
 
     #[test]
-    fn workshop_choices_fit_narrow_and_desktop_content_widths() {
+    fn the_views_fit_narrow_and_desktop_widths_and_rpcs3_is_only_for_ps3() {
         for width in [380.0, 700.0, 1280.0] {
             let context = egui::Context::default();
-            let mut tab = Tab::Installed;
+            let mut state = ModsPageState::default();
             let _ = context.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -1875,7 +1735,7 @@ mod tests {
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         let right = ui.max_rect().right();
-                        workshop_lanes(ui, &mut tab);
+                        choose_view(ui, &mut state, None);
                         assert!(
                             ui.min_rect().right() <= right + 1.0,
                             "choices overflow at {width}: {:?} exceeds {right}",
@@ -1884,8 +1744,13 @@ mod tests {
                     });
                 },
             );
-            assert_eq!(tab, Tab::Installed);
+            assert_eq!(state.tab, Tab::Installed);
         }
+        let labels = |ps3, open| views(ps3, open).map(|(_, label)| label).collect::<Vec<_>>();
+        assert!(labels(true, Tab::Installed).contains(&"RPCS3 patches"));
+        assert!(!labels(false, Tab::Installed).contains(&"RPCS3 patches"));
+        // Opened from elsewhere, the view in use always has its name here.
+        assert!(labels(false, Tab::Activation).contains(&"RPCS3 patches"));
     }
 
     #[test]
@@ -1913,6 +1778,7 @@ mod tests {
         let mut workflows = NativeWorkflows::new(context.clone());
         let output = context.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
+                choose_view(ui, &mut state, None);
                 show_mods_page(
                     ui,
                     &mut state,
@@ -1967,7 +1833,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("Enable / disable supported runtime patches"));
+        assert!(text.contains("RPCS3 patches"));
         assert!(text.contains("Choose a game before inspecting"));
         assert!(workflows.app.cheat_workflow.is_none());
         assert!(state.history_worker.is_none());
@@ -2178,7 +2044,7 @@ mod tests {
     }
 
     #[test]
-    fn glance_card_fits_1024x600_at_160_percent_and_labels_the_tab() {
+    fn glance_card_fits_1024x600_at_160_percent_and_speaks_of_records() {
         // 1024x600 at 160% scaling is a 640x375 logical viewport.
         let history = ModHistory {
             complete: false,
@@ -2208,8 +2074,9 @@ mod tests {
                 },
             );
         }
+        // Records are called records, never a list of what is active.
         let source = include_str!("mods.rs");
-        assert!(source.contains("(Tab::Stack, \"Recorded changes\")"));
-        assert!(!source.contains(&format!("(Tab::Stack, \"{} {}\")", "Active", "stack")));
+        assert!(source.contains("Recorded changes: {prefix}{recorded}"));
+        assert!(!source.contains(&format!("{} {}", "Active", "stack")));
     }
 }

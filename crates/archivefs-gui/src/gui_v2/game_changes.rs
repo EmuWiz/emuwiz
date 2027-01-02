@@ -15,25 +15,32 @@ use crate::ui::theme;
 /// How well a change is known to fit the game in hand. It says nothing about
 /// what the change does once the game runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Fit {
+pub(crate) enum Fit {
     /// Matched by the game's own ID or checksum.
     ThisVersion,
     /// A general setting, or a match that was not proven.
     Experimental,
+    /// Nothing says which version it is for.
+    Unknown,
+    /// Made for another game or another version of it.
+    OtherVersion,
 }
 
 impl Fit {
-    pub(super) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ThisVersion => "Made for this version",
             Self::Experimental => "Experimental: not tested with this game",
+            Self::Unknown => "Not known if it fits this version",
+            Self::OtherVersion => "Not made for this version",
         }
     }
 
-    pub(super) fn chip(self, ui: &mut egui::Ui) {
+    pub(crate) fn chip(self, ui: &mut egui::Ui) {
         let tone = match self {
             Self::ThisVersion => Chip::Good,
-            Self::Experimental => Chip::Attention,
+            Self::Experimental | Self::Unknown => Chip::Attention,
+            Self::OtherVersion => Chip::Problem,
         };
         page_kit::status_chip(ui, self.label(), tone);
     }

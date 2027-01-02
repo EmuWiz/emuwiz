@@ -66,7 +66,7 @@ mod file_look;
 mod folder_check;
 mod frame_watch;
 mod free_later;
-mod game_changes;
+pub(crate) mod game_changes;
 mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;

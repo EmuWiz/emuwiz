@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::gui_v2::game_changes::Fit;
 use archivefs_core::archive_mod_package::{
     ArchiveModPackagePlan, ArchiveModPackageRequest, build_archive_mod_package_transaction_plan,
     inspect_archive_mod_package,
@@ -1019,7 +1020,10 @@ fn show_standalone_patch_panel(
             PatchCompatibility::ReviewRequired => ("Possible match", widgets::StatusTone::Warning),
             PatchCompatibility::Unknown => ("Unknown", widgets::StatusTone::Warning),
         };
-        widgets::status_badge(ui, headline, tone);
+        ui.horizontal_wrapped(|ui| {
+            widgets::status_badge(ui, headline, tone);
+            patch_fit(candidate.matching.compatibility).chip(ui);
+        });
         ui.label(&candidate.matching.reason);
         ui.label("This checks the patch source only. Patch instructions and the derived output still require decoder/checksum verification before publication.");
         ui.small(format!(
@@ -1155,6 +1159,24 @@ fn rollback_presentation(status: SharedApplyStatus) -> StatusPresentation {
             detail: "The previous game files were not restored.",
             tone: widgets::StatusTone::Blocked,
         },
+    }
+}
+
+/// The same words for a package and for a patch file as for everything else on
+/// the game's page.
+fn package_fit(state: ModCompatibilityState) -> Fit {
+    match state {
+        ModCompatibilityState::Compatible => Fit::ThisVersion,
+        ModCompatibilityState::Incompatible => Fit::OtherVersion,
+        ModCompatibilityState::Unknown => Fit::Unknown,
+    }
+}
+
+fn patch_fit(compatibility: PatchCompatibility) -> Fit {
+    match compatibility {
+        PatchCompatibility::Compatible => Fit::ThisVersion,
+        PatchCompatibility::Incompatible => Fit::OtherVersion,
+        PatchCompatibility::ReviewRequired | PatchCompatibility::Unknown => Fit::Unknown,
     }
 }
 
@@ -1776,7 +1798,10 @@ fn show_plan(
         }
         let (compatibility, tone, explanation) =
             compatibility_presentation(plan.compatibility.state);
-        widgets::status_badge(ui, compatibility, tone);
+        ui.horizontal_wrapped(|ui| {
+            widgets::status_badge(ui, compatibility, tone);
+            package_fit(plan.compatibility.state).chip(ui);
+        });
         ui.label(explanation);
         for blocker in &plan.blockers {
             widgets::banner(
@@ -1918,6 +1943,31 @@ fn show_archive_plan(
             state.stage = None;
         }
     });
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    #[test]
+    fn a_patch_that_is_not_proven_to_fit_never_says_it_was_made_for_this_version() {
+        assert_eq!(patch_fit(PatchCompatibility::Compatible), Fit::ThisVersion);
+        assert_eq!(
+            patch_fit(PatchCompatibility::Incompatible),
+            Fit::OtherVersion
+        );
+        for unproven in [
+            PatchCompatibility::ReviewRequired,
+            PatchCompatibility::Unknown,
+        ] {
+            assert_eq!(patch_fit(unproven), Fit::Unknown);
+        }
+        assert_eq!(package_fit(ModCompatibilityState::Unknown), Fit::Unknown);
+        assert_eq!(
+            package_fit(ModCompatibilityState::Incompatible),
+            Fit::OtherVersion
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1006,7 +1006,7 @@ impl App {
             Route::Section(Section::Advanced) => GuidancePage::Advanced,
             Route::Section(Section::Settings) => GuidancePage::Settings,
             Route::Section(Section::Build) => GuidancePage::Organisation,
-            // The only script here is about the Enable / disable tab.
+            // The only script here is about the RPCS3 patches view.
             Route::Section(Section::Mods) if !self.mods.activation_open() => return None,
             Route::Section(Section::Mods) => GuidancePage::CheatsMods,
             Route::Section(Section::Museum) => GuidancePage::Museum,
@@ -4393,6 +4393,8 @@ impl App {
             }
             ui.add_space(theme::SPACE_MD);
         }
+        let picked = game_id.and_then(|id| self.library.game(id));
+        crate::gui_v2::mods::choose_view(ui, &mut self.mods, picked);
         // Everything that can change the game, in one place instead of only
         // on the game's page in Game Library.
         if self.mods.on_game_view()

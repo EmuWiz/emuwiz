@@ -23,8 +23,8 @@ impl NativeWorkflows {
         selected: Option<&crate::gui_v2::library::Game>,
         activity: &mut Activity,
     ) -> Option<Route> {
-        ui.heading("Enable / disable supported runtime patches");
-        ui.label("This control uses RPCS3's native patch configuration. It does not enable ordinary file replacement packages, texture packs or a generic mod stack. Those retain their existing installation and Undo workflows in Available packages.");
+        ui.heading("RPCS3 patches");
+        ui.label("This control uses RPCS3's native patch configuration. Packages and patched copies are added and undone under This game.");
         ui.label("No load-order editing is available: arranging records or plans does not prove emulator precedence. A configured patch is not proof of an in-game effect.");
         let Some(game) = selected else {
             ui.label("Choose a game before inspecting installed runtime patches.");
