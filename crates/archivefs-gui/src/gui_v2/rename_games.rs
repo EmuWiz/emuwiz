@@ -330,6 +330,8 @@ impl App {
         let mut chosen = false;
         let mut favourite = false;
         let mut go = None;
+        let mut force_rescan = false;
+        let can_rescan = !self.library_scan_running();
         // Same one-step toggle as the star; not offered while picking games
         // for artwork (owner decision 2026-11-15).
         let can_favourite = self.collections.ready() && !self.batch_selecting;
@@ -372,7 +374,19 @@ impl App {
             if !listed {
                 ui.small(super::library::APPLY_AFTER_LOADING);
             }
+            if ui
+                .add_enabled(listed && can_rescan, egui::Button::new("Force rescan"))
+                .on_hover_text("Reads this game again although its file is the same. For a game that is listed wrongly.")
+                .on_disabled_hover_text("Another scan is running, or the library is still loading")
+                .clicked()
+            {
+                force_rescan = true;
+                ui.close();
+            }
         });
+        if force_rescan {
+            self.force_rescan_game(game);
+        }
         if favourite {
             let library = self.library.clone();
             self.collections.toggle_favourite(game, &library);

@@ -69,6 +69,12 @@ fn binding(file: &File) -> io::Result<SourceRootBinding> {
     }
     let (filesystem_type, filesystem_id) = filesystem(file)?;
     #[cfg(test)]
+    let filesystem_type = if test_mounts::archive_instance_of(file).is_some() {
+        super::nested_area::FUSE_SUPER_MAGIC as i64
+    } else {
+        filesystem_type
+    };
+    #[cfg(test)]
     let filesystem_id = TEST_FILESYSTEM_ID
         .get()
         .map_or(filesystem_id, |id| id.to_vec());
@@ -210,17 +216,32 @@ fn statx_mount(fd: i32, path: &std::ffi::CStr, flags: i32) -> io::Result<MountOb
 }
 
 fn mount_of(file: &File) -> io::Result<MountObservation> {
-    statx_mount(
+    let observed = statx_mount(
         file.as_raw_fd(),
         c"",
         libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW,
-    )
+    );
+    #[cfg(test)]
+    let observed = observed.map(|mut mount| {
+        if let Some(instance) = test_mounts::archive_instance_of(file) {
+            mount.mount_id = mount
+                .mount_id
+                .wrapping_add(test_mounts::OFFSET * (1 + instance));
+        }
+        mount
+    });
+    observed
 }
 
 /// Whether this kernel reports mount IDs that are never reused
 /// (`STATX_MNT_ID_UNIQUE`, Linux 6.8+). Older IDs can be reused after an
 /// unmount, so they cannot tell one mount instance from the next.
 pub(crate) fn mount_ids_are_unique() -> bool {
+    // The stand-ins' IDs are, whatever the kernel of the test machine does.
+    #[cfg(test)]
+    if test_mounts::table().is_some() {
+        return true;
+    }
     static UNIQUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *UNIQUE.get_or_init(|| {
         let mut out = std::mem::MaybeUninit::<libc::statx>::zeroed();
@@ -254,6 +275,10 @@ pub(crate) fn directory_mount(path: &Path) -> io::Result<MountObservation> {
     let observed = observed.map(|mut mount| {
         if test_mounts::is_simulated(path) {
             mount.mount_id = mount.mount_id.wrapping_add(test_mounts::OFFSET);
+        } else if let Some(instance) = test_mounts::archive_instance(path) {
+            mount.mount_id = mount
+                .mount_id
+                .wrapping_add(test_mounts::OFFSET * (1 + instance));
         }
         mount
     });
@@ -273,6 +298,89 @@ pub(crate) mod test_mounts {
 
     pub(crate) fn simulate(path: &Path) {
         SIMULATED.with(|paths| paths.borrow_mut().push(path.to_path_buf()));
+    }
+    /// A folder that stands in for a running archive mount.
+    struct Archive {
+        point: PathBuf,
+        source: PathBuf,
+        instance: u64,
+        started: i64,
+    }
+    thread_local!(static ARCHIVES: RefCell<Vec<Archive>> = const { RefCell::new(Vec::new()) });
+
+    /// From here on `point` is an archive mount of `source` on this thread;
+    /// again with another `instance` is a restart of it.
+    /// It started long after every file here was made.
+    pub(crate) fn simulate_archive(point: &Path, source: &Path, instance: u64) {
+        simulate_archive_since(point, source, instance, i64::MAX / 2);
+    }
+    pub(crate) fn simulate_archive_since(point: &Path, source: &Path, instance: u64, started: i64) {
+        ARCHIVES.with(|all| {
+            let mut all = all.borrow_mut();
+            all.retain(|one| one.point != point);
+            all.push(Archive {
+                point: point.to_path_buf(),
+                source: source.to_path_buf(),
+                instance,
+                started,
+            });
+        });
+    }
+    /// No archive mount is running any more.
+    pub(crate) fn forget_archives() {
+        ARCHIVES.with(|all| all.borrow_mut().clear());
+    }
+    pub(crate) fn started(point: &Path) -> Option<i64> {
+        ARCHIVES.with(|all| {
+            let all = all.borrow();
+            let one = all.iter().find(|one| one.point == point)?;
+            Some(one.started)
+        })
+    }
+    pub(super) fn archive_instance(path: &Path) -> Option<u64> {
+        ARCHIVES.with(|all| {
+            all.borrow()
+                .iter()
+                .find(|one| path.starts_with(&one.point))
+                .map(|one| one.instance)
+        })
+    }
+    pub(super) fn archive_instance_of(file: &std::fs::File) -> Option<u64> {
+        use std::os::fd::AsRawFd;
+        if ARCHIVES.with(|all| all.borrow().is_empty()) {
+            return None;
+        }
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        archive_instance(&path)
+    }
+    /// The mount table with the stand-ins in it, and the command lines that
+    /// "mounted" them; `None` when this test has none.
+    pub(crate) fn table() -> Option<(String, Vec<Vec<String>>)> {
+        use std::os::unix::fs::MetadataExt;
+        ARCHIVES.with(|all| {
+            let all = all.borrow();
+            if all.is_empty() {
+                return None;
+            }
+            let mut table = String::from("1 0 0:1 / / rw - ext4 /dev/test rw\n");
+            let mut processes = Vec::new();
+            for (at, one) in all.iter().enumerate() {
+                let device = std::fs::metadata(&one.point).ok()?.dev();
+                let point = one.point.display();
+                table += &format!(
+                    "{} 1 {}:{} / {point} ro - fuse FuseMount ro\n",
+                    at + 2,
+                    libc::major(device),
+                    libc::minor(device)
+                );
+                processes.push(vec![
+                    "ratarmount".to_string(),
+                    one.source.display().to_string(),
+                    point.to_string(),
+                ]);
+            }
+            Some((table, processes))
+        })
     }
     pub(super) fn is_simulated(path: &Path) -> bool {
         SIMULATED.with(|paths| paths.borrow().iter().any(|root| path.starts_with(root)))
