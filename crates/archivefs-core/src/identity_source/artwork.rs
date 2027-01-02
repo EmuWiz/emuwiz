@@ -118,10 +118,10 @@ pub const INDEX_FILE_NAME: &str = "index.json";
 
 /// RomM serves its pictures from addresses with this folder in them.
 const MEDIA_FOLDER: &str = "/resources/";
-/// Fetched pictures compared with a folder, and how many must be the same.
-/// Some may have been replaced since.
+/// See [`ArtworkCache::find_media_folder`].
 const SAMPLES: usize = 24;
 const PROOFS: usize = 4;
+const FOR_ONE_REPLACED: usize = 10;
 
 /// How stale a recorded "last used" may get before a hit rewrites the index.
 ///
@@ -325,6 +325,10 @@ pub struct ArtworkEntry {
     pub bytes: u64,
     pub stored_at_unix_seconds: i64,
     pub last_used_unix_seconds: i64,
+    /// Read from a folder on this computer, not fetched from the server: says
+    /// nothing about whether that folder is the server's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_folder: bool,
 }
 
 /// The on-disk index.
@@ -829,9 +833,11 @@ impl ArtworkCache {
 
     /// Finds the folder where a RomM on this computer keeps its pictures, so
     /// that they can be read from there with nothing set up. A folder counts
-    /// only with proof that it is this server's: [`PROOFS`] pictures that were
-    /// fetched from the server earlier are the same as the files in it. With
-    /// too few fetched so far there is no proof, and no folder. Only reads.
+    /// only with proof that it is this server's: of up to [`SAMPLES`] pictures
+    /// fetched from the server earlier, at least [`PROOFS`] different ones are
+    /// the same as the files in it, and for each that differs there are
+    /// [`FOR_ONE_REPLACED`] that do not (RomM replaces a cover now and then).
+    /// So an old copy, or a RomM set up again, is refused. Only reads.
     pub fn find_media_folder(
         &self,
         server_id: &str,
@@ -842,7 +848,13 @@ impl ArtworkCache {
         if folders.is_empty() {
             return None;
         }
-        let kept: std::collections::HashSet<String> = self.keys(server_id).into_iter().collect();
+        let kept: std::collections::HashSet<String> = self
+            .load_index(server_id)
+            .entries
+            .into_iter()
+            .filter(|entry| !entry.from_folder)
+            .map(|entry| entry.key)
+            .collect();
         // A kept picture, and the reference it was fetched from.
         let mut samples = Vec::new();
         for record in records {
@@ -868,25 +880,29 @@ impl ArtworkCache {
                 local_root: folder.clone(),
             };
             let checked = validate_romm_media_mapping(&mapping).ok()?;
-            let same = samples
-                .iter()
-                .filter(|(key, reference)| {
-                    checked
-                        .resolve(reference)
-                        .ok()
-                        .flatten()
-                        .filter(|path| {
-                            fs::metadata(path)
-                                .is_ok_and(|it| it.len() <= MAX_ARTWORK_RESPONSE_BYTES as u64)
-                        })
-                        .and_then(|path| fs::read(path).ok())
-                        .and_then(|bytes| render_thumbnail(&bytes).ok())
-                        .zip(fs::read(self.thumbnail_path(key)).ok())
-                        .is_some_and(|(made, kept)| same_picture(&made.png, &kept))
-                })
-                .take(PROOFS)
-                .count();
-            (same == PROOFS).then_some(mapping)
+            let mut same = std::collections::HashSet::new();
+            let (mut equal, mut different) = (0, 0);
+            for (key, reference) in &samples {
+                let Ok(kept) = fs::read(self.thumbnail_path(key)) else {
+                    continue;
+                };
+                let Some(file) = checked.resolve(reference).ok().flatten() else {
+                    continue;
+                };
+                let read = fs::metadata(&file)
+                    .ok()
+                    .filter(|it| it.len() <= MAX_ARTWORK_RESPONSE_BYTES as u64)
+                    .and_then(|_| fs::read(&file).ok())
+                    .and_then(|bytes| render_thumbnail(&bytes).ok());
+                if read.is_some_and(|made| same_picture(&made.png, &kept)) {
+                    equal += 1;
+                    // One placeholder under many games proves it once.
+                    same.insert(kept);
+                } else {
+                    different += 1;
+                }
+            }
+            (same.len() >= PROOFS && different * FOR_ONE_REPLACED <= equal).then_some(mapping)
         })
     }
 
@@ -981,7 +997,7 @@ impl ArtworkCache {
         if cancelled(cancel) {
             return Err(ArtworkRefusal::Cancelled);
         }
-        self.store(&server_id, request, thumbnail, now_unix_seconds)
+        self.store(&server_id, request, thumbnail, false, now_unix_seconds)
     }
 
     /// Tries to satisfy `request` from an explicitly-mapped local media file
@@ -1071,7 +1087,7 @@ impl ArtworkCache {
         if cancelled(cancel) {
             return Err(ArtworkRefusal::Cancelled);
         }
-        self.store(server_id, request, thumbnail, now_unix_seconds)
+        self.store(server_id, request, thumbnail, true, now_unix_seconds)
             .map(Some)
     }
 
@@ -1150,6 +1166,7 @@ impl ArtworkCache {
         server_id: &str,
         request: &ArtworkRequest<'_>,
         thumbnail: RenderedThumbnail,
+        from_folder: bool,
         now_unix_seconds: i64,
     ) -> Result<CachedThumbnail, ArtworkRefusal> {
         let key = Self::key_for(server_id, request);
@@ -1188,6 +1205,7 @@ impl ArtworkCache {
             bytes: thumbnail.png.len() as u64,
             stored_at_unix_seconds: now_unix_seconds,
             last_used_unix_seconds: now_unix_seconds,
+            from_folder,
         };
         self.update_index(server_id, |index| {
             index.entries.retain(|held| held.key != key);
@@ -1493,13 +1511,11 @@ fn same_picture(one: &[u8], other: &[u8]) -> bool {
     if one.dimensions() != other.dimensions() {
         return false;
     }
-    let apart: u64 = one
-        .as_raw()
+    // Both were made by the same code, perhaps by two versions of it.
+    one.as_raw()
         .iter()
         .zip(other.as_raw())
-        .map(|(a, b)| u64::from(a.abs_diff(*b)))
-        .sum();
-    apart <= 2 * one.as_raw().len() as u64
+        .all(|(a, b)| a.abs_diff(*b) <= 16)
 }
 
 /// Decodes a cover and renders a bounded thumbnail.

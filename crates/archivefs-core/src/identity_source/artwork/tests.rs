@@ -2127,48 +2127,93 @@ fn a_locally_resolved_cover_is_then_served_from_cache_offline() {
 #[test]
 fn romms_folder_is_found_only_when_its_pictures_are_this_servers() {
     use crate::identity_source::model::ExternalIdentityRecord;
-    let tree = Tree::new("find-folder");
-    let media = Tree::new("find-folder-media");
-    let other = Tree::new("find-folder-other");
-    let cache = tree.cache();
-    let records: Vec<ExternalIdentityRecord> = (1..=PROOFS as u32)
-        .map(|id| {
-            let file = format!("roms/149/{id}/cover/small.png");
-            let picture = synthetic_png(40 + id, 60);
-            write_media(&media.root, &file, &picture);
-            write_media(&other.root, &file, &synthetic_png(60, 40 + id));
-            let reference = format!("/assets/romm/resources/{file}?ts=2026-07-30 21:52:52");
-            cache
-                .fetch(
-                    &source(),
-                    &FakeArtworkServer::serving(picture),
-                    &request(&id.to_string(), Some(&reference), None),
-                    1_000,
-                    None,
-                )
-                .unwrap();
-            serde_json::from_value(serde_json::json!({
-                "provider": "romm", "server_id": SERVER, "provider_game_id": id.to_string(),
-                "provider_path": "", "regions": [], "hashes": [], "metadata_provider_ids": [],
-                "related_files": [], "sibling_game_ids": [], "imported_at_unix_seconds": 0,
-                "verification": "unmatched", "conflicts": [], "evidence": [],
-                "artwork": {"reference": reference, "small_reference": reference}
-            }))
-            .unwrap()
-        })
-        .collect();
-    let records: Vec<&ExternalIdentityRecord> = records.iter().collect();
-    let server = source().server_id().to_string();
-    let found = cache
-        .find_media_folder(&server, &records, &[other.root.clone(), media.root.clone()])
-        .expect("the folder with the same pictures");
-    assert_eq!(found.local_root, media.root);
-    assert_eq!(found.provider_prefix, "/assets/romm/resources");
-    let none = |records: &[&ExternalIdentityRecord], folder: &Path| {
-        cache
-            .find_media_folder(&server, records, &[folder.to_path_buf()])
-            .is_none()
+    // Fetched from the server: one picture for each game, by its width.
+    let fetched = |label: &str, widths: &[u32]| {
+        let tree = Tree::new(label);
+        let records: Vec<ExternalIdentityRecord> = widths
+            .iter()
+            .enumerate()
+            .map(|(id, width)| {
+                let reference = format!(
+                    "/assets/romm/resources/roms/149/{id}/cover/small.png?ts=2026-07-30 21:52:52"
+                );
+                tree.cache()
+                    .fetch(
+                        &source(),
+                        &FakeArtworkServer::serving(synthetic_png(*width, 60)),
+                        &request(&id.to_string(), Some(&reference), None),
+                        1_000,
+                        None,
+                    )
+                    .unwrap();
+                serde_json::from_value(serde_json::json!({
+                    "provider": "romm", "server_id": SERVER, "provider_game_id": id.to_string(),
+                    "provider_path": "", "regions": [], "hashes": [], "metadata_provider_ids": [],
+                    "related_files": [], "sibling_game_ids": [], "imported_at_unix_seconds": 0,
+                    "verification": "unmatched", "conflicts": [], "evidence": [],
+                    "artwork": {"reference": reference, "small_reference": reference}
+                }))
+                .unwrap()
+            })
+            .collect();
+        (tree, records)
     };
-    assert!(none(&records, &other.root), "another server's pictures");
-    assert!(none(&records[1..], &media.root), "too few to be sure");
+    let folder = |label: &str, widths: &[u32]| {
+        let media = Tree::new(label);
+        for (id, width) in widths.iter().enumerate() {
+            let file = format!("roms/149/{id}/cover/small.png");
+            write_media(&media.root, &file, &synthetic_png(*width, 60));
+        }
+        media
+    };
+    let server = source().server_id().to_string();
+    let find = |cache: &ArtworkCache, records: &[ExternalIdentityRecord], folders: &[&Tree]| {
+        let records: Vec<&ExternalIdentityRecord> = records.iter().collect();
+        let folders: Vec<PathBuf> = folders.iter().map(|tree| tree.root.clone()).collect();
+        cache
+            .find_media_folder(&server, &records, &folders)
+            .map(|found| (found.provider_prefix, found.local_root))
+    };
+    let widths: Vec<u32> = (40..64).collect();
+    let (tree, records) = fetched("find-all", &widths);
+    let cache = tree.cache();
+    let right = folder("find-right", &widths);
+    let other = folder("find-other", &[70; 24]);
+    let found = Some(("/assets/romm/resources".to_string(), right.root.clone()));
+    assert_eq!(find(&cache, &records, &[&other, &right]), found);
+    // One or two covers were replaced since; not more.
+    let with_older = |count: usize| {
+        let mut older = widths.clone();
+        older[..count].fill(70);
+        folder(&format!("find-older-{count}"), &older)
+    };
+    assert!(find(&cache, &records, &[&with_older(2)]).is_some());
+    assert!(find(&cache, &records, &[&with_older(3)]).is_none());
+    assert!(find(&cache, &records, &[&with_older(20)]).is_none());
+    // Too few to be sure, or the same placeholder again and again.
+    assert!(find(&cache, &records[..PROOFS - 1], &[&right]).is_none());
+    let (same_tree, same_records) = fetched("find-same", &[50; 24]);
+    let same_folder = folder("find-same-media", &[50; 24]);
+    assert!(find(&same_tree.cache(), &same_records, &[&same_folder]).is_none());
+    // What was read from a folder is no proof for that folder.
+    let own = Tree::new("find-own");
+    let mapping = validate_romm_media_mapping(&RommMediaMapping {
+        provider_prefix: MEDIA_PREFIX.to_string(),
+        local_root: right.root.clone(),
+    })
+    .unwrap();
+    for record in &records {
+        own.cache()
+            .fetch_mapped(
+                &mapping,
+                &server,
+                &ArtworkRequest::from_record(record),
+                1_000,
+                None,
+            )
+            .unwrap()
+            .expect("read from the folder");
+    }
+    assert_eq!(own.cache().keys(&server).len(), records.len());
+    assert!(find(&own.cache(), &records, &[&right]).is_none());
 }
