@@ -610,7 +610,7 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("10 current games"), "{line}");
     assert!(line.contains("6 verified"), "{line}");
     assert!(line.contains("1 checked, no catalogue entry"), "{line}");
-    assert!(line.contains("3 not checked yet and ready"), "{line}");
+    assert!(line.contains("3 awaiting first check, ready"), "{line}");
     assert!(line.contains("2 old locations"), "{line}");
 }
 
@@ -693,13 +693,13 @@ fn games_that_could_not_be_read_have_a_line_of_their_own() {
     };
     let line = counts_text(&counts);
     assert!(
-        line.contains("1 not checked yet, tried again by itself"),
+        line.contains("1 awaiting first check, tried again by itself"),
         "{line}"
     );
     assert!(!line.contains("ready"), "{line}");
     let lines = system_lines(&counts);
     assert!(
-        lines[0].contains("1 not checked yet, tried again by itself"),
+        lines[0].contains("1 awaiting first check, tried again by itself"),
         "{lines:?}"
     );
 }
@@ -1722,6 +1722,19 @@ fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
         "not 'the library cannot be read'"
     );
     assert!(state.counts_stale, "counted again by itself");
+}
+
+/// A damaged file of name choices is not "the library cannot be read": the
+/// page says which file it is and what to do.
+#[test]
+fn a_damaged_file_of_name_choices_is_said_as_it_is() {
+    use archivefs_core::CHOICES_DAMAGED;
+    let mut state = State::default();
+    state.counts_error = Some(format!("database: {CHOICES_DAMAGED} Move it away."));
+    let said = state.counts_line().unwrap();
+    assert_eq!(said, format!("{CHOICES_DAMAGED} Move it away."));
+    state.counts_error = Some("the drive is away".into());
+    assert_eq!(state.counts_line().as_deref(), Some(LIBRARY_AWAY));
 }
 
 #[test]

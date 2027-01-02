@@ -627,5 +627,5 @@ fn name_decisions_that_cannot_be_read_are_an_error_not_no_decisions() {
     let names = crate::database::name_candidates::name_decisions_path(&f.db);
     std::fs::write(&names, [0x5a_u8; 8192]).unwrap();
     let error = count().unwrap_err();
-    assert!(error.contains("names the catalogues give"), "{error}");
+    assert!(error.contains("your choices of name is damaged"), "{error}");
 }

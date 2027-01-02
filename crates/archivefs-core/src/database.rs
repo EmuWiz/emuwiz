@@ -144,7 +144,7 @@ mod cue_bin_tests;
 mod dat_current;
 pub(crate) use dat_current::{FileStamp, file_stamp};
 pub(crate) mod name_candidates;
-pub use name_candidates::SavedNameCandidates;
+pub use name_candidates::{CHOICES_DAMAGED, SavedNameCandidates};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;

@@ -175,6 +175,26 @@ fn for_reading(library: &Path) -> rusqlite::Result<Option<Connection>> {
     Ok(made.then_some(connection))
 }
 
+/// How the message about a damaged file of names begins, for a page that
+/// shows it as it is.
+pub const CHOICES_DAMAGED: &str = "The small file that keeps your choices of name is damaged.";
+
+/// Why the names of `library` could not be read. A damaged file stays
+/// damaged, so it is said what is not affected and what to do about it.
+fn not_readable(library: &Path, error: rusqlite::Error) -> ArchiveFsError {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    match error.sqlite_error_code() {
+        Some(DatabaseCorrupt | NotADatabase) => ArchiveFsError::Database(format!(
+            "{CHOICES_DAMAGED} Your games and your \
+             library are not affected. To go on, close EmuWiz and move this file to another \
+             folder: {}. EmuWiz then asks about those names again; restoring a library backup \
+             brings back the choices kept with it.",
+            name_decisions_path(library).display()
+        )),
+        _ => db_error("failed to read the names the catalogues give", error),
+    }
+}
+
 /// The file of names for writing, made when it is not there: only a save
 /// or a decision comes here.
 fn for_writing(library: &Path) -> rusqlite::Result<Connection> {
@@ -188,17 +208,20 @@ fn for_writing(library: &Path) -> rusqlite::Result<Connection> {
 /// (its file `file`), with when it was made: the one already in its row, or
 /// one made for the same content under a number the library no longer has a
 /// game of that file for (that row is then taken over). Only for the same bytes: the
-/// same file, or the same size and checksum. Rewritten to name `file`.
+/// same file, or the same size and checksum. For its own row at the unchanged
+/// path a drive that only got another number changes nothing, as in
+/// [`about_the_game`]. Rewritten to name `file`.
 fn carried_decision(
     names: &Connection,
     library: &Database,
     archive_id: i64,
+    path: &Path,
     file: &str,
     candidates: &[NameCandidate],
 ) -> rusqlite::Result<Option<(Vec<u8>, String)>> {
     let content = content_of(candidates);
     let mut statement = names.prepare(
-        "SELECT archive_id, file_key, candidates_json, decision_json, decided_at \
+        "SELECT archive_id, file_key, candidates_json, decision_json, decided_at, archive_path \
          FROM dat_name_candidates WHERE decision_json IS NOT NULL \
          ORDER BY archive_id = ?1 DESC, archive_id",
     )?;
@@ -210,13 +233,17 @@ fn carried_decision(
                 row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
                 row.get::<_, Option<String>>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, old_file, old_candidates, decision, decided_at) in rows {
+    for (id, old_file, old_candidates, decision, decided_at, old_path) in rows {
         let old_candidates: Vec<NameCandidate> =
             serde_json::from_slice(&old_candidates).unwrap_or_default();
         let same_bytes = same_file(&old_file, file)
+            || (id == archive_id
+                && old_path == path.as_os_str().as_bytes()
+                && same_but_for_the_drive(&old_file, file))
             || (content.is_some() && content_of(&old_candidates) == content);
         if !same_bytes {
             continue;
@@ -508,7 +535,7 @@ impl Database {
             // game with the same bytes: the decision is kept and now names
             // this file. Anything else about an earlier row is not.
             let carried =
-                carried_decision(&tx, self, *archive_id, file, candidates).map_err(failed)?;
+                carried_decision(&tx, self, *archive_id, path, file, candidates).map_err(failed)?;
             written += tx
                 .execute(
                     "INSERT INTO dat_name_candidates \
@@ -538,7 +565,7 @@ impl Database {
 
     /// The names saved for one game.
     pub fn name_candidates(&self, archive_id: i64) -> Result<Option<SavedNameCandidates>> {
-        let failed = |error| db_error("failed to read the names the catalogues give", error);
+        let failed = |error| not_readable(&self.path, error);
         let Some(names) = for_reading(&self.path).map_err(failed)? else {
             return Ok(None);
         };
@@ -575,7 +602,7 @@ impl Database {
         &self,
         only: Option<&std::collections::HashSet<PathBuf>>,
     ) -> Result<Vec<SavedNameCandidates>> {
-        let failed = |error| db_error("failed to read the names the catalogues give", error);
+        let failed = |error| not_readable(&self.path, error);
         let Some(names) = for_reading(&self.path).map_err(failed)? else {
             return Ok(Vec::new());
         };
@@ -776,6 +803,69 @@ mod tests {
                 .unwrap()
         );
         key
+    }
+
+    /// Names without a checksum (a likely match), noted again after the
+    /// drive only got another number: the decision stays. At another path,
+    /// or with another size, it does not.
+    #[test]
+    fn a_decision_without_a_checksum_outlives_another_drive_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut db = library(root, &[(1, "one.zip")]);
+        let path = root.join("one.zip");
+        let now = crate::dat::name_candidates::file_key(&path).unwrap();
+        let other_drive = |size_too: bool| {
+            let mut fields: Vec<String> = now.split(':').map(str::to_owned).collect();
+            fields[3] = "987654".into();
+            if size_too {
+                fields[0] = "1".into();
+            }
+            fields.join(":")
+        };
+        let likely: Vec<NameCandidate> = names("aa")
+            .into_iter()
+            .map(|one| NameCandidate { sha1: None, ..one })
+            .collect();
+        let save = |db: &mut Database, file: String| {
+            let found = [(1, path.clone(), file, likely.clone())];
+            assert_eq!(db.save_name_candidates(&found).unwrap(), 1);
+        };
+        for (size_too, kept) in [(false, true), (true, false)] {
+            save(&mut db, other_drive(size_too));
+            let connection = for_writing(&db.path).unwrap();
+            let decision =
+                OwnerDecision::new(OwnerChoice::KeepCurrent, &other_drive(size_too), &likely);
+            connection
+                .execute(
+                    "UPDATE dat_name_candidates SET decision_json = ?1, decided_at = 't'",
+                    params![serde_json::to_vec(&decision).unwrap()],
+                )
+                .unwrap();
+            drop(connection);
+            save(&mut db, now.clone());
+            let saved = db.name_candidates(1).unwrap().unwrap();
+            assert_eq!(saved.standing_decision().is_some(), kept, "{size_too}");
+        }
+    }
+
+    /// A damaged file of names stays damaged: the person is told what is not
+    /// affected and which file to move away, and after that all goes on.
+    #[test]
+    fn a_damaged_file_of_names_says_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = library(dir.path(), &[(1, "one.zip")]);
+        let names = name_decisions_path(&db.path);
+        std::fs::write(&names, [b'x'; 8192]).unwrap();
+        for said in [
+            db.all_name_candidates().unwrap_err().to_string(),
+            db.name_candidates(1).unwrap_err().to_string(),
+        ] {
+            assert!(said.contains("library are not affected"), "{said}");
+            assert!(said.contains(&names.display().to_string()), "{said}");
+        }
+        std::fs::remove_file(&names).unwrap();
+        assert!(db.all_name_candidates().unwrap().is_empty());
     }
 
     /// Owner, 2027-01-01: "complete the r15 -> r14 -> r15 compatibility
