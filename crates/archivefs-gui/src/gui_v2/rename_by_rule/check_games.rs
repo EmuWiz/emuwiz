@@ -247,6 +247,10 @@ pub(super) struct Told {
     pub finishing: AtomicBool,
     /// The system whose games are being read now.
     system: std::sync::Mutex<Option<String>>,
+    /// Games read in the running set, whose results are saved together once all
+    /// are read, and how many that set has.
+    reading: AtomicUsize,
+    set_games: AtomicUsize,
     /// Where the running set ends, and all games of the run.
     set_end: AtomicUsize,
     planned: AtomicUsize,
@@ -255,7 +259,12 @@ pub(super) struct Told {
 impl Told {
     pub fn note(&self, event: &archivefs_core::dat::reaudit::ReauditProgress) {
         use archivefs_core::dat::reaudit::ReauditProgress as P;
+        use archivefs_core::dat::sources::audit_run::DatAuditProgress as A;
         match event {
+            // Every list goes through the set's games once more: never back.
+            P::Audit(A::Hashing { index, .. }) => {
+                self.reading.fetch_max(*index, Ordering::Relaxed);
+            }
             P::SetStarted {
                 games,
                 done,
@@ -266,11 +275,14 @@ impl Told {
                 if let Ok(mut system) = self.system.lock() {
                     *system = Some(platform.clone());
                 }
+                self.reading.store(0, Ordering::Relaxed);
+                self.set_games.store(*games, Ordering::Relaxed);
                 self.set_end.store(done + games, Ordering::Relaxed);
                 self.planned.store(*planned, Ordering::Relaxed);
                 self.finishing.store(false, Ordering::Relaxed);
             }
             P::SetSaved { .. } => {
+                self.set_games.store(0, Ordering::Relaxed);
                 self.sets_saved.fetch_add(1, Ordering::Relaxed);
                 let all =
                     self.set_end.load(Ordering::Relaxed) >= self.planned.load(Ordering::Relaxed);
@@ -308,8 +320,19 @@ impl CheckGames {
             None if stopping => "Stopping the check\u{2026}".to_owned(),
             None => format!("Getting ready to check {total} {games}\u{2026}"),
             Some(system) => {
-                let done = running.done.load(Ordering::Relaxed).max(1);
-                format!("Checking {system}: game {done} of {total}\u{2026}")
+                let done = running.done.load(Ordering::Relaxed);
+                let set = running.told.set_games.load(Ordering::Relaxed);
+                let reading = running
+                    .told
+                    .reading
+                    .load(Ordering::Relaxed)
+                    .clamp(1, set.max(1));
+                let now = match set {
+                    0 => "\u{2026}".to_owned(),
+                    1 => ", reading the next game\u{2026}".to_owned(),
+                    _ => format!(", reading game {reading} of the next {set}\u{2026}"),
+                };
+                format!("Checking {system}: {done} of {total} {games} checked and saved{now}")
             }
         })
     }
@@ -609,10 +632,9 @@ fn check_now(
         ..Default::default()
     };
     let wanted: std::collections::BTreeSet<i64> = ids.iter().filter_map(|(_, id)| *id).collect();
-    let set_base = AtomicUsize::new(0);
     let limit = wanted.len();
     let progress = |event: archivefs_core::dat::reaudit::ReauditProgress| {
-        advance_done(&event, &set_base, done, limit);
+        advance_done(&event, done, limit);
         told.note(&event);
     };
     let result = archivefs_core::dat::bulk_verify::verify_games(
@@ -656,29 +678,25 @@ fn check_now(
     Ok(summary)
 }
 
-/// Moves the "games checked" count on from one progress event. A catalogue
-/// set is one engine step, and a system with thousands of games is one set, so
-/// counting only finished sets left the count on its first game for the whole
-/// run: the games read inside the running set count as well. The count only
-/// ever moves forward and never passes the number of games asked about.
-pub(super) fn advance_done(
+/// Moves the "checked and saved" count on from one progress event. Only games
+/// whose results are in the library count: what the page calls checked is there
+/// after Stop, a close or a power cut (owner, 2027-01-02). The games read in
+/// the running set are told apart ([`Told::reading`]).
+fn advance_done(
     event: &archivefs_core::dat::reaudit::ReauditProgress,
-    set_base: &AtomicUsize,
     done: &AtomicUsize,
     limit: usize,
 ) {
     use archivefs_core::dat::reaudit::ReauditProgress as P;
-    use archivefs_core::dat::sources::audit_run::DatAuditProgress as A;
-    match event {
-        P::SetStarted { done: finished, .. } => {
-            set_base.store(*finished, Ordering::Relaxed);
-            done.fetch_max((*finished).min(limit), Ordering::Relaxed);
-        }
-        P::Audit(A::Hashing { index, .. }) => {
-            let read = set_base.load(Ordering::Relaxed).saturating_add(*index);
-            done.fetch_max(read.min(limit), Ordering::Relaxed);
-        }
-        _ => {}
+    if let P::SetSaved {
+        verified,
+        no_match,
+        ambiguous,
+        ..
+    } = event
+    {
+        let saved = done.load(Ordering::Relaxed) + verified + no_match + ambiguous;
+        done.store(saved.min(limit), Ordering::Relaxed);
     }
 }
 
@@ -1025,45 +1043,59 @@ mod tests {
         assert!(!none.contains("cue sheet"), "{none}");
     }
 
+    /// Owner, 2027-01-02: completed results must not be lost. A game that was
+    /// only read is not called checked; the line shows it is being read.
     #[test]
-    fn games_read_inside_one_big_set_move_the_count_on() {
+    fn only_saved_games_count_as_checked_and_the_games_being_read_are_shown() {
         use archivefs_core::dat::reaudit::ReauditProgress as P;
         use archivefs_core::dat::sources::audit_run::DatAuditProgress as A;
-        let base = AtomicUsize::new(0);
-        let done = AtomicUsize::new(0);
-        let started = P::SetStarted {
-            source_id: "set".into(),
-            platform: "Sharp X68000".into(),
-            games: 9_380,
-            done: 0,
-            planned: 9_380,
+        let mut checks = CheckGames::default();
+        let (_held, told) = checks.start_held(vec![PathBuf::from("/g/a.gb"); 200], 1);
+        let done = checks.running.as_ref().unwrap().done.clone();
+        let tell = |event: P| {
+            advance_done(&event, &done, 200);
+            told.note(&event);
         };
-        advance_done(&started, &base, &done, 9_380);
         let hashing = |index| {
             P::Audit(A::Hashing {
                 index,
-                total: 9_380,
+                total: 25,
                 file_name: "game.zip".into(),
             })
         };
-        advance_done(&hashing(250), &base, &done, 9_380);
-        assert_eq!(done.load(Ordering::Relaxed), 250);
-        // A later set counts on from the games of the sets already finished.
-        let next = P::SetStarted {
-            source_id: "next".into(),
-            platform: "Amiga".into(),
-            games: 100,
-            done: 9_380,
-            planned: 9_480,
+        let set = |done| P::SetStarted {
+            source_id: "set".into(),
+            platform: "Sharp X68000".into(),
+            games: 25,
+            done,
+            planned: 200,
         };
-        advance_done(&next, &base, &done, 9_480);
-        advance_done(&hashing(10), &base, &done, 9_480);
-        assert_eq!(done.load(Ordering::Relaxed), 9_390);
-        // Never backwards, never past the games asked about.
-        advance_done(&hashing(3), &base, &done, 9_480);
-        assert_eq!(done.load(Ordering::Relaxed), 9_390);
-        advance_done(&hashing(5_000), &base, &done, 9_480);
-        assert_eq!(done.load(Ordering::Relaxed), 9_480);
+        tell(set(0));
+        tell(hashing(20));
+        // The next list starts over with the same games.
+        tell(hashing(2));
+        let line = checks.running_line().unwrap();
+        assert!(line.contains("0 of 200 games checked and saved"), "{line}");
+        assert!(line.contains("reading game 20 of the next 25"), "{line}");
+        assert_eq!(checks.progress(), Some((0, 200)));
+        tell(P::SetSaved {
+            verified: 20,
+            no_match: 3,
+            ambiguous: 1,
+            not_checked: 1,
+        });
+        assert_eq!(checks.progress(), Some((24, 200)));
+        // A set that was not saved never counts.
+        tell(set(25));
+        tell(hashing(25));
+        tell(P::SetNotSaved {
+            reason: "busy".into(),
+            retrying: false,
+        });
+        tell(set(50));
+        let line = checks.running_line().unwrap();
+        assert!(line.contains("24 of 200 games checked and saved"), "{line}");
+        assert!(line.contains("reading game 1 of the next 25"), "{line}");
     }
 
     #[test]
@@ -1105,7 +1137,7 @@ mod tests {
         });
         let line = checks.running_line().unwrap();
         assert!(
-            line.contains("Game Boy") && line.contains("1 of 3"),
+            line.contains("Game Boy") && line.contains("reading game 1 of the next 3"),
             "{line}"
         );
         let refused = checks.start(PathBuf::from("/none"), vec![PathBuf::from("/g/b.pce")], 2);
