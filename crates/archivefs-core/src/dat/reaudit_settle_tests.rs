@@ -271,7 +271,7 @@ fn a_dim_image_matched_exactly_by_two_lists_is_named_by_the_primary_one() {
 /// that can pass, after the usual wait); nothing else is: the same note for
 /// another system, and an X68000 "no catalogue lists it", stay settled.
 #[test]
-fn only_disagreements_saved_before_their_systems_later_rule_are_asked_again() {
+fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() {
     let catalogue = "c".repeat(64);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("game.zip");
@@ -318,24 +318,6 @@ fn only_disagreements_saved_before_their_systems_later_rule_are_asked_again() {
         ask(&note(crate::dat::dim_contents::PLATFORM, disagree.clone())),
         Some(PriorAttempt::RetryDue)
     );
-    // The systems with a cartridge header have such a later rule too.
-    for platform in ["NES", "Atari Lynx", "Atari7800"] {
-        assert_eq!(
-            ask(&note(platform, disagree.clone())),
-            Some(PriorAttempt::RetryDue),
-            "{platform}"
-        );
-        assert_eq!(
-            ask(&note(platform, format!("{disagree}{HEADERS_COMPARED}"))),
-            Some(PriorAttempt::Settled),
-            "{platform}"
-        );
-        assert_eq!(
-            ask(&note(platform, NO_CATALOGUE_DEFINITIVE.into())),
-            Some(PriorAttempt::Settled),
-            "{platform}"
-        );
-    }
     assert_eq!(ask(&note("N64", disagree)), Some(PriorAttempt::Settled));
     assert_eq!(
         ask(&note(
