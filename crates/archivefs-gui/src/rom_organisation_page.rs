@@ -1940,28 +1940,12 @@ impl RomOrganisationPageState {
             .iter()
             .map(games_back)
             .fold((0, 0), |(b, t), (back, total)| (b + back, t + total));
-        let mut back = std::collections::BTreeMap::new();
-        for was in &before {
-            if let Some(now) = after
-                .iter()
-                .find(|now| now.transaction_id == was.transaction_id)
-            {
-                back.extend(follow::undone_moves(was, now));
-            }
-        }
-        // RetroArch playlists follow what this Undo put back. Never part of
-        // the Undo: a playlist failure is only reported.
+        // RetroArch playlists, artwork and stored pictures follow what this
+        // Undo put back. Never part of the Undo: a failure is only reported.
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
-        let ids: Vec<&str> = before.iter().map(|s| s.transaction_id.as_str()).collect();
-        let playlists = follow::follow_in_home(
-            home.as_deref(),
-            &journal,
-            &ids,
-            follow::FollowKind::Undo,
-            &back,
-        )
-        .map(|line| format!(" {line}"))
-        .unwrap_or_default();
+        let playlists = follow::follow_undone_steps(home.as_deref(), &journal, &before, &after)
+            .map(|line| format!(" {line}"))
+            .unwrap_or_default();
         self.scan_sources();
         match result {
             Ok(message) => {

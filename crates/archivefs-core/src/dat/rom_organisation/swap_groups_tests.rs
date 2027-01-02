@@ -1890,6 +1890,33 @@ fn a_run_put_back_after_a_stop_part_way_still_says_which_pictures_go_back() {
     assert!(none_moved.1.is_empty() && none_moved.0.is_empty());
 }
 
+/// Two games traded names in one rename with a third game, and the Undo could
+/// not put the third back: the pair is back all the same, and its pictures
+/// are told so.
+#[test]
+fn a_game_an_undo_left_behind_does_not_hold_the_pictures_of_a_traded_pair() {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::playlist_follow::ring_moves;
+    let names = ["A [a].nes", "A [b].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    let mut journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    let mut other = journals[0].clone();
+    other.transaction_id = "1-99".into();
+    for entry in &mut other.entries {
+        entry.source_path = lib.path("Other old.nes");
+        entry.destination_path = lib.path("Other.nes");
+        entry.state = EntryState::RollbackFailed;
+    }
+    journals.push(other);
+    let pair: Vec<_> = (journals[..3].iter())
+        .map(|journal| ring_moves(journal, &journals).map(|(_, back)| back.len()))
+        .collect();
+    assert_eq!(pair, [Some(1), Some(1), Some(1)]);
+    assert_eq!(ring_moves(&journals[3], &journals), None);
+}
+
 #[test]
 fn the_counts_of_a_run_come_from_its_journals_and_never_go_negative() {
     use crate::dat::rename_apply::model::EntryState;

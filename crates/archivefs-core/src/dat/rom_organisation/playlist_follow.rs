@@ -13,7 +13,7 @@
 //! rename, move or Undo.
 
 use super::follow_waiting::{self, Waiting};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,44 @@ pub fn undone_moves(
         .filter(|entry| is_back(&entry.destination_path, &entry.source_path))
         .map(|entry| (entry.destination_path.clone(), entry.source_path.clone()))
         .collect()
+}
+
+/// Lists, artwork and stored pictures after an Undo of a whole rename:
+/// `before` and `after` are its steps as recorded before and after that Undo.
+/// Done by [`finish_follows`], which takes the steps of games that traded
+/// names from the records: once all is back each old name holds a file again,
+/// so the files alone read as if nothing had moved. Only the steps this Undo
+/// put something back of, or that still wait: one followed earlier is not
+/// turned round again.
+pub fn follow_undone_steps(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    before: &[RenameTransaction],
+    after: &[RenameTransaction],
+) -> Option<String> {
+    let put_back = |was: &RenameTransaction| {
+        (after.iter())
+            .filter(|now| now.transaction_id == was.transaction_id)
+            .any(|now| {
+                let moved: BTreeSet<(&Path, &Path)> = (was.entries.iter())
+                    .filter(|entry| undo_can_move_back(entry.state))
+                    .map(|entry| (&*entry.source_path, &*entry.destination_path))
+                    .collect();
+                now.entries.iter().any(|entry| {
+                    entry.state == EntryState::RolledBack
+                        && moved.contains(&(&*entry.source_path, &*entry.destination_path))
+                })
+            })
+    };
+    let ids: Vec<String> = before
+        .iter()
+        .filter(|was| follow_is_pending(journal_dir, &was.transaction_id) || put_back(was))
+        .map(|was| was.transaction_id.clone())
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    finish_follows(home, journal_dir, Some(&ids))
 }
 
 /// Whether an entry in this state before the Undo may still be at its new
@@ -1515,21 +1553,50 @@ pub(super) fn ring_moves(
     journals: &[RenameTransaction],
 ) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
     let group = super::game_rename::rename_group_of(transaction)?;
-    let steps: Vec<&RenameTransaction> = journals
+    let mut others: Vec<&RenameTransaction> = journals
         .iter()
+        .filter(|journal| journal.transaction_id != transaction.transaction_id)
         .filter(|journal| {
             super::game_rename::rename_group_of(journal).is_some_and(|other| other.id == group.id)
         })
         .collect();
-    let through_free_name = steps.iter().any(|journal| {
+    let swaps = |journal: &RenameTransaction| {
         journal.entries.iter().any(|entry| {
             entry
                 .destination_path
                 .to_string_lossy()
                 .contains(" (swapping")
         })
-    });
-    if !through_free_name {
+    };
+    if !swaps(transaction) && !others.iter().any(|journal| swaps(journal)) {
+        return None;
+    }
+    // Only the steps this one shares a name with: the other games of the same
+    // rename say nothing of this ring, and one of them that an Undo could not
+    // put back does not leave the ring unfinished.
+    let names_of = |journal: &RenameTransaction| -> Vec<PathBuf> {
+        (journal.entries.iter())
+            .flat_map(|entry| [entry.source_path.clone(), entry.destination_path.clone()])
+            .collect()
+    };
+    let mut names: BTreeSet<PathBuf> = names_of(transaction).into_iter().collect();
+    let mut steps = vec![transaction];
+    loop {
+        let (joined, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|journal| {
+            (journal.entries.iter()).any(|entry| {
+                names.contains(&entry.source_path) || names.contains(&entry.destination_path)
+            })
+        });
+        others = rest;
+        if joined.is_empty() {
+            break;
+        }
+        for journal in joined {
+            names.extend(names_of(journal));
+            steps.push(journal);
+        }
+    }
+    if !steps.iter().any(|journal| swaps(journal)) {
         return None;
     }
     let moves = |state: EntryState| -> Vec<(&PathBuf, &PathBuf)> {

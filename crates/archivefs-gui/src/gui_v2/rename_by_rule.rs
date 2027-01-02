@@ -4422,6 +4422,73 @@ mod tests {
         assert_eq!(listing(&nes), before, "{:?}", state.message);
     }
 
+    /// The same put back from History: its Undo looked only at which files
+    /// stand where, and after a trade every old name holds a file again, so
+    /// most of the moves were taken as not done.
+    #[test]
+    fn the_artwork_of_games_that_trade_names_goes_back_with_an_undo_from_history() {
+        use archivefs_core::dat::rom_organisation::name_sources::CandidateName;
+        let (f, games) = fixture(&[("", "alpha.nes"), ("", "beta.nes")]);
+        let nes = f.root.join("nes");
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(nes.join(folder)).unwrap();
+            for name in ["alpha", "beta"] {
+                std::fs::write(
+                    nes.join(folder).join(format!("{name}.png")),
+                    format!("{folder} of {name}"),
+                )
+                .unwrap();
+            }
+        }
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "never-matches".into();
+        for (game, stem) in [(&games[0], "beta"), (&games[1], "alpha")] {
+            state.overrides.insert(
+                game.path.clone(),
+                NameSource::Candidate(CandidateName {
+                    stem: stem.into(),
+                    label: "Verified catalogue".into(),
+                    status: CandidateStatus::Applicable,
+                    audited: None,
+                    disc_tracks: Vec::new(),
+                }),
+            );
+        }
+        let listing = |nes: &std::path::Path| {
+            let mut out = std::collections::BTreeMap::new();
+            for folder in ["", "covers", "screenshots"] {
+                for entry in std::fs::read_dir(nes.join(folder)).unwrap().flatten() {
+                    if entry.path().is_file() {
+                        out.insert(
+                            format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                            std::fs::read_to_string(entry.path()).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            out
+        };
+        let before = listing(&nes);
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.apply_chunk = 1;
+        state.start_apply();
+        wait(&mut state);
+        assert_ne!(listing(&nes), before, "{:?}", state.message);
+        let journal = f.temp.path().join("journal");
+        let record = archivefs_core::dat::rename_apply::journal::list_journals(&journal)
+            .0
+            .into_iter()
+            .find(|one| one.transaction_id == state.last_transaction[0])
+            .unwrap();
+        let mut page = crate::rom_organisation_page::RomOrganisationPageState::default();
+        page.configure_for_test(f.root.clone(), journal);
+        page.select_history_transaction(&record);
+        page.rollback();
+        assert_eq!(listing(&nes), before, "{:?}", page.result_message());
+    }
+
     /// Undo stopped after the games came back but before the artwork did (the
     /// app closed): pressing Undo again, or the next start, finishes it.
     #[test]
