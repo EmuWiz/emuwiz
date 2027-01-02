@@ -2794,12 +2794,18 @@ pub(super) fn disagreement_in_earlier_words(note: &crate::database::DatRecheckAt
 
 /// Whether `reason` is the doubt of a list of unofficial releases: it has the
 /// game more than once, or names it differently. Before 2027-01-02 that kept
-/// an official match from counting (see [`without_unofficial_doubts`]).
+/// an official match from counting (see [`without_lesser_doubts`]).
 pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
-    use super::release_names::lists_unofficial_releases;
-    reason
-        .strip_suffix(LISTED_MORE_THAN_ONCE)
-        .is_some_and(lists_unofficial_releases)
+    a_list_was_in_doubt(reason, super::release_names::lists_unofficial_releases)
+}
+
+/// The same for a list of a part of the system.
+pub(super) fn a_part_list_was_in_doubt(reason: &str) -> bool {
+    a_list_was_in_doubt(reason, super::catalogue_recognition::lists_part_of_a_system)
+}
+
+fn a_list_was_in_doubt(reason: &str, such: fn(&str) -> bool) -> bool {
+    reason.strip_suffix(LISTED_MORE_THAN_ONCE).is_some_and(such)
         || reason
             .strip_prefix(CATALOGUES_DISAGREE)
             .is_some_and(|said| {
@@ -2807,7 +2813,7 @@ pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
                 // An official list has games with "(Aftermarket)" in theirs.
                 said.split("; ")
                     .filter_map(|one| one.split_once(" says "))
-                    .any(|(list, _)| lists_unofficial_releases(list))
+                    .any(|(list, _)| such(list))
             })
 }
 
@@ -3311,8 +3317,8 @@ fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
 /// and among the saved rows. Alone, a list decides as it always did. One
 /// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
-    let Some(official) = without_unofficial_doubts(seen, ranks) else {
-        return settle_official_first(seen, names, ranks);
+    let Some(better) = without_lesser_doubts(seen, ranks) else {
+        return settle_better_first(seen, names, ranks);
     };
     // Set aside or not, every match must be about the same read.
     let mut proofs = seen.iter().filter_map(|answer| match answer {
@@ -3324,51 +3330,60 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     {
         return Settled::Unsettled("The file changed while it was being checked".into());
     }
-    settle_official_first(&official, names, ranks)
+    settle_better_first(&better, names, ranks)
 }
 
-/// The answers with those of unofficial lists set aside, when an official list
-/// verified the file by a full checksum (owner, 2027-01-02: "official matches
-/// protected"): an aftermarket or homebrew list that has the game twice, only
-/// in part, by CRC alone or under another name does not make an official match
-/// doubtful. One that verified it under the same name stays. What an
-/// unofficial list calls the file is still kept beside the match
-/// ([`listed_elsewhere`]). `None` when there is nothing to set aside.
-fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
-    let unofficial = |index: usize| {
+/// The answers with the doubts of lesser lists set aside, when a better one
+/// verified the file by a full checksum (owner, 2027-01-02: "protecting
+/// verified matches from weaker or unreliable alternatives"). A game list goes
+/// before a list of a part of the system (cover disks, collections, demos),
+/// both before one of unofficial releases
+/// ([`super::release_names::weight_of`]). A lesser list that has the game
+/// twice, only in part, by CRC alone or under another name does not make the
+/// match doubtful. One that verified it under the same name stays. What it
+/// calls the file is still kept beside the match ([`listed_elsewhere`]).
+/// `None` when there is nothing to set aside.
+fn without_lesser_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
+    // A MAME software list is weighed on its own, in the next step.
+    let weight = |index: usize| {
         ranks
             .get(index)
-            .is_some_and(|rank| super::release_names::ranks_as_unofficial(*rank))
+            .filter(|rank| **rank != u8::MAX)
+            .map(|rank| super::release_names::weight_of(*rank))
+    };
+    let proves = |answer: &Seen| {
+        matches!(answer, Seen::Verified(identity) if matches!(
+            &identity.verification_state,
+            DatVerificationState::VerifiedSingleMatch { algorithm }
+                if exact_by_full_hash(algorithm)
+                    || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                        .contains(&algorithm.as_str())
+        ))
     };
     let name = |answer: &Seen| match answer {
         Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
         _ => None,
     };
-    let official: Vec<Option<String>> = seen
-        .iter()
-        .enumerate()
-        .filter(|(index, answer)| {
-            !unofficial(*index)
-                && ranks.get(*index) != Some(&u8::MAX)
-                && matches!(answer, Seen::Verified(identity) if matches!(
-                    &identity.verification_state,
-                    DatVerificationState::VerifiedSingleMatch { algorithm }
-                        if exact_by_full_hash(algorithm)
-                            || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
-                                .contains(&algorithm.as_str())
-                ))
-        })
-        .map(|(_, answer)| name(answer))
-        .collect();
-    if official.is_empty() || !(0..seen.len()).any(unofficial) {
+    let best = (0..seen.len())
+        .filter(|index| proves(&seen[*index]))
+        .filter_map(weight)
+        .min()?;
+    let lesser = |index: usize| weight(index).is_some_and(|own| own > best);
+    if !(0..seen.len()).any(lesser) {
         return None;
     }
+    let proven: Vec<Option<String>> = seen
+        .iter()
+        .enumerate()
+        .filter(|(index, answer)| weight(*index) == Some(best) && proves(answer))
+        .map(|(_, answer)| name(answer))
+        .collect();
     Some(
         seen.iter()
             .enumerate()
             .map(|(index, answer)| {
-                let agrees = name(answer).is_some_and(|own| official.contains(&Some(own)));
-                if unofficial(index) && !agrees {
+                let agrees = name(answer).is_some_and(|own| proven.contains(&Some(own)));
+                if lesser(index) && !agrees {
                     Seen::NoEntry
                 } else {
                     answer.clone()
@@ -3378,8 +3393,8 @@ fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
     )
 }
 
-/// [`settle`], once the doubts of unofficial lists are set aside.
-fn settle_official_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+/// [`settle`], once the doubts of lesser lists are set aside.
+fn settle_better_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
     if !(0..seen.len()).any(is_list) {
         return settle_among(seen, names, ranks);

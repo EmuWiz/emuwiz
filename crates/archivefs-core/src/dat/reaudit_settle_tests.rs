@@ -563,3 +563,46 @@ fn an_unofficial_list_never_makes_an_official_match_doubtful() {
         describe(&unsure)
     );
 }
+
+/// A list of cover disks or collections names a game no game list has, and
+/// says so by its own name; beside a game list that proves the file it never
+/// takes the name and never makes the match doubtful, whatever it says.
+#[test]
+fn a_list_of_a_part_of_the_system_never_contests_a_game_list() {
+    use DatEcosystem::Tosec;
+    let game_list = naming_rank(Tosec, "Synthetic System - Games - [ADF] (TOSEC-v1)");
+    let names = ["games".to_string(), "part".to_string()];
+    let good = || verified(Tosec, "Real Game (1990)(Maker)");
+    let other = || verified(Tosec, "Cover Disk 12 (1991)(Magazine)");
+    for list in [
+        "Synthetic System - Coverdisks - [ADF] (TOSEC-v1)",
+        "Synthetic System - Collections - Made Up Club (TOSEC-v1)",
+        "Synthetic System - Demos - [ADF] (TOSEC-v1)",
+        "Synthetic System - Compilations - Games (TOSEC-v1)",
+    ] {
+        let part = naming_rank(Tosec, list);
+        assert!(game_list < part, "{list}");
+        for doubt in [
+            Seen::Ambiguous,
+            Seen::NotWhole,
+            Seen::Probable(Some("Cover Disk 12 (1991)(Magazine)".into())),
+            other(),
+        ] {
+            match settle(&[good(), doubt], &names, &[game_list, part]) {
+                Settled::Match(indexes) => assert_eq!(indexes, vec![0], "{list}"),
+                settled => panic!("{list}: {}", describe(&settled)),
+            }
+        }
+        // Where no game list has the file, the part list names it.
+        match settle(&[Seen::NoEntry, other()], &names, &[game_list, part]) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![1], "{list}"),
+            settled => panic!("{list}: {}", describe(&settled)),
+        }
+        // A doubt of the game list is not settled by a part list.
+        let doubtful = settle(&[Seen::Ambiguous, other()], &names, &[game_list, part]);
+        assert!(matches!(doubtful, Settled::Ambiguous(_)), "{list}");
+        // An unofficial list still weighs less than a part list.
+        let unofficial = naming_rank(Tosec, "Synthetic System - Homebrew - Games (TOSEC-v1)");
+        assert!(part < unofficial, "{list}");
+    }
+}
