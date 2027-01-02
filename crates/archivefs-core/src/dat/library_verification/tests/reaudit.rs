@@ -564,7 +564,11 @@ fn a_second_run_on_the_same_library_is_refused_while_one_is_running() {
         })
         .unwrap();
     let refused = refused.take().unwrap().unwrap_err();
-    assert!(refused.contains("already running"), "{refused}");
+    assert!(refused.starts_with("Not started"), "{refused}");
+    assert!(
+        refused.contains("ZX Spectrum is being checked now"),
+        "{refused}"
+    );
     assert_eq!(report.verified, 2);
 }
 
@@ -5426,6 +5430,7 @@ mod first_matching {
 
         #[test]
         fn a_stopped_or_failed_run_never_records_not_listed() {
+            give_sets_up_at_once();
             // Stopped while reading the second list.
             let c = c64();
             let cancel = AtomicBool::new(false);
@@ -5632,6 +5637,7 @@ mod first_matching {
         /// Review B3: a stop during the saves records no "listed in none".
         #[test]
         fn a_stop_during_the_saves_records_no_not_listed() {
+            give_sets_up_at_once();
             let c = c64();
             let plan = c.plan();
             let cancel = AtomicBool::new(false);
