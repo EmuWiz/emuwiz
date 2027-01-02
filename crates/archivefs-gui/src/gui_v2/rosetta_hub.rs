@@ -19,7 +19,9 @@ const KEEP_LINES: usize = 400;
 /// How often a running job's status is read.
 const POLL_EVERY: Duration = Duration::from_millis(1500);
 
-#[derive(Debug)]
+/// A screen picture, why it is not shown, or `None` while it is being read.
+pub(super) type ShownPicture = Option<Result<egui::TextureHandle, String>>;
+
 /// Most screen pictures kept at once.
 const MAX_PICTURES: usize = 40;
 
@@ -38,6 +40,7 @@ fn screen_picture(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, &image))
 }
 
+#[derive(Debug)]
 pub(super) enum Reply {
     Profiles(Vec<Profile>),
     Models(Vec<String>),

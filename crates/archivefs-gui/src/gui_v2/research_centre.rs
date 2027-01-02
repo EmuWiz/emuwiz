@@ -1080,7 +1080,7 @@ fn standing_words(standing: Standing) -> (&'static str, Chip) {
 fn screen_box(
     ui: &mut egui::Ui,
     caption: &str,
-    held: Option<&Option<Result<egui::TextureHandle, String>>>,
+    held: Option<&super::rosetta_hub::ShownPicture>,
 ) -> bool {
     const SIZE: egui::Vec2 = egui::vec2(320.0, 240.0);
     ui.vertical(|ui| {
