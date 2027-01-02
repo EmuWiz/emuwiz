@@ -1356,6 +1356,7 @@ fn preview_by_rule_streaming_inner(
         Some(_) => None,
     };
     let mut slowest = SlowestGames::default();
+    super::game_rename::take_preview_times();
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -1760,6 +1761,13 @@ impl SlowestGames {
             self.by_step[Step::NameDecision as usize].as_secs_f32(),
             self.by_step[Step::EarlierCheckNote as usize].as_secs_f32(),
             self.by_step[Step::RenamePreview as usize].as_secs_f32(),
+        );
+        let [library, sidecars, saves, owners, plan, record] =
+            super::game_rename::take_preview_times();
+        log::info!(
+            "rename preview: of the last step: library {library:.1} s, files naming it \
+             {sidecars:.1} s, saves {saves:.1} s, owners of the saves {owners:.1} s, file and \
+             new place {plan:.1} s, record {record:.1} s (games that are refused stop earlier)"
         );
         for (total, index, path, step, took) in &self.games {
             log::info!(
