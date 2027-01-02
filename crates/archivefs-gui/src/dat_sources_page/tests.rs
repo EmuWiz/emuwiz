@@ -8150,7 +8150,63 @@ fn managed_sources_render_in_a_separate_section_from_local_sources() {
     let output = render(&view, &mut ui_state);
     assert!(rendered_text_contains(&output, "Local DAT Sources"));
     assert!(rendered_text_contains(&output, "Managed DAT Sources"));
-    assert!(rendered_text_contains(&output, "System/List: gamecom"));
+    assert!(rendered_text_contains(
+        &output,
+        "Tiger Game.com · MAME software list"
+    ));
+}
+
+/// Nine cards were all headed "MAME software list" (owner, 2 January 2027).
+#[test]
+fn a_mame_list_is_headed_by_its_system_and_names_mame_beneath() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    for list in ["gba", "gbcolor", "megadriv"] {
+        page.apply(DatSourcesPageAction::AddManagedMameSoftwareList {
+            authoritative_name: list.to_string(),
+        });
+    }
+    let view = page.view();
+    let titles: Vec<String> = view.managed_rows.iter().map(managed_row_title).collect();
+    assert_eq!(
+        titles,
+        [
+            "Nintendo Game Boy Advance · MAME software list",
+            "Nintendo Game Boy Color · MAME software list",
+            "Sega Mega Drive / Genesis · MAME software list",
+        ]
+    );
+    let output = render(
+        &view,
+        &mut DatSourcesPageUi {
+            managed_sources_expanded: Some(true),
+            ..Default::default()
+        },
+    );
+    assert!(rendered_text_contains(
+        &output,
+        "MAME software list (MAME calls it gbcolor)"
+    ));
+}
+
+/// A list of a system EmuWiz does not know is not headed by a bare short name.
+#[test]
+fn a_mame_list_of_an_unknown_system_says_so_in_its_heading() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::AddManagedMameSoftwareList {
+        authoritative_name: "madeupsystem".to_string(),
+    });
+    let titles: Vec<String> = page
+        .view()
+        .managed_rows
+        .iter()
+        .map(managed_row_title)
+        .collect();
+    assert_eq!(
+        titles,
+        ["System not known to EmuWiz (\u{201c}madeupsystem\u{201d}) · MAME software list"]
+    );
 }
 
 #[test]
@@ -8172,15 +8228,42 @@ fn redump_game_disc_rows_show_the_reviewed_typed_supported_systems() {
         },
     );
     assert!(rendered_text_contains(&output, "Redump Game/Disc DATs"));
-    assert!(rendered_text_contains(&output, "System: PlayStation"));
-    assert!(rendered_text_contains(&output, "System: PlayStation 2"));
-    assert!(rendered_text_contains(&output, "System: PlayStation 3"));
-    assert!(rendered_text_contains(&output, "System: Sega Saturn"));
-    assert!(rendered_text_contains(&output, "System: Dreamcast"));
-    assert!(rendered_text_contains(&output, "System: GameCube"));
-    assert!(rendered_text_contains(&output, "System: Wii"));
-    assert!(rendered_text_contains(&output, "System: Xbox"));
-    assert!(rendered_text_contains(&output, "System: Xbox 360"));
+    assert!(rendered_text_contains(
+        &output,
+        "PlayStation · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "PlayStation 2 · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "PlayStation 3 · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Sega Saturn · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Dreamcast · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "GameCube · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Wii · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Xbox · Redump game/disc DAT"
+    ));
+    assert!(rendered_text_contains(
+        &output,
+        "Xbox 360 · Redump game/disc DAT"
+    ));
     assert!(rendered_text_contains(
         &output,
         "Redump does not allow automatic downloads"

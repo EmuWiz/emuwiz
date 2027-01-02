@@ -613,6 +613,7 @@ fn a_known_provider_page_is_offered_below_the_import_button() {
         support,
         needed: None,
         lists: Default::default(),
+        matched: Default::default(),
     }];
     let mut state = DatSourcesPageUi::default();
     state.simple.select_platform("AmigaCD32");
