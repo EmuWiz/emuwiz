@@ -30359,7 +30359,8 @@ echo "$out"
                         mame,
                         false,
                     ),
-                    // Not an arcade list: its own result says what it is.
+                    // Not an arcade list: the file's own result says what it
+                    // is, and without one nothing is said.
                     ("other.zip", whole, fine, Some("\"no_intro\""), false),
                 ] {
                     let id = on_platform(&mut database, name, "Arcade");
@@ -30380,17 +30381,13 @@ echo "$out"
                 }
                 let counts = database.verified_files_by_ecosystem().unwrap();
                 assert_eq!(counts["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
-                for (lacks, mut wanted) in [
-                    (crate::SetLacks::AnotherSet, vec![]),
-                    (crate::SetLacks::OwnFile, vec![]),
-                    (crate::SetLacks::Doubtful, vec![(DatEcosystem::NoIntro, 1)]),
-                ] {
-                    wanted.push((DatEcosystem::MAMESoftwareList, 1));
-                    let mut found =
-                        database.unmatched_sets_by_ecosystem(lacks).unwrap()["Arcade"].clone();
-                    found.sort();
-                    wanted.sort();
-                    assert_eq!(found, wanted, "{lacks:?}");
+                for lacks in crate::SetLacks::ALL {
+                    let found = database.unmatched_sets_by_ecosystem(lacks).unwrap();
+                    assert_eq!(
+                        found["Arcade"],
+                        [(DatEcosystem::MAMESoftwareList, 1)],
+                        "{lacks:?}"
+                    );
                 }
 
                 database.close().unwrap();
