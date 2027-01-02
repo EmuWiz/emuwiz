@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::Database;
 
 /// Folder beside the rename journals that holds the title receipts.
-const RECEIPT_FOLDER: &str = "title-changes";
+pub(super) const RECEIPT_FOLDER: &str = "title-changes";
 const MAX_TITLE_CHARS: usize = 200;
 
 /// Where receipts are kept in the app's data folder.
@@ -74,6 +74,11 @@ pub struct TitleReceipt {
     pub id: String,
     pub created_at_unix: u64,
     pub state: TitleState,
+    /// The system whose titles EmuWiz set here by itself; none for a change
+    /// the person asked for. Earlier versions pass over this field and undo
+    /// such a change like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<String>,
     pub changes: Vec<TitleChange>,
 }
 
@@ -149,7 +154,8 @@ pub(crate) fn titles_set_by_the_person(database: &Path) -> std::collections::Has
     };
     // Oldest first, so a later title replaces an earlier one.
     for receipt in title_receipts(&dir).into_iter().rev() {
-        if receipt.state != TitleState::Applied {
+        // A title EmuWiz set by itself is nobody's choice.
+        if receipt.state != TitleState::Applied || receipt.automatic.is_some() {
             continue;
         }
         for change in receipt.changes {
@@ -245,6 +251,15 @@ impl Database {
         dir: &Path,
         requests: &[TitleRequest],
     ) -> Result<TitleApplied, String> {
+        self.change_titles(dir, requests, None)
+    }
+
+    pub(super) fn change_titles(
+        &mut self,
+        dir: &Path,
+        requests: &[TitleRequest],
+        automatic: Option<&str>,
+    ) -> Result<TitleApplied, String> {
         let mut done = TitleApplied::default();
         self.settle_applying_title_receipts(dir);
         let mut changes = Vec::new();
@@ -314,6 +329,7 @@ impl Database {
             id: format!("titles-{}-{}", now.as_nanos(), std::process::id()),
             created_at_unix: now.as_secs(),
             state: TitleState::Applying,
+            automatic: automatic.map(str::to_owned),
             changes,
         };
         save_receipt(dir, &receipt)?;

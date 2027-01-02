@@ -2338,7 +2338,7 @@ impl super::App {
     /// The count, the plans and the pass all give way to it at their next safe
     /// point and carry on by themselves when it ends. A reload of the library
     /// is not a person's action and is not part of it.
-    fn person_is_working(&self) -> bool {
+    pub(super) fn person_is_working(&self) -> bool {
         self.person_is_working_with(self.rename_rule.busy_with_other_work())
             || super::library_cleanup_ui::working()
     }

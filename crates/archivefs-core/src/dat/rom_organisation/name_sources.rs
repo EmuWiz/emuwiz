@@ -1452,6 +1452,11 @@ fn preview_by_rule_streaming_inner(
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
     };
+    // Only a template can put a title into a file name.
+    let automatic = match source {
+        NameSource::Catalogue => Default::default(),
+        _ => crate::automatic_titles::TitleFacts::beside(database.path()),
+    };
     let mut slowest = SlowestGames::default();
     super::game_rename::take_preview_times();
     super::game_rename::take_compared();
@@ -1595,11 +1600,20 @@ fn preview_by_rule_streaming_inner(
             },
             None => source,
         };
+        let own_name = (game.path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let proposed = match catalogue_problem {
             Some(problem) => Err(problem),
             None => source.propose(&NameInput {
                 path: &game.path,
-                title: &game.title,
+                // A title EmuWiz set by itself is only shown: a file name is
+                // never made from it.
+                title: if id.is_some_and(|id| automatic.is_automatic(id, &game.title)) {
+                    own_name.as_str()
+                } else {
+                    &game.title
+                },
                 platform: &game.platform,
                 position: index + 1,
             }),

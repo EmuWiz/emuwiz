@@ -183,6 +183,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         folder_systems: Default::default(),
         folder_names_running: false,
         folder_names_reload: false,
+        automatic_titles: Default::default(),
         folder_names_notice: None,
         packages_notice: None,
         library_folders: Default::default(),
