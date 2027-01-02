@@ -344,6 +344,18 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
         )
         .unwrap();
     assert_eq!(revision, "2026-01-01");
+    // A list that has Beta by its CRC only cannot prove it; the older one can.
+    let crc_only = put(
+        "crc",
+        dat(BETA_THEN).replace(&format!(" sha1=\"{BETA_THEN}\""), ""),
+    );
+    let mut by_crc = after.clone();
+    by_crc.extend([list("0", NAME, "2026-12-30", &crc_only)]);
+    relink_saved_results(&run.db, &by_crc).unwrap();
+    is(0, "0", &crc_only);
+    is(1, "2", &older);
+    relink_saved_results(&run.db, &after).unwrap();
+
     let again = relink_saved_results(&run.db, &after).unwrap();
     assert_eq!(again.relinked, 0, "{again:?}");
 

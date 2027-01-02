@@ -7,30 +7,32 @@ use super::*;
 use crate::dat::catalogue_recognition::{CatalogueRecognition, recognise_catalogue};
 use crate::dat::limits::DatLimits;
 use crate::dat::model::{DatEcosystem, DatGameEntry, DatRomEntry};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// How the member of such a list starts.
 pub const OLDER_ENTRIES: &str = "older revision: ";
 
-/// What a list names, by every checksum and by game.
+/// What lists name, by checksum and by game.
 #[derive(Default)]
 struct Names {
     sums: HashSet<String>,
+    /// The games and files with a CRC and size.
+    crcs: HashMap<String, HashSet<(String, String)>>,
     games: HashSet<String>,
 }
 
-fn sums(rom: &DatRomEntry) -> Vec<String> {
-    let strong = [&rom.sha256, &rom.sha1, &rom.md5];
-    let mut all: Vec<String> = strong
+fn crc(rom: &DatRomEntry) -> Option<String> {
+    let (crc, size) = (rom.crc32.as_ref()?, rom.size_bytes?);
+    Some(format!("{}/{size}", crc.to_ascii_lowercase()))
+}
+
+/// The checksums that prove what a file is.
+fn strong(rom: &DatRomEntry) -> Vec<String> {
+    [&rom.sha256, &rom.sha1, &rom.md5]
         .into_iter()
         .flatten()
         .map(|sum| sum.to_ascii_lowercase())
-        .collect();
-    // One list may name a file by its CRC only where the other has more.
-    if let (Some(crc), Some(size)) = (&rom.crc32, rom.size_bytes) {
-        all.push(format!("{}/{size}", crc.to_ascii_lowercase()));
-    }
-    all
+        .collect()
 }
 
 fn each_game(
@@ -49,15 +51,36 @@ impl Names {
     fn add(&mut self, path: &Path) -> Result<(), NoIntroPackImportError> {
         each_game(path, &mut |game| {
             for rom in &game.roms {
-                self.sums.extend(sums(rom));
+                self.add_file(&game.name, rom);
             }
             self.games.insert(game.name);
         })
     }
 
-    fn lack(&self, rom: &DatRomEntry) -> bool {
-        let sums = sums(rom);
-        !sums.is_empty() && !sums.iter().any(|sum| self.sums.contains(sum))
+    fn add_file(&mut self, game: &str, rom: &DatRomEntry) {
+        self.sums.extend(strong(rom));
+        if let Some(crc) = crc(rom) {
+            let named = (game.to_string(), rom.name.clone());
+            self.crcs.entry(crc).or_default().insert(named);
+        }
+    }
+
+    /// Whether what verified this file is not there any more. A CRC alone
+    /// verifies nothing: a file that is there by its CRC only, under the same
+    /// name, still needs the older entry. Under another name the newer name
+    /// counts, and the game is checked again.
+    fn lack(&self, game: &str, rom: &DatRomEntry) -> bool {
+        let strong = strong(rom);
+        if strong.iter().any(|sum| self.sums.contains(sum)) {
+            return false;
+        }
+        match crc(rom).map(|crc| self.crcs.get(&crc)) {
+            Some(Some(named)) => {
+                !strong.is_empty() && named.contains(&(game.to_string(), rom.name.clone()))
+            }
+            Some(None) => true,
+            None => !strong.is_empty(),
+        }
     }
 }
 
@@ -65,8 +88,8 @@ impl Names {
 struct Older {
     index: usize,
     only_here: Vec<bool>,
-    /// The checksums of those games' files that no list had so far.
-    sums: Vec<Vec<Vec<String>>>,
+    /// The files of those games that no list had so far.
+    lost: Vec<(String, Vec<DatRomEntry>)>,
 }
 
 /// Adds to the staged lists, for each list in use that a newer one `replaced`,
@@ -104,29 +127,32 @@ pub(super) fn keep_what_is_only_there(
         let Some(names) = newer.get_mut(&key) else {
             continue;
         };
-        let (mut only_here, mut lacking) = (Vec::new(), Vec::new());
+        let (mut only_here, mut all_lost) = (Vec::new(), Vec::new());
         each_game(&file(my_snapshot, index), &mut |game| {
-            let lost: Vec<_> = game.roms.iter().filter(|rom| names.lack(rom)).collect();
+            let files = game.roms.len();
+            let lost: Vec<_> = game
+                .roms
+                .into_iter()
+                .filter(|rom| names.lack(&game.name, rom))
+                .collect();
             // A game under a new name that shares files with the old one is
             // the newer list's; it is checked again.
-            let only = !lost.is_empty()
-                && (lost.len() == game.roms.len() || names.games.contains(&game.name));
+            let only =
+                !lost.is_empty() && (lost.len() == files || names.games.contains(&game.name));
             only_here.push(only);
-            lacking.push(if only {
-                lost.into_iter().map(sums).collect()
-            } else {
-                Vec::new()
-            });
+            all_lost.push((game.name, if only { lost } else { Vec::new() }));
         })?;
         // The same list by its numbers does not bring them a second time.
-        names
-            .sums
-            .extend(lacking.iter().flatten().flatten().cloned());
+        for (game, files) in &all_lost {
+            for rom in files {
+                names.add_file(game, rom);
+            }
+        }
         if only_here.contains(&true) {
             older.push(Older {
                 index,
                 only_here,
-                sums: lacking,
+                lost: all_lost,
             });
         }
     }
@@ -188,32 +214,15 @@ fn leave_what_moved(
         }
     }
     for (platform, lists) in of_system {
-        let wanted: HashSet<String> = lists
-            .iter()
-            .flat_map(|one| one.sums.iter().flatten().flatten().cloned())
-            .collect();
-        let mut there = HashSet::new();
+        let mut there = Names::default();
         for (at, one) in members.iter().enumerate() {
-            if system(&one.system_name) != Some((platform, true)) {
-                continue;
+            if system(&one.system_name) == Some((platform, true)) {
+                there.add(&staging.join("dats").join(format!("{at}.dat")))?;
             }
-            each_game(
-                &staging.join("dats").join(format!("{at}.dat")),
-                &mut |game| {
-                    for sum in game.roms.iter().flat_map(sums) {
-                        if wanted.contains(&sum) {
-                            there.insert(sum);
-                        }
-                    }
-                },
-            )?;
         }
         for one in lists {
-            for (only, files) in one.only_here.iter_mut().zip(&one.sums) {
-                let moved = files
-                    .iter()
-                    .all(|sums| sums.iter().any(|sum| there.contains(sum)));
-                *only &= !moved;
+            for (only, (game, files)) in one.only_here.iter_mut().zip(&one.lost) {
+                *only &= files.iter().any(|rom| there.lack(game, rom));
             }
         }
     }

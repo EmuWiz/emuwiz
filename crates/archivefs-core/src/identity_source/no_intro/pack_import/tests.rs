@@ -900,22 +900,28 @@ fn a_list_in_use_twice_stays_twice() {
     );
 }
 
-/// A newer list that names a file by its CRC only still has it.
+/// A CRC alone verifies nothing. A newer list that dropped the SHA-1 leaves the
+/// older entry in use, unless it gives the file another name.
 #[test]
-fn a_file_the_newer_list_names_by_its_crc_only_is_not_lost() {
-    let dir = tempdir().unwrap();
-    let storage = dir.path().join("store");
-    let games = [("Alpha", "0000000A"), ("Beta", "0000000B")];
-    let with_sha1 = gb("20260101", &games).replace(
-        "crc=\"0000000A\"",
-        "crc=\"0000000A\" sha1=\"1111111111111111111111111111111111111111\"",
-    );
-    for (name, list) in [("1.zip", with_sha1), ("2.zip", gb("20260201", &games))] {
-        let pack = write_zip(&dir.path().join(name), &[("1.dat", list.as_bytes())]);
-        stage_no_intro_pack_at(&pack, &storage).unwrap();
-        activate_staged_no_intro_pack_at(&storage).unwrap();
+fn an_entry_that_lost_its_sha1_stays_unless_it_was_renamed() {
+    const SHA1: &str = "1111111111111111111111111111111111111111";
+    for (new_name, stays) in [("Alpha", true), ("Alpha (Europe)", false)] {
+        let dir = tempdir().unwrap();
+        let storage = dir.path().join("store");
+        let old = gb("20260101", &[("Alpha", "0000000A"), ("Beta", "0000000B")]).replace(
+            "crc=\"0000000A\"",
+            &format!("crc=\"0000000A\" sha1=\"{SHA1}\""),
+        );
+        let new = gb("20260201", &[(new_name, "0000000A"), ("Beta", "0000000B")]);
+        for (name, list) in [("1.zip", old), ("2.zip", new)] {
+            let pack = write_zip(&dir.path().join(name), &[("1.dat", list.as_bytes())]);
+            stage_no_intro_pack_at(&pack, &storage).unwrap();
+            activate_staged_no_intro_pack_at(&storage).unwrap();
+        }
+        let lists = in_use(&storage);
+        assert_eq!(lists[0].0, "20260201");
+        let older: Vec<_> = lists[1..].to_vec();
+        let wanted = [("20260101".to_string(), vec!["Alpha".to_string()])];
+        assert_eq!(older, if stays { &wanted[..] } else { &[] }, "{new_name}");
     }
-    let lists = in_use(&storage);
-    assert_eq!(lists.len(), 1, "{lists:?}");
-    assert_eq!(lists[0].0, "20260201");
 }
