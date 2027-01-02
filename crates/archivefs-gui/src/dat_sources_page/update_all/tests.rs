@@ -341,7 +341,7 @@ fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
             needed: None,
             lists: Default::default(),
             matched: Default::default(),
-            incomplete: Default::default(),
+            unmatched: Default::default(),
         }])
     });
     assert_ne!(counted_on.recv().unwrap(), std::thread::current().id());
@@ -376,7 +376,7 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
         needed: None,
         lists: Default::default(),
         matched: Default::default(),
-        incomplete: Default::default(),
+        unmatched: Default::default(),
     };
     page.update_all.coverage = vec![earlier.clone()];
     page.refresh_catalogue_coverage();
