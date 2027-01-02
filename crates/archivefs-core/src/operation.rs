@@ -301,6 +301,8 @@ impl OperationRegistry {
                 || name.ends_with(crate::media_set::player_confirmed::BACKUP_SIDECAR_SUFFIX)
                 // Nor are the games confirmed as working.
                 || name.ends_with(crate::confirmed_playback::BACKUP_SIDECAR_SUFFIX)
+                // Nor the choices between catalogue names.
+                || name.ends_with(crate::database::name_candidates::BACKUP_SIDECAR_SUFFIX)
             {
                 continue;
             }

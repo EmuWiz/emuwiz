@@ -19,7 +19,7 @@
 //!   too long is kept as well: every list would wait as long again.
 //!
 //! What a catalogue says about it is never kept: each one judges for itself.
-//! Saving a result is no screening, so it reads the file afresh as before.
+//! Saving a result is no screening and uses none of this.
 //!
 //! **Between runs** ([`Screening::begin_keeping`]; owner, r15: "Reuse saved
 //! checksums, including archive-member checksums, rather than repeatedly
@@ -28,8 +28,9 @@
 //! hashed, under the same conditions as the proof above. A later screening
 //! of the very same file (size, times to the nanosecond, device and inode)
 //! takes them from there and reads nothing. It is derived data: a missing,
-//! damaged or older file of it only means the archive is read again, and a
-//! result is still never saved without reading the game.
+//! damaged or older file of it only means the archive is read again. Nothing
+//! kept here saves a result: that reads the game, or uses its own saved
+//! checksum under the conditions in [`crate::dat::saved_checksum`].
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::Metadata;
