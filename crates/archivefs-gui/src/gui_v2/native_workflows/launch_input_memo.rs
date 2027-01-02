@@ -262,12 +262,14 @@ fn digest(input: &LaunchReadinessInput) -> u64 {
             retroarch,
             retroarch_scanned,
             standalone_scans_complete,
+            own_search_running,
             ..
         } => {
             let _ = std::fmt::write(&mut Feed(&mut hasher), format_args!("{plan:?}"));
             hasher.write_u8(u8::from(retroarch.is_some()));
             hasher.write_u8(u8::from(*retroarch_scanned));
             hasher.write_u8(u8::from(*standalone_scans_complete));
+            hasher.write_u8(u8::from(*own_search_running));
         }
         LaunchReadinessInput::DiscFilesUnresolved(reason) => hasher.write(reason.as_bytes()),
         _ => {}

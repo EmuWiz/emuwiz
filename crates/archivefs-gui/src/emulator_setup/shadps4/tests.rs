@@ -435,6 +435,7 @@ fn gamer_action_carries_the_same_sealed_plan_with_warnings() {
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,

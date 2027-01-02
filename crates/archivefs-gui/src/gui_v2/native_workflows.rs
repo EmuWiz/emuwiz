@@ -2734,9 +2734,17 @@ impl NativeWorkflows {
                 &self.app.emulator_readiness,
                 &system,
             )
-            .ok_or_else(|| format!(
+            .ok_or_else(|| if adapter == "pcsx2"
+                && matches!(
+                    self.app.emulator_readiness.pcsx2_launch_profiles,
+                    Pcsx2LaunchProfilesState::NotScanned
+                        | Pcsx2LaunchProfilesState::Scanning { .. }
+                )
+            {
+                "EmuWiz is still looking for your PCSX2. Press Play again in a moment. Nothing was unpacked.".to_owned()
+            } else { format!(
                 "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
-            ))
+            )})
         };
         let mut roots = match found {
             Ok(roots) => roots,

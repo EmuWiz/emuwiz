@@ -63,6 +63,7 @@ pub(super) fn input_with_preferences(
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,

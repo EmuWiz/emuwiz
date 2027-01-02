@@ -46,6 +46,7 @@ fn plan_input(plan: LaunchPlan) -> LaunchReadinessInput {
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,
@@ -72,6 +73,7 @@ fn dolphin_plan_input(plan: LaunchPlan, context: DolphinLaunchContext) -> Launch
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: Some(context),
         pcsx2: None,
         duckstation: None,
@@ -98,6 +100,7 @@ fn pcsx2_plan_input(plan: LaunchPlan, context: Pcsx2LaunchContext) -> LaunchRead
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: Some(context),
         duckstation: None,
@@ -337,6 +340,7 @@ fn verified_pbp_candidate_reaches_the_existing_ppsspp_launch_request() {
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,
@@ -915,6 +919,7 @@ fn gamer_action_can_launch_pcsx2_without_retroarch_discovery() {
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: Some(ready.context),
         duckstation: None,
@@ -952,6 +957,7 @@ fn gamer_action_can_launch_dolphin_without_retroarch_discovery() {
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: Some(ready.context),
         pcsx2: None,
         duckstation: None,
@@ -991,6 +997,7 @@ fn gamer_blockers_are_typed_and_name_the_actual_standalone_emulator() {
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,
@@ -1029,6 +1036,7 @@ fn gamer_blockers_are_typed_and_name_the_actual_standalone_emulator() {
         retroarch: None,
         retroarch_scanned: false,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,
@@ -1209,6 +1217,53 @@ fn a_ready_standalone_beside_a_ready_retroarch_core_never_silently_picks_either(
         ),
         "a standalone/core tie must surface a choice, never an implicit launch"
     );
+}
+
+/// CALIBURN's finding on b59925da: "Check again" takes Dolphin out of the plan
+/// until its search has ended, and the RetroArch core left over was started.
+#[test]
+fn retroarch_is_not_started_while_the_systems_own_emulator_is_looked_for() {
+    let act = |candidates: Vec<LaunchCandidate>, running: bool, complete: bool| {
+        let mut input = plan_input(plan_with(candidates));
+        if let LaunchReadinessInput::Plan {
+            own_search_running,
+            standalone_scans_complete,
+            ..
+        } = &mut input
+        {
+            *own_search_running = running;
+            *standalone_scans_complete = complete;
+        }
+        gamer_play_action(&input)
+    };
+    let blocked_as = |action: GamerPlayAction| match action {
+        GamerPlayAction::BlockedTyped(blocker) => Some(blocker.kind),
+        _ => None,
+    };
+    // Dolphin is being looked for; only the RetroArch core is in the plan.
+    assert_eq!(
+        blocked_as(act(vec![ready_candidate()], true, false)),
+        Some(GamerBlockerKind::EmulatorNotChecked)
+    );
+    // Dolphin was found: the question, as before.
+    let mut core = ready_candidate();
+    core.preference = CandidatePreference::Undetermined;
+    let mut other = ready_candidate();
+    other.target = LaunchTarget::RetroArchCore {
+        profile: retroarch_profile(),
+        core_stem: "another_core".to_string(),
+        platform_id: "PSX",
+    };
+    other.preference = CandidatePreference::Undetermined;
+    assert_eq!(
+        blocked_as(act(vec![core, other], false, true)),
+        Some(GamerBlockerKind::MultipleChoices)
+    );
+    // The search failed: it is over, and RetroArch starts as before.
+    assert!(matches!(
+        act(vec![ready_candidate()], false, false),
+        GamerPlayAction::Launch(_)
+    ));
 }
 
 #[test]
@@ -4021,6 +4076,7 @@ pub(crate) mod multidisc {
             retroarch: Some(context),
             retroarch_scanned: true,
             standalone_scans_complete: true,
+            own_search_running: false,
             dolphin: None,
             pcsx2: None,
             duckstation: None,
@@ -4067,6 +4123,7 @@ pub(crate) mod multidisc {
                 retroarch: Some(context.clone()),
                 retroarch_scanned: true,
                 standalone_scans_complete: true,
+                own_search_running: false,
                 dolphin: None,
                 pcsx2: None,
                 duckstation: None,
@@ -4116,6 +4173,7 @@ pub(crate) mod multidisc {
             retroarch,
             retroarch_scanned: true,
             standalone_scans_complete: true,
+            own_search_running: false,
             dolphin: None,
             pcsx2: None,
             duckstation: None,
@@ -4974,6 +5032,7 @@ fn an_emulator_that_cannot_start_the_game_says_why_on_its_launch_card() {
         retroarch: None,
         retroarch_scanned: true,
         standalone_scans_complete: true,
+        own_search_running: false,
         dolphin: None,
         pcsx2: None,
         duckstation: None,

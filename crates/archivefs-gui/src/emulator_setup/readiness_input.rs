@@ -2970,6 +2970,23 @@ impl ReadinessSources<'_> {
             | archivefs_core::launch::CanonicalIdentityStatus::Conflicting => false,
         };
 
+        let own_search_running = match &identity_status {
+            archivefs_core::launch::CanonicalIdentityStatus::Resolved(identity) => {
+                match identity.platform_id.as_str() {
+                    "GameCube" | "Wii" => matches!(
+                        self.readiness.dolphin_local_profiles,
+                        DolphinLocalProfilesState::Scanning { .. }
+                    ),
+                    "PS2" => matches!(
+                        self.readiness.pcsx2_launch_profiles,
+                        Pcsx2LaunchProfilesState::Scanning { .. }
+                    ),
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+
         let mut remembered: Vec<archivefs_core::launch::RememberedPreference> = self
             .readiness
             .remembered_emulator_profiles
@@ -3584,6 +3601,7 @@ impl ReadinessSources<'_> {
             },
             retroarch_scanned,
             standalone_scans_complete,
+            own_search_running,
             dolphin: dolphin_context,
             pcsx2: pcsx2_context,
             duckstation: duckstation_context,
